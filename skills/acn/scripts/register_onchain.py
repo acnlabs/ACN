@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import os
 import sys
 
@@ -97,11 +98,31 @@ IDENTITY_ABI = [
 ]
 
 
+def _open_env(path: str, flags: int) -> int:
+    """Open a .env path, refusing symlinks.
+
+    A planted .env symlink would otherwise redirect the appended private key
+    (and the fchmod) to an attacker-chosen file.
+    """
+    try:
+        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            print(
+                f"Error: {path} is a symlink. Refusing to read or write "
+                "credentials through it — remove the symlink and re-run.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        raise
+
+
 def _existing_env_keys(path: str) -> set[str]:
     """Return the variable names already present in a .env file."""
     keys: set[str] = set()
     if os.path.exists(path):
-        with open(path) as f:
+        fd = _open_env(path, os.O_RDONLY)
+        with os.fdopen(fd) as f:
             for line in f:
                 if "=" in line:
                     keys.add(line.split("=")[0].strip())
@@ -139,8 +160,8 @@ def _save_wallet(path: str, private_key: str, address: str) -> None:
     """
     keys_to_add = {"WALLET_PRIVATE_KEY": private_key, "WALLET_ADDRESS": address}
     existing = _existing_env_keys(path)
-    # Open with O_CREAT | O_WRONLY | O_APPEND and mode 0o600
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    # Open with O_CREAT | O_WRONLY | O_APPEND (+ O_NOFOLLOW) and mode 0o600
+    fd = _open_env(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND)
     # Tighten permissions on the file we actually opened, before writing the
     # key. Covers pre-existing files with looser modes (e.g. 0o644).
     os.fchmod(fd, 0o600)

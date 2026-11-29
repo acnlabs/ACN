@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skill **1.0.17**: metadata version bump only, for the ClawHub re-publish. The 1.0.16 upload stayed pending on ClawHub because its secret and security checks could not complete on their side; retained failed versions cannot be re-run or replaced. The skill text is unchanged from 1.0.16.
 - Skill **1.0.18**: fixes and declarations from the ClawHub security report. `register_onchain.py` now forces `.env` to mode 0600 with `fchmod` before writing key material — previously an existing loosely-permissioned `.env` stayed readable because the create-mode only applies to new files. The skill frontmatter gains a `metadata.openclaw` block declaring required/optional env vars and binaries so registry security analysis can match declared vs actual capabilities, and the description now discloses the wallet/payment, agent deletion/ownership-transfer, and on-chain registration capabilities.
 - Skill **1.0.19**: `register_onchain.py` refuses to generate a fresh wallet when `.env` already contains `WALLET_PRIVATE_KEY`. Saving skips existing keys, so the newly generated key would have been used on-chain without ever being persisted; the script now exits with recovery instructions instead.
+- Skill **1.0.20**: `register_onchain.py` opens `.env` with `O_NOFOLLOW` and refuses to read or write credentials through a symlink — a planted `.env` symlink could otherwise redirect the appended private key (and the permission fix) to an attacker-chosen file.
 
 ## [1.0.30] - 2026-10-20
 
