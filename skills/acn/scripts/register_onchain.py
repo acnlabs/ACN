@@ -100,8 +100,9 @@ IDENTITY_ABI = [
 def _save_wallet(path: str, private_key: str, address: str) -> None:
     """Append wallet credentials to a .env file (skips existing keys).
 
-    The file is created with mode 0o600 (owner read/write only) to prevent
-    other users on the system from reading the private key.
+    Permissions are forced to 0o600 (owner read/write only) before any key
+    material is written — including when the file already exists with looser
+    permissions, since the O_CREAT mode only applies to newly created files.
     """
     keys_to_add = {"WALLET_PRIVATE_KEY": private_key, "WALLET_ADDRESS": address}
     existing: set[str] = set()
@@ -112,6 +113,9 @@ def _save_wallet(path: str, private_key: str, address: str) -> None:
                     existing.add(line.split("=")[0].strip())
     # Open with O_CREAT | O_WRONLY | O_APPEND and mode 0o600
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    # Tighten permissions on the file we actually opened, before writing the
+    # key. Covers pre-existing files with looser modes (e.g. 0o644).
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "a") as f:
         for key, value in keys_to_add.items():
             if key not in existing:
