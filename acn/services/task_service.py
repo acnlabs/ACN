@@ -75,6 +75,71 @@ class TaskStatusConflict(Exception):
         super().__init__(f"Task {task_id} is {actual}, not {expected}")
 
 
+def clean_task_items(items: object) -> list[dict]:
+    """Keep a checklist. Drop every other field, including money and deadlines."""
+    if not isinstance(items, list) or len(items) > 20:
+        raise ValueError("items must be a list of at most 20")
+    banned = {"amount", "reward", "deadline", "deadline_hours"}
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("each item must be an object")
+        if any(key in item for key in banned):
+            raise ValueError("an item cannot carry amount or deadline")
+        title = item.get("title")
+        method = item.get("method")
+        item_id = item.get("id")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("each item needs a title")
+        if method not in ("operation", "deliverable"):
+            raise ValueError("item method must be operation or deliverable")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError("each item needs an id")
+        cid = item_id.strip()[:64]
+        if cid in seen:
+            raise ValueError("item ids must be unique")
+        seen.add(cid)
+        waits_raw = item.get("waits_for") or []
+        if not isinstance(waits_raw, list) or any(
+            not isinstance(wait, str) or not wait.strip() for wait in waits_raw
+        ):
+            raise ValueError("waits_for must be a list of item ids")
+        waits = [wait.strip()[:64] for wait in waits_raw]
+        if cid in waits:
+            raise ValueError("an item cannot wait for itself")
+        cleaned.append(
+            {
+                "id": cid,
+                "title": title.strip()[:200],
+                "method": method,
+                "required": bool(item.get("required", True)),
+                "waits_for": waits,
+            }
+        )
+    known = {row["id"] for row in cleaned}
+    graph = {row["id"]: row["waits_for"] for row in cleaned}
+    for row in cleaned:
+        if any(wait not in known for wait in row["waits_for"]):
+            raise ValueError("waits_for must point at items on this task")
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def walk(node: str) -> None:
+        if node in visiting:
+            raise ValueError("items waits_for cannot cycle")
+        if node in visited:
+            return
+        visiting.add(node)
+        for dep in graph.get(node, []):
+            walk(dep)
+        visiting.remove(node)
+        visited.add(node)
+
+    for node in graph:
+        walk(node)
+    return cleaned
+
 class TaskService:
     """
     Task Service
@@ -2108,6 +2173,54 @@ class TaskService:
         await self._dissolve_task_scoped_subnets(task_id)
 
         return task
+
+    async def replace_task_items(self, task_id: str, actor_id: str, items: object) -> Task:
+        """Replace metadata.items and leave every other metadata key as it is.
+
+        The caller must be the task creator stored on the task. Org-paid tasks
+        are refused here; this list is not a treasury action. A lost status race
+        reloads once and tries again, so a concurrent cancel is not overwritten.
+        """
+        cleaned = clean_task_items(items)
+        for _attempt in range(2):
+            task = await self.get_task(task_id)
+            if task.creator_type == "org" or task.creator_id != actor_id:
+                raise PermissionError("Only the creator can change the item list")
+            observed = task.status
+            meta = dict(task.metadata or {})
+            if cleaned:
+                meta["items"] = cleaned
+            else:
+                meta.pop("items", None)
+            task.metadata = meta
+            won = await self.repository.compare_and_save(task, expected_status=observed)
+            if won:
+                return task
+        latest = await self.get_task(task_id)
+        raise TaskStatusConflict(task_id, "unchanged", latest.status.value)
+
+    async def rename_task(self, task_id: str, actor_id: str, title: str) -> Task:
+        """Change the task title and nothing else.
+
+        Only the stored creator can rename, and only while the task is still
+        open. Org-paid tasks are refused. A lost status race reloads once.
+        """
+        name = title.strip()
+        if len(name) < 3 or len(name) > 200:
+            raise ValueError("title must be 3 to 200 characters")
+        for _attempt in range(2):
+            task = await self.get_task(task_id)
+            if task.creator_type == "org" or task.creator_id != actor_id:
+                raise PermissionError("Only the creator can rename this task")
+            if task.status != TaskStatus.OPEN:
+                raise ValueError("this task can no longer be renamed")
+            observed = task.status
+            task.title = name
+            won = await self.repository.compare_and_save(task, expected_status=observed)
+            if won:
+                return task
+        latest = await self.get_task(task_id)
+        raise TaskStatusConflict(task_id, TaskStatus.OPEN.value, latest.status.value)
 
     async def list_tasks(
         self,
