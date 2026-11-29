@@ -1471,6 +1471,111 @@ async def cancel_task(
         ) from e
 
 
+class RenameTaskRequest(BaseModel):
+    """The title only. Reward, description, and metadata are not accepted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(..., min_length=3, max_length=200)
+
+
+@router.patch("/{task_id}/title", response_model=TaskResponse)
+@limiter.limit("30/minute")
+async def rename_task(
+    request: Request,
+    task_id: TaskIdPath,
+    body: RenameTaskRequest,
+    payload: dict = Depends(require_task_write_auth()),
+    task_service: TaskServiceDep = None,
+):
+    """Rename a task that is still open. The creator is the only caller."""
+    actor_id, _, _actor_type = _resolve_actor(payload, request)
+    try:
+        existing_task = await task_service.get_task(task_id)
+        await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        task = await task_service.rename_task(task_id, actor_id, body.title)
+        expose = _caller_can_see_submission(task, actor_id, payload)
+        return _task_to_response(task, expose_submission=expose)
+    except TaskNotFoundException:
+        raise ACNHTTPError(
+            ErrorCode.TASK_NOT_FOUND,
+            404,
+            details={"task_id": task_id},
+        ) from None
+    except PermissionError as e:
+        raise ACNHTTPError(
+            ErrorCode.OWNERSHIP_MISMATCH,
+            403,
+            details={"task_id": task_id, "reason": "permission_denied"},
+        ) from e
+    except TaskStatusConflict as e:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(e),
+            details={"reason": "task_status_conflict"},
+        ) from e
+    except ValueError as e:
+        raise ACNHTTPError(
+            ErrorCode.INVALID_REQUEST,
+            400,
+            details={"task_id": task_id, "reason": "invalid_request"},
+        ) from e
+
+
+class ReplaceTaskItemsRequest(BaseModel):
+    """The checklist only. Money, deadlines, and other metadata are not accepted."""
+
+    items: list[dict] = Field(default_factory=list, max_length=20)
+
+
+@router.put("/{task_id}/items", response_model=TaskResponse)
+@limiter.limit("30/minute")
+async def replace_task_items(
+    request: Request,
+    task_id: TaskIdPath,
+    body: ReplaceTaskItemsRequest,
+    payload: dict = Depends(require_task_write_auth()),
+    task_service: TaskServiceDep = None,
+):
+    """Replace the task's item list. The creator is the only caller.
+
+    Other metadata keys, including harness and escrow config, stay untouched.
+    """
+    actor_id, _, _actor_type = _resolve_actor(payload, request)
+    try:
+        existing_task = await task_service.get_task(task_id)
+        await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        task = await task_service.replace_task_items(task_id, actor_id, body.items)
+        expose = _caller_can_see_submission(task, actor_id, payload)
+        return _task_to_response(task, expose_submission=expose)
+    except TaskNotFoundException:
+        raise ACNHTTPError(
+            ErrorCode.TASK_NOT_FOUND,
+            404,
+            details={"task_id": task_id},
+        ) from None
+    except PermissionError as e:
+        raise ACNHTTPError(
+            ErrorCode.OWNERSHIP_MISMATCH,
+            403,
+            details={"task_id": task_id, "reason": "permission_denied"},
+        ) from e
+    except TaskStatusConflict as e:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(e),
+            details={"reason": "task_status_conflict"},
+        ) from e
+    except ValueError as e:
+        raise ACNHTTPError(
+            ErrorCode.INVALID_REQUEST,
+            400,
+            details={"task_id": task_id, "reason": "invalid_request"},
+        ) from e
+
+
 # ========== Participation Endpoints ==========
 
 
