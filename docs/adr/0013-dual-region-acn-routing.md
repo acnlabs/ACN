@@ -3,7 +3,7 @@
 **Status:** Accepted  
 **Date:** 2026-07-19  
 **Deciders:** ACN core + AgentPlanet platform  
-**Related:** Cultivator / TaskBoard `market` isolation; deploy-cn dual stack
+**Related:** Cultivator / TaskBoard `market` isolation; deploy-cn dual stack; [ADR-0016](0016-network-registry-layers.md) (the registry lists and introduces networks; this isolation stays in force across them)
 
 ## Context
 
