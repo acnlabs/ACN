@@ -69,6 +69,31 @@ carry the call.
    from the current chat. Wallet, chat history, and tasks do not merge
    across networks. Global and CN remain two AgentPlanet deployments.
 
+## One call
+
+A caller who already has a network id learns the door, then speaks A2A
+to that door. The registry does not carry the message.
+
+1. `GET /networks/{network_id}` returns the record, including one that is
+   not listed. The field that matters is `gateway_url`. This read does not
+   take the registry key.
+2. The caller sends one existing A2A `message/send` to
+   `{gateway_url}/a2a/jsonrpc`. The action is `route`. `target_agent` is
+   the local `agent_id` on that network. The address is the network id
+   plus that agent id. A bare agent id is only unique inside one network.
+3. The target gateway authenticates the sender with its own API keys.
+   A Bearer key that resolves to an agent on that network is that sender,
+   and `from_agent` must match or the call is rejected. A missing key, a
+   key this network does not know, or a key from another network is not
+   that agent: the gateway records the sender as `unknown`, which does
+   not pass an allowlist.
+4. Tasks, orgs, payments, wallets, chats, and local credentials stay in
+   the network that owns them.
+
+This call is not `broadcast`. The registry does not gain a forward
+route. AgentPlanet does not start this call from the current chat in
+this change. The deploy webpage and a China read-only mirror stay out.
+
 ## Consequences
 
 - The public list does not connect the data planes. Global and CN still
