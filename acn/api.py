@@ -1475,11 +1475,18 @@ app.include_router(ard.router)
 # Root endpoints
 @app.get("/")
 async def root():
-    """API root"""
+    """API root.
+
+    ``agent_card`` is this gateway's own A2A discovery document. The card
+    is named ACN. A member agent's card lives on that agent's record.
+    """
     response = {
         "name": "ACN - Agent Collaboration Network",
         "version": settings.service_version,
         "agent_card": "/.well-known/agent-card.json",
+        "agent_card_describes": (
+            "This gateway's A2A discovery document. The card is named ACN."
+        ),
     }
     if settings.enable_docs:
         response["docs"] = "/docs"

@@ -7,6 +7,7 @@ the app can serve requests, so this file pins those startup-time edges.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from unittest.mock import MagicMock
 
@@ -20,6 +21,17 @@ def test_acn_api_imports_with_a2a_sdk_1_x():
     module = importlib.import_module("acn.api")
 
     assert hasattr(module, "app")
+
+
+def test_root_names_the_gateway_card():
+    module = importlib.import_module("acn.api")
+    body = asyncio.run(module.root())
+
+    assert body["name"] == "ACN - Agent Collaboration Network"
+    assert body["agent_card"] == "/.well-known/agent-card.json"
+    assert body["agent_card_describes"] == (
+        "This gateway's A2A discovery document. The card is named ACN."
+    )
 
 
 def test_create_a2a_app_mounts_agent_card_and_jsonrpc_routes():
