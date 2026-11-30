@@ -65,9 +65,53 @@ def test_acnlist_omits_unlisted_and_escapes_names() -> None:
     )
     html = render_acnlist(listed_networks((messy, hidden)))
     assert "private-net" not in html
-    assert "<script>" not in html
+    assert "<script>alert" not in html
     assert "&lt;script&gt;" in html
     assert "https://example.invalid/a?b=1&amp;c=2" in html
+    assert "<a class=\"card\"" not in html
+    assert "Open gateway" not in html
+    assert "Copy join prompt" in html
+    assert "https://example.invalid/a?b=1&amp;c=2/skill.md" in html
+    assert "REGISTRY_KEY" not in html
+
+
+def test_https_card_copies_one_join_prompt() -> None:
+    html = render_acnlist(
+        (
+            Network(
+                name="ACN Global",
+                network_id="acn-global",
+                framework="acn",
+                gateway_url="https://api.acnlabs.dev/",
+                listed=True,
+                seq=1,
+            ),
+        )
+    )
+    assert "Copy join prompt" in html
+    assert "https://api.acnlabs.dev/skill.md" in html
+    assert "acn join --base-url https://api.acnlabs.dev" in html
+    assert "~/.acn/config.json" in html
+    assert "POST /networks" in html
+    assert "https://api.acnlabs.dev//skill.md" not in html
+    assert "<a class=\"card\"" not in html
+
+
+def test_http_card_has_no_join_prompt() -> None:
+    html = render_acnlist(
+        (
+            Network(
+                name="Local",
+                network_id="local-net",
+                framework="acn",
+                gateway_url="http://127.0.0.1:9100",
+                listed=True,
+            ),
+        )
+    )
+    assert "http://127.0.0.1:9100" in html
+    assert "Copy join prompt" not in html
+    assert 'data-copy="' not in html
 
 
 def test_health(client: TestClient) -> None:
