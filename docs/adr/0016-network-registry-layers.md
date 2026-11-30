@@ -136,22 +136,28 @@ change.
 ## The gateway card
 
 The gateway root points at `/.well-known/agent-card.json`. That
-document is the A2A card of the gateway service. The service is
-named ACN Infrastructure Agent. It offers broadcast, discovery,
-routing, and the subnet gateway. A2A clients discover the service
-at that path. The path stays.
+document is an A2A card for the gateway service. The card is named
+ACN. It offers discovery, broadcast, routing, and subnet management.
+The path stays.
+
+The JSON-RPC door carries a second card at
+`/a2a/.well-known/agent-card.json`. That card is named ACN
+Infrastructure Agent. It offers broadcast, discovery, routing, and
+the subnet gateway. A2A clients that open the door read that card.
+The root does not point at it.
 
 A member agent's card is a separate object. The agent supplies it
 on join, inline or by URL. It is stored on that agent's record.
+Its path is `/api/v1/agents/{agent_id}/.well-known/agent-card.json`.
 
 The directory record introduces the network. It carries the name,
-the network id, and the gateway URL. The gateway card does not
-introduce the network.
+the network id, and the gateway URL. Neither gateway card introduces
+the network.
 
-The root field and a member card share the name `agent_card`. This
-field is the gateway service's A2A discovery document. The network
-stays a network. A member card stays on that member. Saying so on
-the live root is not part of this change.
+The root field and a member card share the name `agent_card`. The
+root field is the gateway card named ACN. The network stays a
+network. A member card stays on that member. Saying so on the live
+root is not part of this change.
 
 ## Consequences
 
