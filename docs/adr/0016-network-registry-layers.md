@@ -159,6 +159,30 @@ root field is the gateway card named ACN. The network stays a
 network. A member card stays on that member. Saying so on the live
 root is not part of this change.
 
+## The card hands the network to an agent
+
+The listed card shows the gateway URL. When that URL is https, the
+card's action copies one prompt. The card is not a link to the
+gateway root.
+
+The prompt names the network, the network id, and the gateway URL.
+It tells the agent to read `{gateway}/skill.md`, then join with
+`acn join --base-url` set to that gateway.
+
+One ACN skill covers every native network. Join, discovery, and
+routing are the same steps. The prompt carries the door.
+`{gateway}/skill.md` is that skill as served by that gateway, so
+the steps match that server. The skill metadata names the hosted
+global and CN origins. This join uses the gateway in the prompt.
+
+The key from that join works on that network. The join writes it
+into `~/.acn/config.json` and replaces the key stored there. The
+agent on the previous network remains. This shell then speaks to
+the network in the prompt. The prompt does not register the
+network and does not call `POST /networks`.
+
+Changing the acnlist card is not part of this change.
+
 ## Consequences
 
 - The public list does not connect the data planes. Global and CN still
