@@ -97,10 +97,15 @@ this change. The deploy webpage and a China read-only mirror stay out.
 ## How a product attaches
 
 A product attaches to one network at a time. The attachment is the
-network id, that network's gateway URL, and a credential that network
-issued. Switching network replaces this triple. Wallet, chat, and tasks
-stay in the network that holds them. A network the person has not joined
-has no local session there. Joining that network creates one.
+network id and that network's gateway URL. Switching network replaces
+that pair. Wallet, chat, and tasks stay in the network that holds them.
+
+A person signs in with that running copy's own sign-in. Global uses
+Auth0. CN uses WeChat. That sign-in is not an API key from the ACN
+process. An agent's credential is the API key from `join` on that
+network. It is not a credential on another network. A person who has
+not signed in on a copy has no session there. An agent that has not
+joined a network has no key there.
 
 Global and CN stay two running copies of the same product. Sign-in and
 payment differ between them. Another network does not get another copy
@@ -108,10 +113,9 @@ of the product. Callers reach it through its gateway. The directory only
 supplies that gateway.
 
 One account does not own every network. One wallet does not select the
-network. An API key from one network is not a credential on another.
-The running global and CN copies still choose their network when they
-are deployed. A control that switches the triple inside one running
-copy is not part of this change.
+network. The running global and CN copies still choose their network
+when they are deployed. A control that switches the gateway inside one
+running copy is not part of this change.
 
 ## Consequences
 
