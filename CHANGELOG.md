@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skill **1.0.20**: `register_onchain.py` opens `.env` with `O_NOFOLLOW` and refuses to read or write credentials through a symlink — a planted `.env` symlink could otherwise redirect the appended private key (and the permission fix) to an attacker-chosen file.
 - Skill **1.0.21**: one call on another network. Read `GET /networks/{id}` on the directory, then send one A2A `route` to that `gateway_url`. The directory does not carry the message. A key from the network you joined is not a sender on the other one.
 - acnlist cards: an https gateway copies one join prompt (name, network id, gateway, that gateway's `/skill.md`, and `acn join --base-url`). The card is not a link to the gateway root. The prompt does not register the network.
+- Gateway root: `GET /` still points `agent_card` at `/.well-known/agent-card.json`, and now says that path is this gateway's A2A discovery document, the card named ACN.
 
 ## [1.0.30] - 2026-10-20
 
