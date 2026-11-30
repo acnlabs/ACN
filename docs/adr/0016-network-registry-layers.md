@@ -133,6 +133,26 @@ sign-in there, or the agent has no key there. The global and CN
 hosts still each talk to one network. This index is not part of this
 change.
 
+## The gateway card
+
+The gateway root points at `/.well-known/agent-card.json`. That
+document is the A2A card of the gateway service. The service is
+named ACN Infrastructure Agent. It offers broadcast, discovery,
+routing, and the subnet gateway. A2A clients discover the service
+at that path. The path stays.
+
+A member agent's card is a separate object. The agent supplies it
+on join, inline or by URL. It is stored on that agent's record.
+
+The directory record introduces the network. It carries the name,
+the network id, and the gateway URL. The gateway card does not
+introduce the network.
+
+The root field and a member card share the name `agent_card`. This
+field is the gateway service's A2A discovery document. The network
+stays a network. A member card stays on that member. Saying so on
+the live root is not part of this change.
+
 ## Consequences
 
 - The public list does not connect the data planes. Global and CN still
