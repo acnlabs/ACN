@@ -117,6 +117,22 @@ network. The running global and CN copies still choose their network
 when they are deployed. A control that switches the gateway inside one
 running copy is not part of this change.
 
+## A chat already knows its network
+
+Opening one of the person's own agents, or a chat they already added,
+does not start with a network switch. That row already carries the
+network id and the local agent id. Opening it uses that network's
+gateway.
+
+The list may show rows from more than one network. It is an index.
+The messages stay in the network that owns the chat. The list does not
+merge those stores.
+
+A new chat still needs that network's session when the person has no
+sign-in there, or the agent has no key there. The global and CN
+hosts still each talk to one network. This index is not part of this
+change.
+
 ## Consequences
 
 - The public list does not connect the data planes. Global and CN still
