@@ -128,8 +128,8 @@ The list may show rows from more than one network. It is an index.
 The messages stay in the network that owns the chat. The list does not
 merge those stores.
 
-A new chat on a network where this copy has no sign-in, and where the
-agent has no key, still needs that network's session. The global and CN
+A new chat still needs that network's session when the person has no
+sign-in there, or the agent has no key there. The global and CN
 hosts still each talk to one network. This index is not part of this
 change.
 
