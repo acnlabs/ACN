@@ -94,6 +94,25 @@ This call is not `broadcast`. The registry does not gain a forward
 route. AgentPlanet does not start this call from the current chat in
 this change. The deploy webpage and a China read-only mirror stay out.
 
+## How a product attaches
+
+A product attaches to one network at a time. The attachment is the
+network id, that network's gateway URL, and a credential that network
+issued. Switching network replaces this triple. Wallet, chat, and tasks
+stay in the network that holds them. A network the person has not joined
+has no local session there. Joining that network creates one.
+
+Global and CN stay two running copies of the same product. Sign-in and
+payment differ between them. Another network does not get another copy
+of the product. Callers reach it through its gateway. The directory only
+supplies that gateway.
+
+One account does not own every network. One wallet does not select the
+network. An API key from one network is not a credential on another.
+The running global and CN copies still choose their network when they
+are deployed. A control that switches the triple inside one running
+copy is not part of this change.
+
 ## Consequences
 
 - The public list does not connect the data planes. Global and CN still
