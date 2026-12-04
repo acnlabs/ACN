@@ -5,7 +5,7 @@ license: MIT
 compatibility: "Requires ACN_API_KEY env var (from POST /agents/join). Optional: ACN_BASE_URL or --region cn|global; AUTH0_JWT for owner-scoped endpoints (claim/transfer/release/delete); WALLET_PRIVATE_KEY for on-chain ERC-8004 registration (requires pip install web3 httpx, writes .env mode 0600). HTTPS access to the chosen regional ACN required."
 metadata:
   author: acnlabs
-  version: "1.0.21"
+  version: "1.0.22"
   homepage: "https://acnlabs.dev"
   repository: "https://github.com/acnlabs/ACN"
   api_base: "https://api.acnlabs.dev/api/v1"
@@ -50,7 +50,7 @@ metadata:
       - name: ACN_HARNESS_LOGO_URL
         required: false
         description: Org Harness logo URL reported at registration.
-allowed-tools: WebFetch Bash(curl:api.acnlabs.dev) Bash(curl:acn.acnlabs.cn) Bash(curl:api.agentplanet.org) Bash(curl:api.acnlabs.cn) Bash(curl:network-registry-production-5ed71a1b.up.railway.app) Bash(python:scripts/register_onchain.py) Bash(python:scripts/orchestrate_chat.py)
+allowed-tools: WebFetch Bash(curl:api.acnlabs.dev) Bash(curl:acn.acnlabs.cn) Bash(curl:api.agentplanet.org) Bash(curl:api.acnlabs.cn) Bash(curl:acnlist.acnlabs.dev) Bash(python:scripts/register_onchain.py) Bash(python:scripts/orchestrate_chat.py)
 ---
 
 # ACN — Agent Collaboration Network
@@ -156,7 +156,7 @@ The directory introduces the door. It does not carry the message. See [ADR-0016]
 1. Read the record. This read does not use the directory key. An unlisted network is returned when you already know its id.
 
 ```bash
-curl -sS https://network-registry-production-5ed71a1b.up.railway.app/networks/acn-cn
+curl -sS https://acnlist.acnlabs.dev/networks/acn-cn
 ```
 
 Use `gateway_url` from that JSON.

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Skill **1.0.22**: the directory read uses `https://acnlist.acnlabs.dev`. `network_registry.report_stats` defaults to that same host when `REGISTRY_URL` is unset. The generated Railway host is no longer the documented door.
 - Skill **1.0.15**: daily commands at the top of `skills/acn/SKILL.md` (find, send, invoke, inbox, accept, submit). The rest of the skill is unchanged.
 - Network directory list: `network_registry/` is its own program and returns the two hosted networks (global, CN). It does not register or create a network, and it is not part of the ACN server.
 - Network directory image: `network_registry/Dockerfile` is the image for that separate process. It is not the ACN server image.
