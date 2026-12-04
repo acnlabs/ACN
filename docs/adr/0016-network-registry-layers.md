@@ -92,7 +92,7 @@ to that door. The registry does not carry the message.
 
 This call is not `broadcast`. The registry does not gain a forward
 route. AgentPlanet does not start this call from the current chat in
-this change. The deploy webpage and a China read-only mirror stay out.
+this change. The deploy webpage stays out.
 
 ## How a product attaches
 
@@ -182,6 +182,22 @@ the network in the prompt. The prompt does not register the
 network and does not call `POST /networks`.
 
 Changing the acnlist card is not part of this change.
+
+## The China page
+
+The writer stays one process, at `https://acnlist.acnlabs.dev`. Sequence
+numbers are assigned there. A second process does not take the registry
+key and does not assign sequence numbers.
+
+China serves the same pages from the existing CN host, at
+`https://acnlist.acnlabs.cn`. That process polls `GET /networks` on the
+writer and renders the last list it fetched. A failed poll keeps the
+previous list. It does not accept `POST`, `PATCH`, or `DELETE`.
+
+It runs in the `agentplanet-cn` compose project, on the same machine as
+the CN gateway. `acn.acnlabs.cn` stays that gateway. The mirror is a
+different process and a different name. The join prompt still names each
+network's own gateway.
 
 ## Consequences
 
