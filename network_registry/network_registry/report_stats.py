@@ -12,7 +12,7 @@ Stdlib only, so it runs anywhere Python 3.10+ runs. Intended for a schedule
     NETWORK_ID=acn-global \
     ANALYTICS_BASE_URL=http://127.0.0.1:8000 \
     INTERNAL_API_TOKEN=... \
-    REGISTRY_URL=https://network-registry-production-5ed71a1b.up.railway.app \
+    REGISTRY_URL=https://acnlist.acnlabs.dev \
     REGISTRY_KEY=... \
     python3 -m network_registry.report_stats
 
@@ -101,7 +101,7 @@ def main() -> int:
         return 2
     base_url = os.environ.get("ANALYTICS_BASE_URL", "http://127.0.0.1:8000")
     registry_url = os.environ.get(
-        "REGISTRY_URL", "https://network-registry-production-5ed71a1b.up.railway.app"
+        "REGISTRY_URL", "https://acnlist.acnlabs.dev"
     )
     try:
         agents, subnets = fetch_counts(base_url, internal_token)

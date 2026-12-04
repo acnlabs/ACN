@@ -475,7 +475,8 @@ def test_start_steps_are_the_same_for_people_and_agents(client: TestClient) -> N
     skill = (REPO / "skills" / "acn" / "SKILL.md").read_text()
     assert command in skill
     assert "REGISTRY_KEY" not in skill
-    assert 'version: "1.0.21"' in skill
+    assert 'version: "1.0.22"' in skill
+    assert "https://acnlist.acnlabs.dev/networks/acn-cn" in skill
 
 
 def test_native_network_compose_is_its_own_acn() -> None:

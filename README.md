@@ -135,7 +135,7 @@ uv run --project network_registry uvicorn network_registry.app:app --host 127.0.
 # removes a record; a seeded network comes back at the next start.
 # A network reports its own agents/subnets counts through PATCH;
 # `network_registry.report_stats` (stdlib-only) does it on a schedule.
-# https://network-registry-production-5ed71a1b.up.railway.app
+# https://acnlist.acnlabs.dev
 
 # Another native ACN on this machine. Own data, own port, own env file.
 # It does not start the directory and it does not register itself.
@@ -188,7 +188,7 @@ ACN provides official client SDKs for TypeScript/JavaScript and Python.
 
 | Server | Python `acn-client` | TypeScript `acn-client` | `@acnlabs/acn-cli` | Agent skill |
 |--------|---------------------|-------------------------|--------------------|-------------|
-| **1.0.1** (current) | **1.0.2** | **1.0.2** | **1.0.26** | **1.0.21** |
+| **1.0.1** (current) | **1.0.2** | **1.0.2** | **1.0.26** | **1.0.22** |
 | 1.0.0 | 1.0.0 | 1.0.0 | 1.0.0 | 1.0.0 |
 | 0.15.10 | 0.13.0 | 0.15.0 | 0.14.2 | 0.17.18 |
 
