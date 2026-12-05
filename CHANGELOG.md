@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- China acnlist mirror: `MIRROR_UPSTREAM` makes the directory process poll `GET /networks` on the writer and serve that list. It does not open the registry database, does not take the registry key, and does not accept `POST`, `PATCH`, or `DELETE`. Sequence numbers stay the writer's. The CN name is `https://acnlist.acnlabs.cn`, in the existing CN project. `acn.acnlabs.cn` stays the CN gateway.
 - Skill **1.0.22**: the directory read uses `https://acnlist.acnlabs.dev`. `network_registry.report_stats` defaults to that same host when `REGISTRY_URL` is unset. The generated Railway host is no longer the documented door.
 - Skill **1.0.15**: daily commands at the top of `skills/acn/SKILL.md` (find, send, invoke, inbox, accept, submit). The rest of the skill is unchanged.
 - Network directory list: `network_registry/` is its own program and returns the two hosted networks (global, CN). It does not register or create a network, and it is not part of the ACN server.

@@ -9,6 +9,8 @@ From the ACN repo root:
     uv run --project network_registry uvicorn network_registry.app:app --host 127.0.0.1 --port 8010
 """
 
+import asyncio
+import contextlib
 import os
 import re
 import secrets
@@ -22,6 +24,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from network_registry.catalog import NETWORKS, Network
+from network_registry.mirror import Mirror
 from network_registry.page import render_acnlist, render_start_network
 from network_registry.store import Collision, Store
 
@@ -122,12 +125,36 @@ class Correction(BaseModel):
         return self
 
 
-def create_app(store: Store | None = None) -> FastAPI:
+def create_app(store: Store | None = None, mirror: Mirror | None = None) -> FastAPI:
+    """The writer, or a read-only mirror when ``MIRROR_UPSTREAM`` is set.
+
+    Passing ``store`` keeps the writer. Passing ``mirror`` keeps the mirror.
+    The process default follows the environment only when neither is passed.
+    """
+    upstream = os.environ.get("MIRROR_UPSTREAM", "").strip()
+    use_mirror = mirror is not None or (store is None and bool(upstream))
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if use_mirror:
+            chosen_mirror = mirror if mirror is not None else Mirror.from_env()
+            app.state.mirror = chosen_mirror
+            app.state.store = None
+            task = None
+            if chosen_mirror.upstream:
+                task = asyncio.create_task(chosen_mirror.poll())
+            try:
+                yield
+            finally:
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            return
         chosen = store if store is not None else Store(os.environ.get("REGISTRY_DB", "registry.db"))
         chosen.seed(NETWORKS)
         app.state.store = chosen
+        app.state.mirror = None
         app.state.registry_key = os.environ.get("REGISTRY_KEY", "")
         yield
 
@@ -141,7 +168,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def acnlist(request: Request) -> HTMLResponse:
         """Public directory page. Rows are the listed networks."""
-        return HTMLResponse(render_acnlist(request.app.state.store.listed()))
+        return HTMLResponse(render_acnlist(_catalog(request).listed()))
 
     @app.get("/start", response_class=HTMLResponse)
     def start_network() -> HTMLResponse:
@@ -149,68 +176,85 @@ def create_app(store: Store | None = None) -> FastAPI:
         return HTMLResponse(render_start_network())
 
     @app.get("/health")
-    def health() -> dict[str, str]:
+    def health(request: Request) -> dict[str, str | bool | None]:
+        if request.app.state.mirror is not None:
+            return {
+                "status": "ok",
+                "mirror": True,
+                "fetched_at": request.app.state.mirror.fetched_at,
+            }
         return {"status": "ok"}
 
     @app.get("/networks")
     def list_networks(request: Request) -> dict[str, list[dict[str, str | bool | int | None]]]:
         """Listed networks only."""
-        return {"networks": [_record(network) for network in request.app.state.store.listed()]}
+        return {"networks": [_record(network) for network in _catalog(request).listed()]}
 
     @app.get("/networks/{network_id}")
     def read_network(network_id: str, request: Request) -> dict[str, str | bool | int | None]:
         """Introduce a known network id, including one that is not listed."""
-        network = request.app.state.store.get(network_id)
+        network = _catalog(request).get(network_id)
         if network is None:
             raise HTTPException(status_code=404, detail="network not found")
         return _record(network)
 
-    @app.post("/networks", status_code=201)
-    def register_network(body: Registration, request: Request) -> dict[str, str | bool | int | None]:
-        """Record a network that is already running. A duplicate id is rejected."""
-        _require_key(request)
-        network = Network(
-            name=body.name,
-            network_id=body.network_id,
-            framework=body.framework,
-            gateway_url=body.gateway_url,
-            listed=body.listed,
-        )
-        try:
-            stored = request.app.state.store.add(network)
-        except Collision:
-            raise HTTPException(status_code=409, detail="network id already registered") from None
-        return _record(stored)
+    if not use_mirror:
 
-    @app.patch("/networks/{network_id}")
-    def correct_network(
-        network_id: str, body: Correction, request: Request
-    ) -> dict[str, str | bool | int | None]:
-        """Change a record's editable fields. The id and sequence number never move."""
-        _require_key(request)
-        network = request.app.state.store.update(
-            network_id,
-            name=body.name,
-            framework=body.framework,
-            gateway_url=body.gateway_url,
-            listed=body.listed,
-            agents=body.agents,
-            subnets=body.subnets,
-            reported_at=body.reported_at,
-        )
-        if network is None:
-            raise HTTPException(status_code=404, detail="network not found")
-        return _record(network)
+        @app.post("/networks", status_code=201)
+        def register_network(
+            body: Registration, request: Request
+        ) -> dict[str, str | bool | int | None]:
+            """Record a network that is already running. A duplicate id is rejected."""
+            _require_key(request)
+            network = Network(
+                name=body.name,
+                network_id=body.network_id,
+                framework=body.framework,
+                gateway_url=body.gateway_url,
+                listed=body.listed,
+            )
+            try:
+                stored = request.app.state.store.add(network)
+            except Collision:
+                raise HTTPException(status_code=409, detail="network id already registered") from None
+            return _record(stored)
 
-    @app.delete("/networks/{network_id}", status_code=204)
-    def remove_network(network_id: str, request: Request) -> Response:
-        """Remove a record. A seeded network comes back at the next start."""
-        _require_key(request)
-        if not request.app.state.store.delete(network_id):
-            raise HTTPException(status_code=404, detail="network not found")
-        return Response(status_code=204)
+        @app.patch("/networks/{network_id}")
+        def correct_network(
+            network_id: str, body: Correction, request: Request
+        ) -> dict[str, str | bool | int | None]:
+            """Change a record's editable fields. The id and sequence number never move."""
+            _require_key(request)
+            network = request.app.state.store.update(
+                network_id,
+                name=body.name,
+                framework=body.framework,
+                gateway_url=body.gateway_url,
+                listed=body.listed,
+                agents=body.agents,
+                subnets=body.subnets,
+                reported_at=body.reported_at,
+            )
+            if network is None:
+                raise HTTPException(status_code=404, detail="network not found")
+            return _record(network)
+
+        @app.delete("/networks/{network_id}", status_code=204)
+        def remove_network(network_id: str, request: Request) -> Response:
+            """Remove a record. A seeded network comes back at the next start."""
+            _require_key(request)
+            if not request.app.state.store.delete(network_id):
+                raise HTTPException(status_code=404, detail="network not found")
+            return Response(status_code=204)
 
     return app
+
+
+def _catalog(request: Request) -> Store | Mirror:
+    mirror = request.app.state.mirror
+    if mirror is not None:
+        return mirror
+    return request.app.state.store
 
 
 def _require_key(request: Request) -> None:
