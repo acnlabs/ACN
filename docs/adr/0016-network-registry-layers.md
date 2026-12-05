@@ -197,7 +197,8 @@ previous list. It does not accept `POST`, `PATCH`, or `DELETE`.
 It runs in the `agentplanet-cn` compose project, on the same machine as
 the CN gateway. `acn.acnlabs.cn` stays that gateway. The mirror is a
 different process and a different name. The join prompt still names each
-network's own gateway.
+network's own gateway. Starting that process on the CN host is not part
+of this change.
 
 ## Consequences
 
