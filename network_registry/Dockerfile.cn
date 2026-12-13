@@ -1,0 +1,29 @@
+# China host image for the read-only directory mirror.
+# Railway keeps Dockerfile, which copies uv from ghcr.io.
+# This host cannot pull that image, and uv then stalls on the lockfile's
+# files.pythonhosted.org URLs. The CN compose file sets dockerfile: Dockerfile.cn.
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml ./
+COPY network_registry ./network_registry
+COPY entrypoint.sh /entrypoint.sh
+
+RUN python -m venv /app/.venv \
+    && /app/.venv/bin/pip install --no-cache-dir -i https://mirrors.cloud.tencent.com/pypi/simple . \
+    && useradd --no-create-home --shell /bin/false appuser \
+    && chown -R appuser:appuser /app \
+    && chmod 755 /entrypoint.sh
+
+ENV PATH="/app/.venv/bin:$PATH"
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+    CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
+
+ENTRYPOINT ["/entrypoint.sh"]
