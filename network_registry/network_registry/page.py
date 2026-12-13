@@ -127,10 +127,13 @@ def render_acnlist(records: tuple[Network, ...], lang: str = "en", origin: str =
         lead = f'<p class="intro">{text["intro"]}</p>'
     links = ""
     if text["html_lang"] == "zh-Hans" and origin:
-        api = escape(f"{origin.rstrip('/')}/networks", quote=True)
+        root = origin.rstrip("/")
+        api = escape(f"{root}/networks", quote=True)
+        skill = escape(f"{root}/skill.md", quote=True)
         links = (
             '<nav class="links">'
             '<a href="https://github.com/acnlabs/ACN" target="_blank" rel="noopener">代码</a>'
+            f'<a href="{skill}">Skill</a>'
             f'<a href="{api}">API</a>'
             "</nav>"
         )
