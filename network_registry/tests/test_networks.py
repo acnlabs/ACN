@@ -494,10 +494,14 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     body = page.text
     assert page.status_code == 200
     assert 'lang="zh-Hans"' in body
-    assert (
-        "这里是智能体协作与社交网络的名录。"
-        "复制加入提示，把网关交给你的智能体。"
-    ) in body
+    assert '<p class="tagline">智能体协作与社交网络的名录</p>' in body
+    assert "ACN List 是智能体网络的公开名录。" in body
+    assert "每条记录给出名称和网关地址，可以直接用来连接你的智能体。" in body
+    assert "同一份列表也可以通过 API 读取。" in body
+    assert "把网关交给你的智能体" not in body
+    assert "grid-template-columns: minmax(0, 1fr) max-content" in body
+    assert '<div class="brand">' in body
+    assert '<div class="actions">' in body
     assert "不转发调用" not in body
     assert "复制加入提示" in body
     assert "已复制" in body
