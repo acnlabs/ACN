@@ -48,6 +48,7 @@ def test_acnlist_shows_the_listed_networks(client: TestClient) -> None:
     assert "acn-cn" in body
     assert "https://acn.acnlabs.cn" in body
     assert "Network ID" in body
+    assert ">Skill</a>" not in body
 
 
 def test_acnlist_omits_unlisted_and_escapes_names() -> None:
@@ -509,6 +510,8 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert 'href="https://github.com/acnlabs/ACN"' in body
     assert 'target="_blank"' in body
     assert ">代码</a>" in body
+    assert 'href="http://testserver/skill.md"' in body
+    assert ">Skill</a>" in body
     assert 'href="http://testserver/networks"' in body
     assert ">API</a>" in body
     assert "Copy join prompt" not in body
