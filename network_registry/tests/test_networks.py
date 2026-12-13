@@ -516,7 +516,7 @@ def test_chinese_card_does_not_translate_a_registered_name() -> None:
         lang="zh",
     )
     assert "ACN CN" in html
-    assert "<dt>代理</dt>" in html
+    assert "<dt>智能体</dt>" in html
     assert "自报" in html
     assert "&lt;b&gt;yesterday&lt;/b&gt;" in html
     assert "self-reported" not in html
