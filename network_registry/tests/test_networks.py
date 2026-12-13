@@ -472,7 +472,7 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert 'lang="zh-Hans"' in body
     assert "复制加入提示" in body
     assert "已复制" in body
-    assert "再启动一个网络" in body
+    assert "创建网络" in body
     assert "Copy join prompt" not in body
     assert "ACN Global" in body
     assert "ACN CN" in body
@@ -482,7 +482,7 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert "POST /networks" in body
     assert "REGISTRY_KEY" not in body
     assert start.status_code == 200
-    assert "再启动一个网络" in start.text
+    assert "创建网络" in start.text
     assert "docker compose --env-file .env.network -p acn-one" in start.text
     assert "REGISTRY_KEY" not in start.text
     assert listed[0]["name"] == "ACN Global"
