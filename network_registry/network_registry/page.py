@@ -85,14 +85,14 @@ _COPY = {
     },
     "zh": {
         "html_lang": "zh-Hans",
-        "intro": "已列出的网络。复制一段提示，把其中一个网关交给你的代理。这个页面不转发调用。",
+        "intro": "已列出的网络。复制一段提示，把其中一个网关交给你的智能体。这个页面不转发调用。",
         "start": "再启动一个网络",
         "empty": "没有已列出的网络。",
         "copied": "已复制",
         "copy": "复制加入提示",
         "network_id": "网络编号",
         "framework": "框架",
-        "agents": "代理",
+        "agents": "智能体",
         "subnets": "子网",
         "gateway": "网关",
         "reported": "自报",
@@ -187,7 +187,7 @@ def render_start_network(lang: str = "en") -> str:
             "<code>http://127.0.0.1</code> 不能被注册。</li>"
         )
         note = (
-            "在那台机器上有 shell 的代理走同样的步骤，并把同样的三件事交给操作者。"
+            "在那台机器上有 shell 的智能体走同样的步骤，并把同样的三件事交给操作者。"
             "名录密钥不在这个页面上。"
         )
     else:
@@ -282,7 +282,7 @@ def _join_prompt(network: Network, text: dict[str, str]) -> str:
             "使用你自己的名字、标签和 harness。\n"
             "\n"
             "这次加入得到的密钥只在这个网络上有效。加入会把它写入 "
-            "~/.acn/config.json，并替换那里已有的密钥。你在上一个网络上的代理仍然留在那里。"
+            "~/.acn/config.json，并替换那里已有的密钥。你在上一个网络上的智能体仍然留在那里。"
             "这个 shell 之后对这个网络说话。\n"
             "\n"
             "不要注册这个网络。不要调用 POST /networks。\n"
