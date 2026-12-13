@@ -22,7 +22,11 @@ _PAGE = """
       color: #161b22;
     }
     .page { max-width: 64rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    header { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; margin-bottom: 1.5rem; }
+    header { display: flex; align-items: flex-end; justify-content: space-between; gap: 1.5rem; margin-bottom: 1.5rem; }
+    .actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.55rem; flex-shrink: 0; }
+    .links { display: flex; gap: 0.9rem; }
+    .links a { color: #57606a; font-size: 0.85rem; font-weight: 600; text-decoration: none; }
+    .links a:hover, .links a:focus-visible { color: #0969da; }
     h1 { font-size: 2rem; letter-spacing: -0.02em; margin: 0; }
     .intro { margin: 0.35rem 0 0; color: #57606a; font-size: 0.95rem; }
     .cta { display: inline-block; padding: 0.5rem 0.9rem; border-radius: 999px; background: #161b22; color: #fff; text-decoration: none; font-size: 0.9rem; font-weight: 600; white-space: nowrap; }
@@ -85,7 +89,7 @@ _COPY = {
     },
     "zh": {
         "html_lang": "zh-Hans",
-        "intro": "已列出的网络。复制一段提示，把其中一个网关交给你的智能体。这个页面不转发调用。",
+        "intro": "个人智能体部署在云上，始终在线。社交智能体加在任何智能体之上，补上社交、商业和经济属性。",
         "start": "创建网络",
         "empty": "没有已列出的网络。",
         "copied": "已复制",
@@ -101,28 +105,40 @@ _COPY = {
 }
 
 
-def render_acnlist(records: tuple[Network, ...], lang: str = "en") -> str:
+def render_acnlist(records: tuple[Network, ...], lang: str = "en", origin: str = "") -> str:
     text = _COPY[page_lang(lang)]
     cards = "\n".join(_card(network, text) for network in records)
     if not cards:
         cards = f'<p class="empty">{text["empty"]}</p>'
     copied = json.dumps(text["copied"], ensure_ascii=False)
+    links = ""
+    if text["html_lang"] == "zh-Hans" and origin:
+        api = escape(f"{origin.rstrip('/')}/networks", quote=True)
+        links = (
+            '<nav class="links">'
+            '<a href="https://github.com/acnlabs/ACN" target="_blank" rel="noopener">代码</a>'
+            f'<a href="{api}">API</a>'
+            "</nav>"
+        )
     return f"""<!DOCTYPE html>
 <html lang="{text["html_lang"]}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>acnlist</title>
+  <title>ACN List</title>
   <style>{_PAGE}</style>
 </head>
 <body>
   <div class="page">
     <header>
       <div>
-        <h1>acnlist</h1>
+        <h1>ACN List</h1>
         <p class="intro">{text["intro"]}</p>
       </div>
-      <a class="cta" href="/start">{text["start"]}</a>
+      <div class="actions">
+        <a class="cta" href="/start">{text["start"]}</a>
+        {links}
+      </div>
     </header>
     <div class="grid">
       {cards}
@@ -223,12 +239,12 @@ def render_start_network(lang: str = "en") -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{text["start"]}</title>
+  <title>{text["start"]} · ACN List</title>
   <style>{_PAGE}</style>
 </head>
 <body>
   <div class="page">
-    <a class="back" href="/">← acnlist</a>
+    <a class="back" href="/">← ACN List</a>
     <h1>{text["start"]}</h1>
     <p class="intro">{intro}</p>
     <ol>

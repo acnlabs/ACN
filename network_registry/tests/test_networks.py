@@ -39,7 +39,7 @@ def test_acnlist_shows_the_listed_networks(client: TestClient) -> None:
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     body = response.text
-    assert "acnlist" in body
+    assert "ACN List" in body
     assert "ACN Global" in body
     assert "acn-global" in body
     assert "https://api.acnlabs.dev" in body
@@ -470,9 +470,19 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     body = page.text
     assert page.status_code == 200
     assert 'lang="zh-Hans"' in body
+    assert (
+        "个人智能体部署在云上，始终在线。"
+        "社交智能体加在任何智能体之上，补上社交、商业和经济属性。"
+    ) in body
+    assert "不转发调用" not in body
     assert "复制加入提示" in body
     assert "已复制" in body
     assert "创建网络" in body
+    assert 'href="https://github.com/acnlabs/ACN"' in body
+    assert 'target="_blank"' in body
+    assert ">代码</a>" in body
+    assert 'href="http://testserver/networks"' in body
+    assert ">API</a>" in body
     assert "Copy join prompt" not in body
     assert "ACN Global" in body
     assert "ACN CN" in body
@@ -482,6 +492,7 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert "POST /networks" in body
     assert "REGISTRY_KEY" not in body
     assert start.status_code == 200
+    assert "<title>创建网络 · ACN List</title>" in start.text
     assert "创建网络" in start.text
     assert "docker compose --env-file .env.network -p acn-one" in start.text
     assert "REGISTRY_KEY" not in start.text
@@ -530,6 +541,7 @@ def test_start_steps_are_the_same_for_people_and_agents(client: TestClient) -> N
     page = client.get("/start")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
+    assert "<title>Start another network · ACN List</title>" in page.text
     assert command in page.text
     assert "REGISTRY_KEY" not in page.text
     assert "<form" not in page.text
