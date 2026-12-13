@@ -197,8 +197,10 @@ previous list. It does not accept `POST`, `PATCH`, or `DELETE`.
 It runs in the `agentplanet-cn` compose project, on the same machine as
 the CN gateway. `acn.acnlabs.cn` stays that gateway. The mirror is a
 different process and a different name. The join prompt still names each
-network's own gateway. Starting that process on the CN host is not part
-of this change.
+network's own gateway. That process sets `PAGE_LANG=zh`, so the page and
+the copied prompt are Chinese. The writer leaves `PAGE_LANG` unset and
+stays English. Registered names, commands, and gateway URLs stay as stored.
+Starting that process on the CN host is not part of this change.
 
 ## Consequences
 

@@ -15,6 +15,7 @@ KEY = "test-registry-key"
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.delenv("PAGE_LANG", raising=False)
     monkeypatch.setenv("REGISTRY_KEY", KEY)
     application = create_app(Store(tmp_path / "registry.db"))
     with TestClient(application) as test_client:
@@ -457,6 +458,68 @@ def test_directory_is_not_part_of_the_acn_server() -> None:
     assert "acn.api:app" in dockerfile
     assert "network_registry" not in dockerfile
     assert "network_registry" not in compose
+
+
+def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PAGE_LANG", "zh")
+    monkeypatch.setenv("REGISTRY_KEY", KEY)
+    with TestClient(create_app(Store(tmp_path / "registry.db"))) as client:
+        page = client.get("/")
+        start = client.get("/start")
+        listed = client.get("/networks").json()["networks"]
+    body = page.text
+    assert page.status_code == 200
+    assert 'lang="zh-Hans"' in body
+    assert "复制加入提示" in body
+    assert "已复制" in body
+    assert "再启动一个网络" in body
+    assert "Copy join prompt" not in body
+    assert "ACN Global" in body
+    assert "ACN CN" in body
+    assert "acn join --base-url https://api.acnlabs.dev" in body
+    assert "https://api.acnlabs.dev/skill.md" in body
+    assert "Join this ACN network" not in body
+    assert "POST /networks" in body
+    assert "REGISTRY_KEY" not in body
+    assert start.status_code == 200
+    assert "再启动一个网络" in start.text
+    assert "docker compose --env-file .env.network -p acn-one" in start.text
+    assert "REGISTRY_KEY" not in start.text
+    assert listed[0]["name"] == "ACN Global"
+
+
+def test_unknown_page_lang_stays_english(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PAGE_LANG", "fr")
+    monkeypatch.setenv("REGISTRY_KEY", KEY)
+    with TestClient(create_app(Store(tmp_path / "registry.db"))) as client:
+        body = client.get("/").text
+    assert "Copy join prompt" in body
+    assert 'lang="en"' in body
+    assert "复制加入提示" not in body
+
+
+def test_chinese_card_does_not_translate_a_registered_name() -> None:
+    html = render_acnlist(
+        (
+            Network(
+                name="ACN CN",
+                network_id="acn-cn",
+                framework="acn",
+                gateway_url="https://acn.acnlabs.cn",
+                listed=True,
+                seq=2,
+                agents=4,
+                subnets=1,
+                reported_at="<b>yesterday</b>",
+            ),
+        ),
+        lang="zh",
+    )
+    assert "ACN CN" in html
+    assert "<dt>代理</dt>" in html
+    assert "自报" in html
+    assert "&lt;b&gt;yesterday&lt;/b&gt;" in html
+    assert "self-reported" not in html
 
 
 def test_start_steps_are_the_same_for_people_and_agents(client: TestClient) -> None:

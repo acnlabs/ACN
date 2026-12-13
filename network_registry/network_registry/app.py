@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from network_registry.catalog import NETWORKS, Network
 from network_registry.mirror import Mirror
-from network_registry.page import render_acnlist, render_start_network
+from network_registry.page import page_lang, render_acnlist, render_start_network
 from network_registry.store import Collision, Store
 
 _ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
@@ -133,6 +133,7 @@ def create_app(store: Store | None = None, mirror: Mirror | None = None) -> Fast
     """
     upstream = os.environ.get("MIRROR_UPSTREAM", "").strip()
     use_mirror = mirror is not None or (store is None and bool(upstream))
+    lang = page_lang(os.environ.get("PAGE_LANG"))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -168,12 +169,12 @@ def create_app(store: Store | None = None, mirror: Mirror | None = None) -> Fast
     @app.get("/", response_class=HTMLResponse)
     def acnlist(request: Request) -> HTMLResponse:
         """Public directory page. Rows are the listed networks."""
-        return HTMLResponse(render_acnlist(_catalog(request).listed()))
+        return HTMLResponse(render_acnlist(_catalog(request).listed(), lang))
 
     @app.get("/start", response_class=HTMLResponse)
     def start_network() -> HTMLResponse:
         """Steps for starting another native ACN. Does not register it."""
-        return HTMLResponse(render_start_network())
+        return HTMLResponse(render_start_network(lang))
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str | bool | None]:
