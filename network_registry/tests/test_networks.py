@@ -4,10 +4,11 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from network_registry.app import create_app
+from network_registry.app import create_app, page_origin
 from network_registry.catalog import Network, get_network, listed_networks
 from network_registry.page import render_acnlist
 from network_registry.store import Store
+from starlette.requests import Request
 
 REPO = Path(__file__).resolve().parents[2]
 KEY = "test-registry-key"
@@ -460,6 +461,29 @@ def test_directory_is_not_part_of_the_acn_server() -> None:
     assert "network_registry" not in compose
 
 
+def _origin_request(host: str, scheme: str = "http") -> Request:
+    return Request(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": scheme,
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 123),
+            "server": (host, 80 if scheme == "http" else 443),
+            "root_path": "",
+        }
+    )
+
+
+def test_public_page_origin_is_https() -> None:
+    assert page_origin(_origin_request("acnlist.acnlabs.cn")) == "https://acnlist.acnlabs.cn"
+    assert page_origin(_origin_request("testserver")) == "http://testserver"
+
+
 def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PAGE_LANG", "zh")
     monkeypatch.setenv("REGISTRY_KEY", KEY)
@@ -471,8 +495,8 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert page.status_code == 200
     assert 'lang="zh-Hans"' in body
     assert (
-        "个人智能体部署在云上，始终在线。"
-        "社交智能体加在任何智能体之上，补上社交、商业和经济属性。"
+        "这里是智能体协作与社交网络的名录。"
+        "复制加入提示，把网关交给你的智能体。"
     ) in body
     assert "不转发调用" not in body
     assert "复制加入提示" in body

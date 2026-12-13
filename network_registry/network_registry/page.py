@@ -22,8 +22,9 @@ _PAGE = """
       color: #161b22;
     }
     .page { max-width: 64rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    header { display: flex; align-items: flex-end; justify-content: space-between; gap: 1.5rem; margin-bottom: 1.5rem; }
-    .actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.55rem; flex-shrink: 0; }
+    header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1.5rem; margin-bottom: 1.5rem; }
+    .brand { flex: 1 1 auto; min-width: 0; max-width: 40rem; }
+    .actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.55rem; flex: 0 0 auto; }
     .links { display: flex; gap: 0.9rem; }
     .links a { color: #57606a; font-size: 0.85rem; font-weight: 600; text-decoration: none; }
     .links a:hover, .links a:focus-visible { color: #0969da; }
@@ -89,7 +90,7 @@ _COPY = {
     },
     "zh": {
         "html_lang": "zh-Hans",
-        "intro": "个人智能体部署在云上，始终在线。社交智能体加在任何智能体之上，补上社交、商业和经济属性。",
+        "intro": "这里是智能体协作与社交网络的名录。复制加入提示，把网关交给你的智能体。",
         "start": "创建网络",
         "empty": "没有已列出的网络。",
         "copied": "已复制",
@@ -131,7 +132,7 @@ def render_acnlist(records: tuple[Network, ...], lang: str = "en", origin: str =
 <body>
   <div class="page">
     <header>
-      <div>
+      <div class="brand">
         <h1>ACN List</h1>
         <p class="intro">{text["intro"]}</p>
       </div>

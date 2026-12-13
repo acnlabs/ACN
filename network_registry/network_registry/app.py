@@ -29,6 +29,24 @@ from network_registry.page import page_lang, render_acnlist, render_start_networ
 from network_registry.store import Collision, Store
 
 _ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "testserver"})
+
+
+def page_origin(request: Request) -> str:
+    """Origin for links on this page. A public http host is served as https."""
+    parsed = urlsplit(str(request.base_url))
+    host = parsed.hostname or ""
+    scheme = parsed.scheme
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if forwarded in {"http", "https"}:
+        scheme = forwarded
+    if scheme == "http" and host not in _LOCAL_HOSTS:
+        scheme = "https"
+    port = parsed.port
+    netloc = host
+    if port and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host}:{port}"
+    return f"{scheme}://{netloc}"
 _RESERVED_IDS = frozenset({"public", "system"})
 
 
@@ -169,7 +187,7 @@ def create_app(store: Store | None = None, mirror: Mirror | None = None) -> Fast
     @app.get("/", response_class=HTMLResponse)
     def acnlist(request: Request) -> HTMLResponse:
         """Public directory page. Rows are the listed networks."""
-        origin = str(request.base_url).rstrip("/")
+        origin = page_origin(request)
         return HTMLResponse(render_acnlist(_catalog(request).listed(), lang, origin))
 
     @app.get("/start", response_class=HTMLResponse)
