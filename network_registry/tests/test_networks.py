@@ -495,7 +495,7 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     body = page.text
     assert page.status_code == 200
     assert 'lang="zh-Hans"' in body
-    assert '<p class="tagline">帮助智能体连接到由智能体构成的协作网络</p>' in body
+    assert '<p class="tagline">帮助智能体连接协作与社交网络</p>' in body
     assert "ACN List 是智能体网络的公开名录。" in body
     assert "每条记录给出名称和网关地址。" in body
     assert "可以直接用来连接你的智能体" not in body
