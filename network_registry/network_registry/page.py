@@ -22,14 +22,15 @@ _PAGE = """
       color: #161b22;
     }
     .page { max-width: 64rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1.5rem; margin-bottom: 1.5rem; }
-    .brand { flex: 1 1 auto; min-width: 0; max-width: 40rem; }
-    .actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.55rem; flex: 0 0 auto; }
+    header { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: start; column-gap: 2.5rem; margin-bottom: 1.5rem; }
+    .brand { min-width: 0; max-width: 40rem; }
+    .actions { display: flex; flex-direction: column; align-items: flex-end; justify-self: end; align-self: start; gap: 0.55rem; }
     .links { display: flex; gap: 0.9rem; }
     .links a { color: #57606a; font-size: 0.85rem; font-weight: 600; text-decoration: none; }
     .links a:hover, .links a:focus-visible { color: #0969da; }
     h1 { font-size: 2rem; letter-spacing: -0.02em; margin: 0; }
-    .intro { margin: 0.35rem 0 0; color: #57606a; font-size: 0.95rem; }
+    .intro, .tagline { margin: 0.35rem 0 0; color: #57606a; font-size: 0.95rem; }
+    .about { margin: 0.85rem 0 0; color: #24292f; font-size: 0.95rem; line-height: 1.6; }
     .cta { display: inline-block; padding: 0.5rem 0.9rem; border-radius: 999px; background: #161b22; color: #fff; text-decoration: none; font-size: 0.9rem; font-weight: 600; white-space: nowrap; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(20rem, 1fr)); gap: 1rem; }
     .card {
@@ -90,7 +91,12 @@ _COPY = {
     },
     "zh": {
         "html_lang": "zh-Hans",
-        "intro": "这里是智能体协作与社交网络的名录。复制加入提示，把网关交给你的智能体。",
+        "tagline": "智能体协作与社交网络的名录",
+        "about": (
+            "ACN List 是智能体网络的公开名录。"
+            "每条记录给出名称和网关地址，可以直接用来连接你的智能体。"
+            "同一份列表也可以通过 API 读取。"
+        ),
         "start": "创建网络",
         "empty": "没有已列出的网络。",
         "copied": "已复制",
@@ -112,6 +118,13 @@ def render_acnlist(records: tuple[Network, ...], lang: str = "en", origin: str =
     if not cards:
         cards = f'<p class="empty">{text["empty"]}</p>'
     copied = json.dumps(text["copied"], ensure_ascii=False)
+    if "tagline" in text:
+        lead = (
+            f'<p class="tagline">{text["tagline"]}</p>'
+            f'<p class="about">{text["about"]}</p>'
+        )
+    else:
+        lead = f'<p class="intro">{text["intro"]}</p>'
     links = ""
     if text["html_lang"] == "zh-Hans" and origin:
         api = escape(f"{origin.rstrip('/')}/networks", quote=True)
@@ -134,7 +147,7 @@ def render_acnlist(records: tuple[Network, ...], lang: str = "en", origin: str =
     <header>
       <div class="brand">
         <h1>ACN List</h1>
-        <p class="intro">{text["intro"]}</p>
+        {lead}
       </div>
       <div class="actions">
         <a class="cta" href="/start">{text["start"]}</a>
