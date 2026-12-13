@@ -30,7 +30,10 @@ HIDDEN = Network(
 )
 
 
-def test_mirror_serves_the_writers_list_and_refuses_writes() -> None:
+def test_mirror_serves_the_writers_list_and_refuses_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PAGE_LANG", raising=False)
     mirror = Mirror((CN, HIDDEN), fetched_at="2026-12-04T09:00:00+00:00")
     with TestClient(create_app(mirror=mirror)) as client:
         page = client.get("/")

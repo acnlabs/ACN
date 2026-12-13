@@ -1,12 +1,16 @@
 """acnlist, the public page of the directory.
 
 Cards come from the listed catalog. Gateway URLs are not written into this file.
+``PAGE_LANG=zh`` renders the China process in Chinese. Unset, the page stays English.
 """
 
+import json
 from datetime import UTC, datetime
 from html import escape
 
 from network_registry.catalog import Network
+
+_LANGS = frozenset({"en", "zh"})
 
 _PAGE = """
     :root { color-scheme: light; }
@@ -54,12 +58,57 @@ _PAGE = """
 """
 
 
-def render_acnlist(records: tuple[Network, ...]) -> str:
-    cards = "\n".join(_card(network) for network in records)
+def page_lang(raw: str | None) -> str:
+    """``zh`` or ``en``. Anything else, including an empty value, stays English."""
+    chosen = (raw or "").strip().lower()
+    return chosen if chosen in _LANGS else "en"
+
+
+_COPY = {
+    "en": {
+        "html_lang": "en",
+        "intro": (
+            "Listed networks. Copy a prompt to hand one gateway to your agent. "
+            "This page does not carry the call."
+        ),
+        "start": "Start another network",
+        "empty": "No listed networks.",
+        "copied": "Copied",
+        "copy": "Copy join prompt",
+        "network_id": "Network ID",
+        "framework": "Framework",
+        "agents": "Agents",
+        "subnets": "Subnets",
+        "gateway": "Gateway",
+        "reported": "self-reported",
+        "just_now": "just now",
+    },
+    "zh": {
+        "html_lang": "zh-Hans",
+        "intro": "已列出的网络。复制一段提示，把其中一个网关交给你的代理。这个页面不转发调用。",
+        "start": "再启动一个网络",
+        "empty": "没有已列出的网络。",
+        "copied": "已复制",
+        "copy": "复制加入提示",
+        "network_id": "网络编号",
+        "framework": "框架",
+        "agents": "代理",
+        "subnets": "子网",
+        "gateway": "网关",
+        "reported": "自报",
+        "just_now": "刚刚",
+    },
+}
+
+
+def render_acnlist(records: tuple[Network, ...], lang: str = "en") -> str:
+    text = _COPY[page_lang(lang)]
+    cards = "\n".join(_card(network, text) for network in records)
     if not cards:
-        cards = '<p class="empty">No listed networks.</p>'
+        cards = f'<p class="empty">{text["empty"]}</p>'
+    copied = json.dumps(text["copied"], ensure_ascii=False)
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{text["html_lang"]}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -71,9 +120,9 @@ def render_acnlist(records: tuple[Network, ...]) -> str:
     <header>
       <div>
         <h1>acnlist</h1>
-        <p class="intro">Listed networks. Copy a prompt to hand one gateway to your agent. This page does not carry the call.</p>
+        <p class="intro">{text["intro"]}</p>
       </div>
-      <a class="cta" href="/start">Start another network</a>
+      <a class="cta" href="/start">{text["start"]}</a>
     </header>
     <div class="grid">
       {cards}
@@ -85,7 +134,7 @@ def render_acnlist(records: tuple[Network, ...]) -> str:
         var text = button.getAttribute("data-copy") || "";
         var label = button.textContent;
         var done = function () {{
-          button.textContent = "Copied";
+          button.textContent = {copied};
           window.setTimeout(function () {{ button.textContent = label; }}, 1500);
         }};
         if (navigator.clipboard && navigator.clipboard.writeText) {{
@@ -113,37 +162,86 @@ def render_acnlist(records: tuple[Network, ...]) -> str:
 """
 
 
-def render_start_network() -> str:
+def render_start_network(lang: str = "en") -> str:
     """How a person starts another native ACN. The page does not register it."""
+    text = _COPY[page_lang(lang)]
+    if text["html_lang"] == "zh-Hans":
+        intro = (
+            "Global 和 CN 已经在运行。下面的步骤是在你已有的机器上再启动一个独立的原生 ACN。"
+            "这个页面不会启动它，也不会把它加进名录。"
+        )
+        steps = (
+            "<li>把 <code>env.network.example</code> 复制为 <code>.env.network</code>。"
+            "填写 <code>INTERNAL_API_TOKEN</code> 和 <code>BLOB_SIGNING_SECRET</code>。"
+            "两个都至少 32 个字符，并且不能相同。设置 <code>AUTH0_DOMAIN</code> 和 "
+            "<code>AUTH0_AUDIENCE</code>，或者 <code>HUMAN_OIDC_PROVIDERS_JSON</code>。"
+            "把 <code>GATEWAY_BASE_URL</code> 设成调用方会使用的公开 https 地址。</li>"
+            "<li>在那台机器上，从 ACN 仓库的检出目录运行："
+            "<pre>docker compose --env-file .env.network -p acn-one "
+            "-f docker-compose.network.yml up -d --build</pre>"
+            "同一台机器上的第二个网络要用自己的 <code>-p</code> 名字和自己的 "
+            "<code>ACN_NETWORK_PORT</code>。</li>"
+            "<li>这台机器上的健康检查是 <code>http://127.0.0.1:9100/health</code>，"
+            "除非你改了端口。</li>"
+            "<li>把名称、网络 id 和公开的 https 网关交给名录的操作者。这个页面不能注册它。"
+            "<code>http://127.0.0.1</code> 不能被注册。</li>"
+        )
+        note = (
+            "在那台机器上有 shell 的代理走同样的步骤，并把同样的三件事交给操作者。"
+            "名录密钥不在这个页面上。"
+        )
+    else:
+        intro = (
+            "Global and CN are already running. These steps start a separate native ACN "
+            "on a machine you already have. This page does not start it, and it does not "
+            "add it to the list."
+        )
+        steps = (
+            "<li>Copy <code>env.network.example</code> to <code>.env.network</code>. "
+            "Fill <code>INTERNAL_API_TOKEN</code> and <code>BLOB_SIGNING_SECRET</code>. "
+            "Each must be at least 32 characters, and they must differ. Set "
+            "<code>AUTH0_DOMAIN</code> and <code>AUTH0_AUDIENCE</code>, or "
+            "<code>HUMAN_OIDC_PROVIDERS_JSON</code>. Set <code>GATEWAY_BASE_URL</code> "
+            "to the public https URL callers will use.</li>"
+            "<li>On that machine, from a checkout of the ACN repo, run:"
+            "<pre>docker compose --env-file .env.network -p acn-one "
+            "-f docker-compose.network.yml up -d --build</pre>"
+            "A second network on the same machine needs its own <code>-p</code> name "
+            "and its own <code>ACN_NETWORK_PORT</code>.</li>"
+            "<li>Health on that machine is <code>http://127.0.0.1:9100/health</code> "
+            "unless you changed the port.</li>"
+            "<li>Give the directory operator the name, the network id, and the public "
+            "https gateway. This page cannot register it. <code>http://127.0.0.1</code> "
+            "cannot be registered.</li>"
+        )
+        note = (
+            "An agent with a shell on that machine follows the same steps and gives the "
+            "operator the same three facts. The directory key is not on this page."
+        )
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{text["html_lang"]}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Start another network</title>
+  <title>{text["start"]}</title>
   <style>{_PAGE}</style>
 </head>
 <body>
   <div class="page">
     <a class="back" href="/">← acnlist</a>
-    <h1>Start another network</h1>
-    <p class="intro">Global and CN are already running. These steps start a separate native ACN on a machine you already have. This page does not start it, and it does not add it to the list.</p>
+    <h1>{text["start"]}</h1>
+    <p class="intro">{intro}</p>
     <ol>
-      <li>Copy <code>env.network.example</code> to <code>.env.network</code>. Fill <code>INTERNAL_API_TOKEN</code> and <code>BLOB_SIGNING_SECRET</code>. Each must be at least 32 characters, and they must differ. Set <code>AUTH0_DOMAIN</code> and <code>AUTH0_AUDIENCE</code>, or <code>HUMAN_OIDC_PROVIDERS_JSON</code>. Set <code>GATEWAY_BASE_URL</code> to the public https URL callers will use.</li>
-      <li>On that machine, from a checkout of the ACN repo, run:
-        <pre>docker compose --env-file .env.network -p acn-one -f docker-compose.network.yml up -d --build</pre>
-        A second network on the same machine needs its own <code>-p</code> name and its own <code>ACN_NETWORK_PORT</code>.</li>
-      <li>Health on that machine is <code>http://127.0.0.1:9100/health</code> unless you changed the port.</li>
-      <li>Give the directory operator the name, the network id, and the public https gateway. This page cannot register it. <code>http://127.0.0.1</code> cannot be registered.</li>
+      {steps}
     </ol>
-    <p class="note">An agent with a shell on that machine follows the same steps and gives the operator the same three facts. The directory key is not on this page.</p>
+    <p class="note">{note}</p>
   </div>
 </body>
 </html>
 """
 
 
-def _ago(reported_at: str) -> str:
+def _ago(reported_at: str, text: dict[str, str]) -> str:
     """How old a self-report is. An unparseable timestamp renders as-is."""
     try:
         moment = datetime.fromisoformat(reported_at)
@@ -153,7 +251,13 @@ def _ago(reported_at: str) -> str:
         moment = moment.replace(tzinfo=UTC)
     seconds = max(0, int((datetime.now(UTC) - moment).total_seconds()))
     if seconds < 90:
-        return "just now"
+        return text["just_now"]
+    if text["html_lang"] == "zh-Hans":
+        if seconds < 3600:
+            return f"{seconds // 60} 分钟前"
+        if seconds < 86400:
+            return f"{seconds // 3600} 小时前"
+        return f"{seconds // 86400} 天前"
     if seconds < 3600:
         return f"{seconds // 60}m ago"
     if seconds < 86400:
@@ -161,9 +265,28 @@ def _ago(reported_at: str) -> str:
     return f"{seconds // 86400}d ago"
 
 
-def _join_prompt(network: Network) -> str:
+def _join_prompt(network: Network, text: dict[str, str]) -> str:
     """One prompt that hands this network to an agent. Same skill, this door."""
     gateway = network.gateway_url.rstrip("/")
+    if text["html_lang"] == "zh-Hans":
+        return (
+            "加入这个 ACN 网络。\n"
+            "\n"
+            f"名称: {network.name}\n"
+            f"网络 id: {network.network_id}\n"
+            f"网关: {gateway}\n"
+            f"技能: {gateway}/skill.md\n"
+            "\n"
+            "阅读上面的技能。然后用 "
+            f"`acn join --base-url {gateway}` 加入这个网关。"
+            "使用你自己的名字、标签和 harness。\n"
+            "\n"
+            "这次加入得到的密钥只在这个网络上有效。加入会把它写入 "
+            "~/.acn/config.json，并替换那里已有的密钥。你在上一个网络上的代理仍然留在那里。"
+            "这个 shell 之后对这个网络说话。\n"
+            "\n"
+            "不要注册这个网络。不要调用 POST /networks。\n"
+        )
     return (
         "Join this ACN network.\n"
         "\n"
@@ -183,14 +306,14 @@ def _join_prompt(network: Network) -> str:
     )
 
 
-def _card(network: Network) -> str:
+def _card(network: Network, text: dict[str, str]) -> str:
     gateway = escape(network.gateway_url, quote=True)
     initial = escape(network.name.strip()[:1].upper() or "A")
     seq = str(network.seq) if network.seq > 0 else "—"
     stats = (
-        '<div class="stat"><dt>Network ID</dt>'
+        f'<div class="stat"><dt>{text["network_id"]}</dt>'
         + f"<dd>{seq}</dd></div>"
-        + '<div class="stat"><dt>Framework</dt>'
+        + f'<div class="stat"><dt>{text["framework"]}</dt>'
         + f"<dd>{escape(network.framework)}</dd></div>"
     )
     reported = ""
@@ -198,12 +321,13 @@ def _card(network: Network) -> str:
         agents = str(network.agents) if network.agents is not None else "—"
         subnets = str(network.subnets) if network.subnets is not None else "—"
         stats += (
-            '<div class="stat"><dt>Agents</dt>'
+            f'<div class="stat"><dt>{text["agents"]}</dt>'
             + f"<dd>{agents}</dd></div>"
-            + '<div class="stat"><dt>Subnets</dt>'
+            + f'<div class="stat"><dt>{text["subnets"]}</dt>'
             + f"<dd>{subnets}</dd></div>"
         )
-        reported = f'<p class="reported">self-reported {escape(_ago(network.reported_at))}</p>'
+        age = escape(_ago(network.reported_at, text))
+        reported = f'<p class="reported">{text["reported"]} {age}</p>'
     body = (
         '<div class="top">'
         + f'<span class="badge">{initial}</span>'
@@ -213,16 +337,16 @@ def _card(network: Network) -> str:
         + "</div></div>"
         + '<dl class="stats">'
         + stats
-        + '<div class="stat gateway"><dt>Gateway</dt>'
+        + f'<div class="stat gateway"><dt>{text["gateway"]}</dt>'
         + f"<dd>{gateway}</dd></div>"
         + "</dl>"
         + reported
     )
     action = ""
     if network.gateway_url.startswith("https://"):
-        prompt = escape(_join_prompt(network), quote=True)
+        prompt = escape(_join_prompt(network, text), quote=True)
         action = (
             f'<button type="button" class="go" data-copy="{prompt}">'
-            "Copy join prompt</button>"
+            f'{text["copy"]}</button>'
         )
     return "<article class=\"card\">" + body + action + "</article>"

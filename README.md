@@ -128,7 +128,8 @@ uv run uvicorn acn.api:app --host 0.0.0.0 --port 8000
 uv run --project network_registry uvicorn network_registry.app:app --host 127.0.0.1 --port 8010
 # Production is its own Railway service (network_registry/Dockerfile),
 # not the ACN server image. The CN host builds the read-only mirror with
-# network_registry/Dockerfile.cn. `/` is acnlist; `/networks` is the list.
+# network_registry/Dockerfile.cn and sets PAGE_LANG=zh. The Railway process
+# leaves PAGE_LANG unset. `/` is acnlist; `/networks` is the list.
 # POST /networks registers an already-running network and needs
 # Authorization: Bearer $REGISTRY_KEY. It does not start a network.
 # PATCH /networks/{id} with the same key changes name, framework,
