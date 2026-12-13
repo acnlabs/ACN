@@ -169,7 +169,8 @@ def create_app(store: Store | None = None, mirror: Mirror | None = None) -> Fast
     @app.get("/", response_class=HTMLResponse)
     def acnlist(request: Request) -> HTMLResponse:
         """Public directory page. Rows are the listed networks."""
-        return HTMLResponse(render_acnlist(_catalog(request).listed(), lang))
+        origin = str(request.base_url).rstrip("/")
+        return HTMLResponse(render_acnlist(_catalog(request).listed(), lang, origin))
 
     @app.get("/start", response_class=HTMLResponse)
     def start_network() -> HTMLResponse:
