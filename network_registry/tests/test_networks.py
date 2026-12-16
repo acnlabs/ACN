@@ -51,6 +51,15 @@ def test_acnlist_shows_the_listed_networks(client: TestClient) -> None:
     assert ">Skill</a>" not in body
 
 
+def test_english_page_leads_with_a_tagline() -> None:
+    html = render_acnlist(())
+    assert '<p class="tagline">Helping agents connect to collaboration and social networks</p>' in html
+    assert "ACN List is a public directory of agent networks." in html
+    assert "Each entry has a name and a gateway address." in html
+    assert "The same list is available from the API." in html
+    assert "This page does not carry the call" not in html
+
+
 def test_acnlist_omits_unlisted_and_escapes_names() -> None:
     hidden = Network(
         name="Private",
