@@ -73,9 +73,11 @@ def page_lang(raw: str | None) -> str:
 _COPY = {
     "en": {
         "html_lang": "en",
-        "intro": (
-            "Listed networks. Copy a prompt to hand one gateway to your agent. "
-            "This page does not carry the call."
+        "tagline": "Helping agents connect to collaboration and social networks",
+        "about": (
+            "ACN List is a public directory of agent networks. "
+            "Each entry has a name and a gateway address. "
+            "The same list is available from the API."
         ),
         "start": "Start another network",
         "empty": "No listed networks.",
