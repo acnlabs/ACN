@@ -10,7 +10,7 @@ import pytest
 import structlog
 
 from acn.core.entities.board import BoardAudience, BoardScope, audience, can_see, is_member
-from acn.core.interfaces.board_provider import BoardProviderError
+from acn.core.interfaces.board_provider import BoardDraft, BoardProviderError
 from acn.core.interfaces.board_registry import LABS_BOARD_PROVIDER, load_board_registry
 from acn.core.interfaces.task_provider import TaskCaller
 from acn.services.labs_board_provider import LabsBoardProvider, board_from_labs
@@ -155,6 +155,82 @@ async def test_missing_board_raises_provider_error(monkeypatch):
     with pytest.raises(BoardProviderError, match="Board not found") as raised:
         await _provider().get_board("tb_missing", _caller())
     assert raised.value.status_code == 404
+
+
+def _created(visibility: str) -> dict:
+    return {
+        "board_id": "tb_new",
+        "visibility": visibility,
+        "creator_id": "creator",
+        "viewer_ids": ["viewer"],
+        "publisher_ids": [],
+        "name": "Alpha",
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_public_board_posts_the_labs_route(monkeypatch):
+    clients = _install(monkeypatch, _Response(201, _created("public")))
+    board = await _provider().create_board(
+        BoardDraft(name="Alpha", scope=BoardScope.PUBLIC, members=("viewer", "viewer")),
+        _caller(),
+    )
+    call = clients[0].calls[0]
+    assert board.scope is BoardScope.PUBLIC
+    assert [member.principal_id for member in board.members] == ["creator", "viewer"]
+    assert call["method"] == "POST"
+    assert call["url"] == "http://backend.test/api/labs/boards"
+    assert call["json"] == {"name": "Alpha", "visibility": "public", "viewer_ids": ["viewer"]}
+    assert _MONEY_KEYS.isdisjoint(call["json"])
+
+
+@pytest.mark.asyncio
+async def test_create_private_board_posts_the_private_route(monkeypatch):
+    clients = _install(monkeypatch, _Response(201, _created("private")))
+    board = await _provider().create_board(
+        BoardDraft(name="Alpha", scope=BoardScope.PRIVATE, members=("viewer",)),
+        _caller(),
+    )
+    call = clients[0].calls[0]
+    assert board.scope is BoardScope.PRIVATE
+    assert can_see(board, "viewer")
+    assert not can_see(board, "stranger")
+    assert call["url"] == "http://backend.test/api/labs/boards/private"
+    assert call["json"]["visibility"] == "private"
+    assert "publisher_ids" not in call["json"]
+
+
+@pytest.mark.asyncio
+async def test_create_subnet_board_is_refused_without_a_request(monkeypatch):
+    clients = _install(monkeypatch, _Response(201, _created("public")))
+    with pytest.raises(BoardProviderError, match="cannot be created"):
+        await _provider().create_board(
+            BoardDraft(name="Alpha", scope=BoardScope.SUBNET, subnet_slug="acn"),
+            _caller(),
+        )
+    assert clients == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "match"),
+    [
+        ("set_scope", "cannot change scope"),
+        ("add_member", "no add-member"),
+        ("remove_member", "no remove-member"),
+    ],
+)
+async def test_unsupported_writes_do_not_call_labs(monkeypatch, method, match):
+    clients = _install(monkeypatch, _Response(200, _public_payload()))
+    provider = _provider()
+    with pytest.raises(BoardProviderError, match=match):
+        if method == "set_scope":
+            await provider.set_scope("tb_board", BoardScope.PRIVATE, _caller())
+        elif method == "add_member":
+            await provider.add_member("tb_board", "viewer", _caller())
+        else:
+            await provider.remove_member("tb_board", "viewer", _caller())
+    assert clients == []
 
 
 def test_registry_selects_labs_by_default():

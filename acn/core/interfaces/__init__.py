@@ -6,7 +6,7 @@ Infrastructure layer implements these interfaces.
 
 from .agent_repository import IAgentRepository
 from .allowlist_repository import AllowlistEntry, IAllowlistRepository
-from .board_provider import BoardProviderError, IBoardProvider
+from .board_provider import BoardDraft, BoardProviderError, IBoardProvider
 from .board_registry import (
     LABS_BOARD_PROVIDER,
     BoardProviderRegistry,
@@ -60,6 +60,7 @@ from .workspace_repository import IWorkspaceRepository
 __all__ = [
     "IAgentRepository",
     "IBoardProvider",
+    "BoardDraft",
     "BoardProviderError",
     "BoardProviderRegistry",
     "LABS_BOARD_PROVIDER",
