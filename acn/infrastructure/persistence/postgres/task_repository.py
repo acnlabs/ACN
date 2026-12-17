@@ -132,6 +132,7 @@ class PostgresTaskRepository(ITaskRepository):
             allow_repeat_by_same=meta.get("allow_repeat_by_same", False),
             use_escrow=use_escrow,
             group_id=meta.get("group_id"),
+            parent_task_id=meta.get("parent_task_id"),
             completed_count=row.completed_count,
             active_participants_count=active_count,
             created_at=row.created_at,
@@ -170,6 +171,7 @@ class PostgresTaskRepository(ITaskRepository):
             "use_escrow": task.use_escrow,
             "completion_mode": task.completion_mode,
             "group_id": task.group_id,
+            "parent_task_id": task.parent_task_id,
             "invited_agent_ids": task.invited_agent_ids,
             "extra_metadata": task.metadata,
         }

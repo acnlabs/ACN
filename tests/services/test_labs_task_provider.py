@@ -129,6 +129,38 @@ async def test_create_delegates_to_labs_without_escrow_fields(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+async def test_get_task_reads_parent_and_child_ids(monkeypatch: pytest.MonkeyPatch):
+    clients = _install(
+        monkeypatch,
+        _Response(
+            200,
+            {
+                "task_id": "task-root",
+                "title": "Root",
+                "status": "open",
+                "creator_id": "human-1",
+                "reward": "100",
+                "children": [
+                    {
+                        "task_id": "task-child",
+                        "title": "Child",
+                        "amount": 40,
+                        "status": "proposed",
+                        "created_by": "human-1",
+                    }
+                ],
+            },
+        ),
+    )
+    view = await _provider().get_task("task-root", _caller())
+    assert clients[0].calls[0]["url"] == "http://backend.test/api/labs/tasks/task-root"
+    assert view.children == ("task-child",)
+    assert view.parent_task_id is None
+    assert "amount" not in TaskView.model_fields
+    assert "share_status" not in TaskView.model_fields
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method_name", "path", "kwargs"),
     [

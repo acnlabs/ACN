@@ -13,6 +13,7 @@ import structlog
 from a2a.compat.v0_3.types import DataPart, Message, TextPart  # type: ignore[import-untyped]
 
 from ..core.entities import Participation, ParticipationStatus, Task, TaskStatus
+from ..core.entities.task_tree import ensure_parent_link
 from ..core.exceptions import SubnetNotFoundException
 from ..core.interfaces import (
     IAgentRepository,
@@ -300,6 +301,7 @@ class TaskService:
         max_total_budget: str | None = None,
         use_escrow: bool = False,
         group_id: str | None = None,
+        parent_task_id: str | None = None,
         deadline_hours: int | None = None,
         metadata: dict | None = None,
         subnet_slug: str | None = None,
@@ -333,6 +335,8 @@ class TaskService:
             Created task
         """
         task_id = str(uuid4())
+        if parent_task_id:
+            await self._ensure_new_parent(task_id, parent_task_id)
 
         if subnet_slug and subnet_slug.startswith("board:"):
             raise ValueError("Reserved task scope")
@@ -400,6 +404,7 @@ class TaskService:
             allow_repeat_by_same=allow_repeat_by_same,
             use_escrow=use_escrow,
             group_id=group_id,
+            parent_task_id=parent_task_id,
             deadline=deadline,
             metadata=metadata or {},
             subnet_slug=subnet_slug,
@@ -478,6 +483,22 @@ class TaskService:
         )
 
         return task
+
+    async def _ensure_new_parent(self, child_id: str, parent_id: str) -> None:
+        """Load the ancestor chain and reject a missing parent or a cycle."""
+        links: dict[str, str | None] = {}
+        current_id: str | None = parent_id
+        seen: set[str] = set()
+        while current_id and current_id not in seen:
+            seen.add(current_id)
+            found = await self.repository.find_by_id(current_id)
+            if found is None:
+                if current_id == parent_id:
+                    raise TaskNotFoundException(f"parent {parent_id} does not exist")
+                break
+            links[found.task_id] = found.parent_task_id
+            current_id = found.parent_task_id
+        ensure_parent_link(links, child_id=child_id, parent_id=parent_id)
 
     async def get_task(self, task_id: str) -> Task:
         """

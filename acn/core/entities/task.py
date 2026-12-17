@@ -267,7 +267,8 @@ class Task:
     use_escrow: bool = False  # True: budget locked in escrow at creation time
 
     # Collaboration
-    group_id: str | None = None  # Link related subtasks into a collaborative group
+    group_id: str | None = None  # Flat collaboration group. Not the parent link.
+    parent_task_id: str | None = None  # Parent task. No share amount and no depth cap.
 
     # Visibility — NULL means public; set to a subnet slug to restrict to members.
     # Renamed from ``subnet_id`` in Step 2 of the slug-rename migration.
@@ -566,6 +567,7 @@ class Task:
             "use_escrow": self.use_escrow,
             "invited_agent_ids": self.invited_agent_ids,
             "group_id": self.group_id,
+            "parent_task_id": self.parent_task_id,
             "completed_count": self.completed_count,
             "active_participants_count": self.active_participants_count,
             "created_at": self.created_at.isoformat(),

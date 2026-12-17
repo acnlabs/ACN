@@ -5,9 +5,9 @@ This class calls the existing ``/api/labs/tasks`` routes and does not open
 another task store. It does not call escrow, and it does not lock, release,
 or refund.
 
-``parent_task_id`` is forwarded on create. Labs does not persist that field
-yet; this client does not store it either. ``board_id`` is a field Labs
-already accepts.
+``parent_task_id`` is sent on create and read back from the task detail.
+Child ids come from the detail's ``children`` list. Share amounts, share
+status, and any depth cap stay on the Labs side and are not copied.
 """
 
 from __future__ import annotations
@@ -222,9 +222,33 @@ def _view_from_payload(payload: dict) -> TaskView:
         creator_id=str(payload.get("creator_id") or ""),
         reward=str(payload.get("reward") or "0"),
         board_id=payload.get("board_id"),
-        parent_task_id=payload.get("parent_task_id"),
+        parent_task_id=_parent_id(payload),
+        children=_child_ids(payload.get("children")),
         group_id=payload.get("group_id"),
     )
+
+
+def _parent_id(payload: dict) -> str | None:
+    direct = payload.get("parent_task_id")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    meta = payload.get("metadata")
+    if isinstance(meta, dict):
+        nested = meta.get("parent_task_id")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return None
+
+
+def _child_ids(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    ids: list[str] = []
+    for item in raw:
+        task_id = item.get("task_id") if isinstance(item, dict) else item
+        if isinstance(task_id, str) and task_id.strip():
+            ids.append(task_id.strip())
+    return tuple(ids)
 
 
 def _error_text(response: httpx.Response) -> str:

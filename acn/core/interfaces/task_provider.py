@@ -65,6 +65,7 @@ class TaskView(BaseModel):
     reward: str = "0"
     board_id: str | None = None
     parent_task_id: str | None = None
+    children: tuple[str, ...] = ()
     group_id: str | None = None
 
 

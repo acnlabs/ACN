@@ -935,6 +935,7 @@ class RedisTaskRepository(ITaskRepository):
         data["use_escrow"] = _bool(data.get("use_escrow", ""))
         data["completion_mode"] = data.get("completion_mode") or "independent"
         data["group_id"] = data.get("group_id") or None
+        data["parent_task_id"] = data.get("parent_task_id") or None
 
         # Parse integers
         data["completed_count"] = int(data.get("completed_count", 0))
