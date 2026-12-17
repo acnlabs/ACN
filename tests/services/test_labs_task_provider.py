@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+from acn.core.entities.board import Board, BoardScope
 from acn.core.interfaces.task_provider import (
     TaskCaller,
     TaskDraft,
@@ -214,7 +215,14 @@ async def test_list_passes_board_scope(monkeypatch: pytest.MonkeyPatch):
             },
         ),
     )
-    page = await _provider().list_tasks(_caller(), board_id="tb_board", limit=10, offset=5)
+    page = await _provider().list_tasks(
+        _caller(),
+        board_id="tb_board",
+        limit=10,
+        offset=5,
+        principal_id="stranger",
+        boards={"tb_board": Board(board_id="tb_board", scope=BoardScope.PUBLIC)},
+    )
 
     call = clients[0].calls[0]
     assert call["method"] == "GET"
@@ -229,7 +237,8 @@ async def test_list_passes_board_scope(monkeypatch: pytest.MonkeyPatch):
 async def test_list_without_total_counts_rows(monkeypatch: pytest.MonkeyPatch):
     _install(monkeypatch, _Response(200, {"tasks": [{"task_id": "task-1"}], "has_more": True}))
     page = await _provider().list_tasks(_caller())
-    assert page.total == 1
+    assert page.tasks == []
+    assert page.total == 0
     assert page.has_more is True
 
 
@@ -249,6 +258,43 @@ async def test_create_forwards_metadata(monkeypatch: pytest.MonkeyPatch):
     body = clients[0].calls[0]["json"]
     assert isinstance(body, dict)
     assert body["metadata"] == {"kind": "split"}
+
+
+@pytest.mark.asyncio
+async def test_list_hides_a_task_with_no_board_and_follows_the_parent(monkeypatch: pytest.MonkeyPatch):
+    _install(
+        monkeypatch,
+        _Response(
+            200,
+            {
+                "tasks": [
+                    {"task_id": "loose", "status": "open"},
+                    {"task_id": "open-root", "board_id": "board-public", "status": "open"},
+                    {"task_id": "root", "board_id": "board-private", "status": "open"},
+                    {
+                        "task_id": "child",
+                        "parent_task_id": "root",
+                        "board_id": "board-public",
+                        "status": "open",
+                    },
+                ],
+                "total": 3,
+            },
+        ),
+    )
+    private = Board(
+        board_id="board-private",
+        scope=BoardScope.PRIVATE,
+        members=(),
+    )
+    public = Board(board_id="board-public", scope=BoardScope.PUBLIC)
+    page = await _provider().list_tasks(
+        _caller(),
+        principal_id="stranger",
+        boards={private.board_id: private, public.board_id: public},
+    )
+    assert [task.task_id for task in page.tasks] == ["open-root"]
+    assert page.total == 1
 
 
 @pytest.mark.asyncio

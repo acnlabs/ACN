@@ -12,9 +12,13 @@ status, and any depth cap stay on the Labs side and are not copied.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
+
 import httpx
 import structlog
 
+from acn.core.entities.board import Board
+from acn.core.entities.task_domain import filter_visible_ids
 from acn.core.interfaces.task_provider import (
     ITaskProvider,
     TaskCaller,
@@ -74,6 +78,9 @@ class LabsTaskProvider(ITaskProvider):
         board_id: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        principal_id: str | None = None,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> TaskPage:
         params: dict[str, str | int] = {"limit": limit, "offset": offset}
         if board_id:
@@ -83,10 +90,15 @@ class LabsTaskProvider(ITaskProvider):
         if not isinstance(rows, list):
             raise TaskProviderError("labs task list payload is missing tasks")
         tasks = [_view_from_payload(row) for row in rows]
-        total = payload.get("total")
+        tasks = _filter_views(
+            tasks,
+            principal_id=principal_id,
+            boards=boards,
+            subnet_slugs=subnet_slugs,
+        )
         return TaskPage(
             tasks=tasks,
-            total=int(total) if isinstance(total, int) else len(tasks),
+            total=len(tasks),
             has_more=bool(payload.get("has_more")),
         )
 
@@ -180,6 +192,30 @@ class LabsTaskProvider(ITaskProvider):
         if not isinstance(payload, dict):
             raise TaskProviderError("labs task payload is not an object")
         return payload
+
+
+def _filter_views(
+    tasks: list[TaskView],
+    *,
+    principal_id: str | None,
+    boards: Mapping[str, Board] | None,
+    subnet_slugs: Collection[str] = (),
+) -> list[TaskView]:
+    """Drop rows this principal cannot see. No board stays hidden."""
+    if not tasks:
+        return tasks
+    parents = {task.task_id: task.parent_task_id for task in tasks}
+    board_ids = {task.task_id: task.board_id for task in tasks}
+    allowed = set(
+        filter_visible_ids(
+            parents,
+            board_ids,
+            boards or {},
+            principal_id=principal_id,
+            subnet_slugs=subnet_slugs,
+        )
+    )
+    return [task for task in tasks if task.task_id in allowed]
 
 
 def _create_body(draft: TaskDraft) -> dict:

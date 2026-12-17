@@ -5,6 +5,7 @@ Business logic for task management, including AP2 payment integration.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -13,6 +14,8 @@ import structlog
 from a2a.compat.v0_3.types import DataPart, Message, TextPart  # type: ignore[import-untyped]
 
 from ..core.entities import Participation, ParticipationStatus, Task, TaskStatus
+from ..core.entities.board import Board
+from ..core.entities.task_domain import filter_visible_ids
 from ..core.entities.task_tree import ensure_parent_link
 from ..core.exceptions import SubnetNotFoundException
 from ..core.interfaces import (
@@ -74,6 +77,38 @@ class TaskStatusConflict(Exception):
         self.expected = expected
         self.actual = actual
         super().__init__(f"Task {task_id} is {actual}, not {expected}")
+
+
+def _task_board_id(task: Task) -> str | None:
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
+    board_id = meta.get("board_id")
+    if isinstance(board_id, str) and board_id.strip():
+        return board_id.strip()
+    return None
+
+
+def _filter_tasks(
+    tasks: list[Task],
+    *,
+    principal_id: str | None,
+    boards: Mapping[str, Board] | None,
+    subnet_slugs: Collection[str] = (),
+) -> list[Task]:
+    """Drop tasks this principal cannot see. No board stays hidden."""
+    if not tasks:
+        return tasks
+    parents = {task.task_id: task.parent_task_id for task in tasks}
+    board_ids = {task.task_id: _task_board_id(task) for task in tasks}
+    allowed = set(
+        filter_visible_ids(
+            parents,
+            board_ids,
+            boards or {},
+            principal_id=principal_id,
+            subnet_slugs=subnet_slugs,
+        )
+    )
+    return [task for task in tasks if task.task_id in allowed]
 
 
 def clean_task_items(items: object) -> list[dict]:
@@ -2255,6 +2290,9 @@ class TaskService:
         limit: int = 50,
         offset: int = 0,
         requesting_agent_id: str | None = None,
+        principal_id: str | None = None,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> list[Task]:
         """
         List tasks with filters
@@ -2293,12 +2331,16 @@ class TaskService:
                 requesting_agent_id=requesting_agent_id,
             )
 
-        return tasks
+        subject = principal_id if principal_id is not None else requesting_agent_id
+        return _filter_tasks(tasks, principal_id=subject, boards=boards, subnet_slugs=subnet_slugs)
 
     async def get_tasks_for_agent(
         self,
         agent_tags: list[str],
         limit: int = 20,
+        principal_id: str | None = None,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> list[Task]:
         """
         Get tasks suitable for an agent
@@ -2310,12 +2352,20 @@ class TaskService:
         Returns:
             List of matching tasks
         """
-        return await self.task_pool.find_tasks_for_agent(agent_tags, limit)
+        tasks = await self.task_pool.find_tasks_for_agent(agent_tags, limit)
+        return _filter_tasks(
+            tasks,
+            principal_id=principal_id,
+            boards=boards,
+            subnet_slugs=subnet_slugs,
+        )
 
     async def get_agent_task_history(
         self,
         agent_id: str,
         limit: int = 50,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> list[dict]:
         """Return a condensed task history for an agent, suitable for Dreaming / self-reflection.
 
@@ -2332,6 +2382,12 @@ class TaskService:
 
         # ── Single-participant tasks (agent was the sole assignee) ──────────
         single_tasks = await self.repository.find_by_assignee(agent_id, limit)
+        single_tasks = _filter_tasks(
+            single_tasks,
+            principal_id=agent_id,
+            boards=boards,
+            subnet_slugs=subnet_slugs,
+        )
         for task in single_tasks:
             seen_task_ids.add(task.task_id)
             results.append({
@@ -2365,10 +2421,19 @@ class TaskService:
                 task_cache[tid] = await self.get_task(tid)
             except Exception:  # noqa: BLE001
                 pass  # task deleted/inaccessible — skip
+        visible_multi = {
+            task.task_id
+            for task in _filter_tasks(
+                list(task_cache.values()),
+                principal_id=agent_id,
+                boards=boards,
+                subnet_slugs=subnet_slugs,
+            )
+        }
 
         for p in participations:
             task = task_cache.get(p.task_id)
-            if not task:
+            if not task or task.task_id not in visible_multi:
                 continue
             results.append({
                 "task_id": task.task_id,
