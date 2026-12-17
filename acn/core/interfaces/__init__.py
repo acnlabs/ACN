@@ -28,6 +28,22 @@ from .settlement_outbox_repository import (
 from .subnet_allowlist_repository import ISubnetAllowlistRepository
 from .subnet_join_request_repository import ISubnetJoinRequestRepository
 from .subnet_repository import ISubnetRepository
+from .task_provider import (
+    ITaskProvider,
+    TaskCaller,
+    TaskDraft,
+    TaskPage,
+    TaskProviderError,
+    TaskReview,
+    TaskSubmission,
+    TaskView,
+)
+from .task_registry import (
+    LABS_TASK_PROVIDER,
+    TaskProviderRegistry,
+    load_task_registry,
+    register_task_provider_factory,
+)
 from .task_repository import ITaskRepository
 from .unit_of_work import IUnitOfWork
 from .work_pattern import IWorkPattern
@@ -51,7 +67,19 @@ __all__ = [
     "ISubnetAllowlistRepository",
     "ISubnetJoinRequestRepository",
     "ISubnetRepository",
+    "ITaskProvider",
     "ITaskRepository",
+    "TaskCaller",
+    "TaskDraft",
+    "TaskPage",
+    "TaskProviderError",
+    "TaskReview",
+    "TaskSubmission",
+    "TaskView",
+    "LABS_TASK_PROVIDER",
+    "TaskProviderRegistry",
+    "load_task_registry",
+    "register_task_provider_factory",
     "IUnitOfWork",
     "IWorkPattern",
     "IWorkspaceRepository",

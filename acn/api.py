@@ -146,6 +146,7 @@ from .services import (
 from .services.activity_service import ActivityService
 from .services.blob_service import build_blob_service
 from .services.erc8004_client import ERC8004Client
+from .core.interfaces.task_registry import load_task_registry
 from .services.escrow_client import AgentPlanetEscrowProvider
 from .services.join_flow_service import JoinFlowService
 from .services.org_service import OrgService
@@ -655,6 +656,16 @@ async def lifespan(app: FastAPI):
     # entry is written. ``escrow_client_instance`` is bound there
     # — reused below for task budget management without
     # constructing a second client.
+
+    # ITaskProvider registry. Default factory is labs, which delegates
+    # seat and state to Backend /api/labs/tasks. This does not replace
+    # the escrow client and does not lock, release, or refund.
+    task_registry = load_task_registry(settings)
+    app.state.task_registry = task_registry
+    logger.info(
+        "task_provider_loaded",
+        provider=type(task_registry.selected).__name__ if task_registry.selected else None,
+    )
 
     # Initialize Task Pool and Service (task_repository already set above)
     task_pool_instance = TaskPool(task_repository)
