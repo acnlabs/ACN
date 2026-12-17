@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from acn import api as api_module
+from acn.services.labs_task_provider import LabsTaskProvider
 
 # Names in `acn.api` whose construction we neutralize. Anything that
 # opens a socket / file / child process lives in here.
@@ -118,6 +119,8 @@ async def test_lifespan_starts_and_stops_ws_and_webhook():
 
         async with api_module.lifespan(api_module.app):
             # Mid-lifespan: start() has been called, stop() has not.
+            loaded = api_module.app.state.task_registry
+            assert isinstance(loaded.selected, LabsTaskProvider)
             ws_stub.start.assert_awaited_once()
             webhook_stub.start.assert_awaited_once()
             ws_stub.stop.assert_not_called()
