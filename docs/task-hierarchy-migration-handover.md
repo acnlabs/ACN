@@ -6,28 +6,24 @@
 
 按这个顺序：
 
-1. [任务域架构总图](task-architecture-overview.md)：三层怎么叠，钱走哪块注册表。
-2. [任务层级设计](task-hierarchy-design.md)：2026-12-17 的轻量路径，以及保留的三块。
-3. [看板在架构中的位置](task-board-layers.md)：看板实体、`IBoardProvider`、可见域和成员名单。
+1. [架构总图](architecture-overview.md)：ACN 是执行引擎，backend 经 HTTP 把任务推进来。
+2. [任务域架构总图](task-architecture-overview.md)：backend 与引擎怎么叠，钱留在 backend。
+3. [任务层级设计](task-hierarchy-design.md)：2026-12-17 的当前路径，以及保留的三块。
+4. [看板在架构中的位置](task-board-layers.md)：看板实体、可见域和成员名单。
 
 仓库是 ACN，分支是 `feat/drop-wallet-add-earnings`。
 
-## 第一刀写什么
+## 当前路径
 
-第一刀只写任务注册表：
+ACN 是执行引擎。backend 的 Labs 适配器持有看板、权限和积分托管，经 HTTP 把任务推进 ACN。第三方在自己的进程里同样调用，不把代码放进 ACN。
 
-- ACN 定义 `ITaskProvider` 和注册表。业务代码向注册表要实现，不自己构造具体类。形状对齐已有的托管注册表。进程内的默认实现是内存 Provider。
-- Labs 适配器不在 ACN 进程里。backend 用自己的客户端调用 ACN 的任务接口。不重写那份任务业务代码，不把它收成薄代理。
+已经在本分支落地的有：`parent_task_id` 列、没有看板时按任务自己的公开标记过滤、引擎字段从 metadata 提升为列。Labs 适配器不在 ACN 进程里。
 
-第二步才是看板：引擎里的 `board` 实体（id、范围、成员名单、可见域），加上独立的 `IBoardProvider`。看板行留在 backend。引擎进程内的看板实现是内存 Provider。
-
-子任务（`parent_task_id`，默认不限层，三层上限仍开放）和域过滤动态跟在这两步后面。`group_id` 协作组保留。
-
-这两步已经在本分支落地：任务注册表在 `cece86a`，看板实体在 `a4107b6`。Labs 适配器已从 ACN 源码移除。下一会话从子任务和域过滤动态继续，不把第一刀再写一遍。
+子任务默认不限层，并做环检测。三层上限仍开放。`group_id` 协作组保留。域过滤动态留在 backend 的 `ActivityService`。
 
 ## 不能碰
 
-- 托管钱包。不改 `IEscrowProvider`、默认的 `agentplanet` 实现、锁款、放款、退款，也不给任务接口或看板接口加这些方法。
+- 托管钱包。不改锁款、放款、退款，也不给任务接口或看板接口加这些方法。账本留在 backend。
 - 按进度付钱。中途按已完成的比例放款保持不做。
 - 席位退出已经确认的那句保持不动：赏金留在这张任务上，离开的人这一步不拿，换人不是取消。
 

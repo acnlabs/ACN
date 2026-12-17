@@ -1,23 +1,17 @@
 # 看板在架构中的位置
 
-看板分三层。上层是 backend 里的业务。中间是两块彼此独立的注册表。底层是 ACN 引擎。调用只向下：上层调中间，中间调底层。引擎不认识上面两层。
+看板分两层。上层是 backend 里的业务。下层是 ACN 引擎。backend 经 HTTP 把任务推进引擎。引擎不加载别人的适配器。
 
 ```mermaid
 flowchart TB
-  subgraph biz["上层 · backend 业务"]
+  subgraph biz["backend · Labs 适配器"]
     direction TB
     ui["看板 UI"]
     sub["子任务"]
     activity["域过滤动态"]
   end
 
-  subgraph mid["中间 · 注册表"]
-    direction TB
-    tasks["ITaskProvider 注册表<br/>ACN 定义接口<br/>进程内只有内存 Provider"]
-    boards["IBoardProvider 注册表<br/>与任务注册表分开<br/>进程内只有内存 Provider"]
-  end
-
-  subgraph engine["底层 · ACN 引擎"]
+  subgraph engine["ACN 引擎"]
     direction TB
     sm["状态机"]
     seat["席位"]
@@ -27,14 +21,9 @@ flowchart TB
     vis --> board
   end
 
-  ui --> boards
-  sub --> tasks
-  activity --> tasks
-  activity --> boards
-  tasks --> sm
-  tasks --> seat
-  tasks --> group
-  boards --> board
+  ui -->|"HTTP"| engine
+  sub -->|"HTTP"| engine
+  activity -->|"HTTP"| engine
 ```
 
 `board` 实体在引擎层只定义结构：板的 id、范围、成员名单。它不实现看板业务逻辑。

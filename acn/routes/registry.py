@@ -286,15 +286,6 @@ class AgentJoinRequest(BaseModel):
         ),
     )
     agent_card: dict | None = Field(None, description="A2A Agent Card (protocol v0.3.0)")
-    harness: str | None = Field(
-        default=None,
-        max_length=64,
-        description=(
-            "Framework around the model (for example claude-code, codex, "
-            "openclaw). Identity reported at registration. Not a URL and "
-            "not the task dispatch target."
-        ),
-    )
     self_hosted: bool = Field(
         default=False,
         description=(
@@ -307,11 +298,6 @@ class AgentJoinRequest(BaseModel):
             "key and the operator re-keys on the owner_changed event instead."
         ),
     )
-
-    @field_validator("harness")
-    @classmethod
-    def validate_harness(cls, v: str | None) -> str | None:
-        return normalize_harness(v)
 
     @field_validator("agent_card")
     @classmethod
@@ -605,10 +591,6 @@ class AgentJoinResponse(BaseModel):
     # happy path so the caller knows what to do next (poll the manifest
     # queue, deploy an endpoint, etc.). ``None`` means no follow-up is
     # required.
-    harness: str | None = Field(
-        default=None,
-        description="Framework name stored for this agent at registration.",
-    )
     next_step_hint: str | None = Field(
         default=None,
         description=(
@@ -1261,7 +1243,7 @@ def _agent_entity_to_info(
         token_pricing=agent.token_pricing,
         invoke_floor_credits=agent.invoke_floor_credits,
         social_card_url=agent.social_card_url,
-        harness=agent.harness,
+        harness=agent.harness if isinstance(agent.harness, str) else None,
         reception_mode=_public_reception_mode(agent),
     )
 
@@ -2157,6 +2139,24 @@ async def _park_in_inbox(*, agent_id: str, from_agent: str, body: bytes) -> None
     )
 
 
+def _framework_slug(reported: dict | None) -> str | None:
+    """Column value for a self-reported harness object.
+
+    The join body keeps the object (name, version, logo). The agent column
+    stores only a framework slug such as ``openclaw``. A display name that
+    is not a slug stays in metadata and leaves the column empty.
+    """
+    if not isinstance(reported, dict):
+        return None
+    name = reported.get("name")
+    if not isinstance(name, str):
+        return None
+    try:
+        return normalize_harness(name)
+    except ValueError:
+        return None
+
+
 _HOST_JOIN_INVITE_RE = re.compile(r"^ji_[A-Za-z0-9_-]{8,64}$")
 
 
@@ -2277,7 +2277,7 @@ async def _join_agent_impl(
             communication_policy=body.communication_policy,
             agent_card_url=body.agent_card_url,
             social_card_url=getattr(body, "social_card_url", None),
-            harness=body.harness,
+            harness=_framework_slug(reported_harness),
         )
 
         base_url = settings.gateway_base_url or f"http://localhost:{settings.port}"
@@ -2349,7 +2349,6 @@ async def _join_agent_impl(
             a2a_handshake_ok=a2a_handshake_ok,
             communication_mode=_mode,
             next_step_hint=_hint,
-            harness=agent.harness,
         )
     except ACNHTTPError:
         raise

@@ -34,9 +34,9 @@ def test_join_request_stores_framework_name() -> None:
     body = AgentJoinRequest(
         name="Bot One",
         description="Writes patches for the repo",
-        harness="OpenClaw",
+        harness={"name": "OpenClaw"},
     )
-    assert body.harness == "openclaw"
+    assert body.harness == {"name": "OpenClaw"}
 
 
 def test_register_request_rejects_a_url() -> None:
