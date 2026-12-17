@@ -229,26 +229,83 @@ async def test_create_subnet_board_is_refused_without_a_request(monkeypatch):
     assert clients == []
 
 
+def _written(**extra: object) -> dict:
+    payload = {
+        "board_id": "tb_board",
+        "visibility": "private",
+        "creator_id": "creator",
+        "viewer_ids": ["viewer"],
+        "publisher_ids": [],
+    }
+    payload.update(extra)
+    return payload
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "match"),
-    [
-        ("set_scope", "cannot change scope"),
-        ("add_member", "no add-member"),
-        ("remove_member", "no remove-member"),
-    ],
-)
-async def test_unsupported_writes_do_not_call_labs(monkeypatch, method, match):
-    clients = _install(monkeypatch, _Response(200, _public_payload()))
-    provider = _provider()
-    with pytest.raises(BoardProviderError, match=match):
-        if method == "set_scope":
-            await provider.set_scope("tb_board", BoardScope.PRIVATE, _caller())
-        elif method == "add_member":
-            await provider.add_member("tb_board", "viewer", _caller())
-        else:
-            await provider.remove_member("tb_board", "viewer", _caller())
-    assert clients == []
+async def test_set_scope_patches_visibility(monkeypatch):
+    clients = _install(monkeypatch, _Response(200, _written()))
+    board = await _provider().set_scope("tb_board", BoardScope.PRIVATE, _caller())
+    call = clients[0].calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"] == "http://backend.test/api/labs/boards/tb_board/visibility"
+    assert call["json"] == {
+        "scope": "private",
+        "subnet_slug": None,
+        "organization_id": None,
+        "hard_fence": False,
+    }
+    assert board.scope is BoardScope.PRIVATE
+    assert [member.principal_id for member in board.members] == ["creator", "viewer"]
+
+
+@pytest.mark.asyncio
+async def test_set_scope_sends_subnet_slug(monkeypatch):
+    clients = _install(
+        monkeypatch,
+        _Response(200, _written(visibility="private", subnet_slug="acn")),
+    )
+    board = await _provider().set_scope(
+        "tb_board",
+        BoardScope.SUBNET,
+        _caller(),
+        subnet_slug="acn",
+    )
+    assert clients[0].calls[0]["json"]["scope"] == "subnet"
+    assert clients[0].calls[0]["json"]["subnet_slug"] == "acn"
+    assert board.scope is BoardScope.SUBNET
+    assert board.subnet_slug == "acn"
+
+
+@pytest.mark.asyncio
+async def test_add_member_posts_one_viewer(monkeypatch):
+    clients = _install(monkeypatch, _Response(200, _written()))
+    board = await _provider().add_member("tb_board", "viewer", _caller())
+    call = clients[0].calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "http://backend.test/api/labs/boards/tb_board/viewers"
+    assert call["json"] == {"principal_id": "viewer"}
+    assert is_member(board, "viewer")
+
+
+@pytest.mark.asyncio
+async def test_remove_member_deletes_one_viewer(monkeypatch):
+    clients = _install(monkeypatch, _Response(200, _written(viewer_ids=[])))
+    board = await _provider().remove_member("tb_board", "auth0|viewer", _caller())
+    call = clients[0].calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == "http://backend.test/api/labs/boards/tb_board/viewers/auth0%7Cviewer"
+    assert "json" not in call
+    assert not is_member(board, "auth0|viewer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [422, 500])
+async def test_write_errors_keep_the_backend_status(monkeypatch, status_code):
+    clients = _install(monkeypatch, _Response(status_code, {"detail": "viewer list is full"}))
+    with pytest.raises(BoardProviderError, match="viewer list is full") as raised:
+        await _provider().add_member("tb_board", "viewer", _caller())
+    assert raised.value.status_code == status_code
+    assert clients[0].calls[0]["method"] == "POST"
 
 
 def test_registry_selects_labs_by_default():

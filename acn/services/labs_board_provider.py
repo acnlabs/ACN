@@ -3,11 +3,15 @@
 First ``IBoardProvider``. Board rows stay in backend ``task_boards``.
 This class calls the existing Labs board routes and maps the payload onto
 the engine ``Board``. Create uses the public and private create routes.
-Scope changes and single-member add or remove have no Labs route, so
-those calls are refused here. This class does not call escrow.
+Scope changes call ``PATCH .../visibility``. One viewer is added with
+``POST .../viewers`` and removed with ``DELETE .../viewers/{id}``.
+A backend error, including 422, becomes ``BoardProviderError``.
+This class does not call escrow.
 """
 
 from __future__ import annotations
+
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -22,7 +26,7 @@ _BOARDS_PATH = "/api/labs/boards"
 
 
 class LabsBoardProvider(IBoardProvider):
-    """Reads a Labs board, and creates one when Labs has that route."""
+    """Reads and writes a Labs board through the backend board routes."""
 
     def __init__(
         self,
@@ -56,36 +60,40 @@ class LabsBoardProvider(IBoardProvider):
         hard_fence: bool = False,
     ) -> Board:
         _require_id(board_id, "board_id")
-        logger.info(
-            "labs_board_scope_unsupported",
-            board_id=board_id.strip(),
-            scope=scope.value,
-            subnet_slug=subnet_slug,
-            organization_id=organization_id,
-            hard_fence=hard_fence,
-            has_authorization=bool(caller.authorization),
+        payload = await self._request(
+            "PATCH",
+            f"{_board_path(board_id)}/visibility",
+            caller,
+            {
+                "scope": scope.value,
+                "subnet_slug": _text(subnet_slug),
+                "organization_id": _text(organization_id),
+                "hard_fence": hard_fence,
+            },
         )
-        raise BoardProviderError("labs boards cannot change scope after creation")
+        return board_from_labs(payload)
 
     async def add_member(self, board_id: str, principal_id: str, caller: TaskCaller) -> Board:
         _require_id(board_id, "board_id")
         _require_id(principal_id, "principal_id")
-        logger.info(
-            "labs_board_member_add_unsupported",
-            board_id=board_id.strip(),
-            has_authorization=bool(caller.authorization),
+        payload = await self._request(
+            "POST",
+            f"{_board_path(board_id)}/viewers",
+            caller,
+            {"principal_id": principal_id.strip()},
         )
-        raise BoardProviderError("labs boards have no add-member endpoint")
+        return board_from_labs(payload)
 
     async def remove_member(self, board_id: str, principal_id: str, caller: TaskCaller) -> Board:
         _require_id(board_id, "board_id")
         _require_id(principal_id, "principal_id")
-        logger.info(
-            "labs_board_member_remove_unsupported",
-            board_id=board_id.strip(),
-            has_authorization=bool(caller.authorization),
+        quoted = quote(principal_id.strip(), safe="")
+        payload = await self._request(
+            "DELETE",
+            f"{_board_path(board_id)}/viewers/{quoted}",
+            caller,
         )
-        raise BoardProviderError("labs boards have no remove-member endpoint")
+        return board_from_labs(payload)
 
     def _headers(self, caller: TaskCaller) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -155,6 +163,10 @@ def _create_request(draft: BoardDraft) -> tuple[str, dict]:
         seen.add(text)
         viewers.append(text)
     return path, {"name": name, "visibility": visibility, "viewer_ids": viewers}
+
+
+def _board_path(board_id: str) -> str:
+    return f"{_BOARDS_PATH}/{quote(board_id.strip(), safe='')}"
 
 
 def _require_id(value: str, label: str) -> None:
