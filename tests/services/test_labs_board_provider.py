@@ -201,6 +201,24 @@ async def test_create_private_board_posts_the_private_route(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [422, 500])
+async def test_create_board_raises_when_labs_returns_an_error(monkeypatch, status_code):
+    clients = _install(
+        monkeypatch,
+        _Response(status_code, {"detail": "board create failed"}),
+    )
+    with pytest.raises(BoardProviderError, match="board create failed") as raised:
+        await _provider().create_board(
+            BoardDraft(name="Alpha", scope=BoardScope.PUBLIC, members=("viewer",)),
+            _caller(),
+        )
+    assert raised.value.status_code == status_code
+    call = clients[0].calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "http://backend.test/api/labs/boards"
+
+
+@pytest.mark.asyncio
 async def test_create_subnet_board_is_refused_without_a_request(monkeypatch):
     clients = _install(monkeypatch, _Response(201, _created("public")))
     with pytest.raises(BoardProviderError, match="cannot be created"):
