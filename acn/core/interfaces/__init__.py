@@ -6,6 +6,12 @@ Infrastructure layer implements these interfaces.
 
 from .agent_repository import IAgentRepository
 from .allowlist_repository import AllowlistEntry, IAllowlistRepository
+from .board_provider import BoardProviderError, IBoardProvider
+from .board_registry import (
+    LABS_BOARD_PROVIDER,
+    BoardProviderRegistry,
+    load_board_registry,
+)
 from .escrow_provider import (
     EscrowDetailResult,
     EscrowResult,
@@ -53,6 +59,11 @@ from .workspace_repository import IWorkspaceRepository
 # modules to avoid circular imports (they reference service-layer types).
 __all__ = [
     "IAgentRepository",
+    "IBoardProvider",
+    "BoardProviderError",
+    "BoardProviderRegistry",
+    "LABS_BOARD_PROVIDER",
+    "load_board_registry",
     "IAllowlistRepository",
     "AllowlistEntry",
     "IFollowRepository",
