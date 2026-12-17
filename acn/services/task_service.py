@@ -35,6 +35,31 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger()
 
+
+def _records_public_activity(task: object) -> bool:
+    """Board tasks stay off the public feed. Subnet and public tasks are recorded."""
+    slug = getattr(task, "subnet_slug", None) or ""
+    return not str(slug).startswith("board:")
+
+
+def _cancel_refunds_bounty(task: Task, status_before: TaskStatus) -> bool:
+    """Whether this cancel returns the bounty.
+
+    ``use_escrow`` false means Labs locked the bounty; ACN must not refund.
+    A held unsubmitted seat keeps the bounty on the task, before the deadline
+    and after it. Refund only when nobody holds the seat: the publisher is
+    giving the bounty back, or an unused task has expired.
+    """
+    if not task.use_escrow:
+        return False
+    if task.reward_currency.lower() not in PLATFORM_CURRENCIES:
+        return False
+    if task.remaining_budget() <= 0:
+        return False
+    if task.assignee_id and status_before in (TaskStatus.IN_PROGRESS, TaskStatus.REJECTED):
+        return False
+    return True
+
 # Namespace for ``event_id = uuid5(NS, f"{task_id}:{trigger}")``. Using a
 # fixed URL-based namespace means the same (task_id, trigger) pair always
 # resolves to the same event_id across processes/replicas — the outbox
@@ -139,6 +164,7 @@ def clean_task_items(items: object) -> list[dict]:
     for node in graph:
         walk(node)
     return cleaned
+
 
 class TaskService:
     """
@@ -304,6 +330,7 @@ class TaskService:
         metadata: dict | None = None,
         subnet_slug: str | None = None,
         max_resubmit_attempts: int | None = None,
+        private_board_id: str | None = None,
     ) -> Task:
         """
         Create a new task.
@@ -333,6 +360,13 @@ class TaskService:
         """
         task_id = str(uuid4())
 
+        if subnet_slug and subnet_slug.startswith("board:"):
+            raise ValueError("Reserved task scope")
+        if private_board_id:
+            if subnet_slug is not None:
+                raise ValueError("Private board tasks cannot use a subnet")
+            subnet_slug = f"board:{private_board_id}"
+
         # Calculate deadline
         deadline = None
         if deadline_hours:
@@ -356,7 +390,7 @@ class TaskService:
         # bound to the harness that owned them at creation, which is the
         # desired guarantee for any orchestrator that has already taken over.
         metadata = dict(metadata) if metadata else {}
-        if subnet_slug and self.subnet_repository:
+        if subnet_slug and not private_board_id and self.subnet_repository:
             try:
                 parent_subnet = await self.subnet_repository.find_by_id(subnet_slug)
             except Exception as e:  # noqa: BLE001
@@ -450,7 +484,7 @@ class TaskService:
         await self.task_pool.add(task)
         await self._notify_webhook(WebhookEventType.TASK_CREATED, task)
 
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record_task_created(
                 creator_type=creator_type,
                 creator_id=creator_id,
@@ -495,6 +529,8 @@ class TaskService:
         agent_id: str,
         agent_name: str,
         agent_type: str = "agent",
+        *,
+        authorized_board_scope: str | None = None,
     ) -> tuple[Task, str | None]:
         """
         Accept a task.
@@ -511,7 +547,10 @@ class TaskService:
             raise PermissionError("Creator cannot accept their own task")
 
         # ---- Subnet access control ----
-        if task.subnet_slug:
+        if task.subnet_slug and task.subnet_slug.startswith("board:"):
+            if task.subnet_slug != authorized_board_scope:
+                raise PermissionError("Private board access required")
+        elif task.subnet_slug:
             if not self.subnet_repository:
                 raise PermissionError("Subnet access control not configured")
             subnet = await self.subnet_repository.find_by_id(task.subnet_slug)
@@ -543,7 +582,7 @@ class TaskService:
                 status=ParticipationStatus.APPLIED,
             )
             await self.repository.add_application(task_id, participation)
-            if self.activity:
+            if self.activity and _records_public_activity(task):
                 await self.activity.record_task_accepted(
                     agent_id=agent_id,
                     agent_name=agent_name,
@@ -596,7 +635,7 @@ class TaskService:
             except Exception as e:
                 logger.warning("escrow_accept_failed", task_id=task_id, error=str(e))
 
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record_task_accepted(
                 agent_id=agent_id,
                 agent_name=agent_name,
@@ -649,7 +688,7 @@ class TaskService:
         task.invited_agent_ids = list(task.invited_agent_ids or []) + [invitee_id]
         await self.repository.save(task)
 
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record(
                 event_type="task_invite",
                 actor_type=task.creator_type,
@@ -841,7 +880,7 @@ class TaskService:
                             )
                         raise escrow_exc
 
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record_task_accepted(
                 agent_id=agent_id,
                 agent_name=agent_name,
@@ -995,7 +1034,7 @@ class TaskService:
                 )
                 await self.repository.save(task)
 
-            if self.activity:
+            if self.activity and _records_public_activity(task):
                 await self.activity.record_task_submitted(
                     agent_id=agent_id,
                     agent_name=p.participant_name,
@@ -1073,7 +1112,7 @@ class TaskService:
             except Exception as e:
                 logger.warning("escrow_submit_error", task_id=task_id, error=str(e))
 
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record_task_submitted(
                 agent_id=agent_id,
                 agent_name=task.assignee_name or agent_id,
@@ -1162,7 +1201,7 @@ class TaskService:
         await self._notify_webhook(WebhookEventType.TASK_COMPLETED, task)
 
         # Record activity
-        if self.activity and task.assignee_id:
+        if self.activity and _records_public_activity(task) and task.assignee_id:
             await self.activity.record_task_approved(
                 approver_type="system",
                 approver_id="system:auto",
@@ -1316,7 +1355,7 @@ class TaskService:
                     participant_id=p.participant_id,
                 )
 
-            if self.activity:
+            if self.activity and _records_public_activity(task):
                 await self.activity.record_task_approved(
                     approver_type=task.creator_type,
                     approver_id=approver_id,
@@ -1362,7 +1401,7 @@ class TaskService:
                         participation_id=p.participation_id,
                     )
 
-            if self.activity and hasattr(self.activity, "record_task_rejected"):
+            if self.activity and _records_public_activity(task) and hasattr(self.activity, "record_task_rejected"):
                 await self.activity.record_task_rejected(
                     reviewer_type=task.creator_type,
                     reviewer_id=approver_id,
@@ -1436,6 +1475,66 @@ class TaskService:
 
         return await self.get_task(task_id)
 
+    async def offer_seat_release(self, task_id: str, actor_id: str) -> Task:
+        """Assignee offers to leave an unfinished seat. No money moves."""
+        task = await self.get_task(task_id)
+        if task.assignee_id != actor_id:
+            raise PermissionError("Only the current assignee can offer to leave")
+        expected = task.status
+        task.offer_seat_release()
+        won = await self.repository.compare_and_save(task, expected_status=expected)
+        if not won:
+            latest = await self.get_task(task_id)
+            raise TaskStatusConflict(task_id, expected.value, latest.status.value)
+        return await self.get_task(task_id)
+
+    async def confirm_seat_release(
+        self,
+        task_id: str,
+        actor_id: str,
+        *,
+        platform: bool = False,
+    ) -> Task:
+        """Publisher confirms the offer. The seat reopens and the leaver is unpaid."""
+        task = await self.get_task(task_id)
+        meta = task.metadata if isinstance(task.metadata, dict) else {}
+        publisher = actor_id in (task.creator_id, meta.get("human_creator_id"))
+        if not platform and not publisher:
+            raise PermissionError("Only the task creator can confirm a seat release")
+        expected = task.status
+        task.confirm_seat_release()
+        won = await self.repository.compare_and_save(task, expected_status=expected)
+        if not won:
+            latest = await self.get_task(task_id)
+            raise TaskStatusConflict(task_id, expected.value, latest.status.value)
+        await self._clear_escrow_assignee(task_id)
+        return await self.get_task(task_id)
+
+    async def _clear_escrow_assignee(self, task_id: str) -> None:
+        """Tell escrow the seat is empty again. Missing row is fine. No refund."""
+        if not self.escrow:
+            return
+        try:
+            info = await self.escrow.get_by_task(task_id)
+        except Exception as exc:
+            logger.warning("escrow_clear_assignee_lookup_failed", task_id=task_id, error=str(exc))
+            return
+        escrow_id = getattr(info, "escrow_id", None)
+        if not getattr(info, "success", False) or not escrow_id:
+            return
+        try:
+            result = await self.escrow.clear_assignee(escrow_id)
+        except Exception as exc:
+            logger.warning("escrow_clear_assignee_failed", task_id=task_id, error=str(exc))
+            return
+        if not getattr(result, "success", False):
+            logger.warning(
+                "escrow_clear_assignee_failed",
+                task_id=task_id,
+                escrow_id=escrow_id,
+                error=getattr(result, "error", None),
+            )
+
     async def approve_applicant(
         self,
         task_id: str,
@@ -1490,7 +1589,7 @@ class TaskService:
                 other.cancel()
                 await self.repository.save_participation(other)
 
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record_task_accepted(
                 agent_id=p.participant_id,
                 agent_name=p.participant_name or p.participant_id,
@@ -1898,7 +1997,7 @@ class TaskService:
         await self._notify_webhook(WebhookEventType.TASK_COMPLETED, task)
 
         # Record activity
-        if self.activity and task.assignee_id:
+        if self.activity and _records_public_activity(task) and task.assignee_id:
             await self.activity.record_task_approved(
                 approver_type=task.creator_type,
                 approver_id=approver_id,
@@ -1969,7 +2068,7 @@ class TaskService:
             return await self.get_task(task_id)
 
         # Record activity
-        if self.activity and task.assignee_id:
+        if self.activity and _records_public_activity(task) and task.assignee_id:
             await self.activity.record_task_rejected(
                 reviewer_type=task.creator_type,
                 reviewer_id=reviewer_id,
@@ -2064,6 +2163,13 @@ class TaskService:
         if expected_status is not None and task.status != expected_status:
             raise TaskStatusConflict(task_id, expected_status.value, task.status.value)
 
+        # A delivery stays for review. A taken, unsubmitted seat can be
+        # cancelled before the deadline; the bounty stays on the task.
+        if task.submission_cancel_blocked():
+            raise PermissionError("a submitted task has to be reviewed")
+        if task.rejected_cancel_blocked():
+            raise PermissionError("this seat can still be resubmitted")
+
         # Snapshot the pre-transition status; the CAS below requires the
         # persisted row to still be in this exact state.
         cas_status = task.status
@@ -2112,37 +2218,36 @@ class TaskService:
             except Exception as e:
                 logger.error("failed_to_cancel_payment", error=str(e))
 
-        # 统一 escrow 退款：human / agent / org 创建者都走 escrow refund
-        if self.escrow and task.reward_currency.lower() in PLATFORM_CURRENCIES:
+        # 赏金留在已接、未提交的席上。没人占席时才退：发布者放弃，或过期没用掉。
+        if self.escrow and _cancel_refunds_bounty(task, cas_status):
             remaining = task.remaining_budget()
-            if remaining > 0:
-                result = await self.escrow.refund(
-                    user_id=task.creator_id,
+            result = await self.escrow.refund(
+                user_id=task.creator_id,
+                task_id=task_id,
+                amount=remaining,
+                description=f"Refund for cancelled task: {task.title}",
+            )
+            if result.success:
+                logger.info(
+                    "escrow_refunded_for_task",
                     task_id=task_id,
                     amount=remaining,
-                    description=f"Refund for cancelled task: {task.title}",
+                    creator_id=task.creator_id,
+                    creator_type=task.creator_type,
                 )
-                if result.success:
-                    logger.info(
-                        "escrow_refunded_for_task",
-                        task_id=task_id,
-                        amount=remaining,
-                        creator_id=task.creator_id,
-                        creator_type=task.creator_type,
-                    )
-                else:
-                    logger.error(
-                        "failed_to_refund_escrow",
-                        task_id=task_id,
-                        creator_type=task.creator_type,
-                        error=result.error,
-                    )
+            else:
+                logger.error(
+                    "failed_to_refund_escrow",
+                    task_id=task_id,
+                    creator_type=task.creator_type,
+                    error=result.error,
+                )
 
         # Send webhook notification
         await self._notify_webhook(WebhookEventType.TASK_CANCELLED, task)
 
         # Record activity
-        if self.activity:
+        if self.activity and _records_public_activity(task):
             await self.activity.record_task_cancelled(
                 canceller_type=task.creator_type,
                 canceller_id=canceller_id,
@@ -2241,10 +2346,7 @@ class TaskService:
         """
         # Use different repository methods based on filters
         if board_id:
-            tasks = await self.repository.find_by_board(board_id, limit)
-            # find_by_board 不带状态条件，这里补后置过滤（板内视图常配 status=open）
-            if status:
-                tasks = [t for t in tasks if t.status == status]
+            tasks = await self.repository.find_by_board(board_id, limit, offset=offset, status=status)
         elif group_id:
             tasks = await self.repository.find_by_group(group_id, limit)
         elif creator_id:

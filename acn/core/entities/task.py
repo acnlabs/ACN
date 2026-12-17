@@ -387,6 +387,8 @@ class Task:
         """
         if self.status != TaskStatus.IN_PROGRESS:
             raise ValueError(f"Cannot submit in status: {self.status}")
+        if self.is_past_deadline():
+            raise ValueError("the deadline has passed")
 
         self.submission = submission
         self.submission_artifacts = artifacts or []
@@ -465,6 +467,8 @@ class Task:
         """
         if self.status != TaskStatus.REJECTED:
             raise ValueError(f"Cannot resubmit in status: {self.status}")
+        if self.is_past_deadline():
+            raise ValueError("the deadline has passed")
         self.submission = submission
         self.submission_artifacts = artifacts or []
         self.submitted_at = datetime.now(UTC)
@@ -484,6 +488,52 @@ class Task:
         if self.status == TaskStatus.COMPLETED:
             raise ValueError("Cannot reopen completed task")
         self.status = TaskStatus.OPEN
+
+    def _seat_can_change_hands(self) -> bool:
+        """An unfinished single seat can change hands before the deadline.
+
+        A delivery waiting for review cannot. A rejection still can: the
+        assignee may leave instead of delivering again.
+        """
+        if self._is_multi() or not self.assignee_id or self.is_past_deadline():
+            return False
+        if self.status == TaskStatus.IN_PROGRESS:
+            return not self.submission
+        return self.status == TaskStatus.REJECTED
+
+    def offer_seat_release(self) -> None:
+        """The current assignee offers to leave an unfinished single seat."""
+        if not self._seat_can_change_hands():
+            raise ValueError("this seat cannot be released")
+        meta = dict(self.metadata or {})
+        meta["seat_release_offer"] = self.assignee_id
+        self.metadata = meta
+
+    def confirm_seat_release(self) -> str:
+        """Clear the offered seat. The person who left is not paid."""
+        if not self._seat_can_change_hands():
+            raise ValueError("this seat cannot be released")
+        meta = dict(self.metadata or {})
+        if meta.get("seat_release_offer") != self.assignee_id:
+            raise ValueError("the current assignee has not offered to leave")
+        previous = self.assignee_id
+        releases = list(meta.get("seat_releases") or [])
+        releases.append(previous)
+        meta["seat_releases"] = releases
+        meta.pop("seat_release_offer", None)
+        self.metadata = meta
+        self.assignee_id = None
+        self.assignee_name = None
+        self.assignee_type = None
+        self.assigned_at = None
+        self.submission = None
+        self.submission_artifacts = []
+        self.submitted_at = None
+        self.review_notes = None
+        self.reviewed_by = None
+        self.resubmit_count = 0
+        self.status = TaskStatus.OPEN
+        return previous
 
     # ========== Queries ==========
 
@@ -521,7 +571,21 @@ class Task:
         """Check if task is past deadline"""
         if not self.deadline:
             return False
-        return datetime.now(UTC) > self.deadline
+        return datetime.now(UTC) >= self.deadline
+
+    def submission_cancel_blocked(self) -> bool:
+        """A delivery waiting for review cannot be cancelled."""
+        if self._is_multi():
+            return False
+        return self.status == TaskStatus.SUBMITTED
+
+    def rejected_cancel_blocked(self) -> bool:
+        """A rejection that can still be resubmitted stays until the deadline."""
+        if self._is_multi() or self.status != TaskStatus.REJECTED:
+            return False
+        if self.max_resubmit_attempts is not None and self.resubmit_count >= self.max_resubmit_attempts:
+            return False
+        return not self.is_past_deadline()
 
     def matches_tags(self, agent_tags: list[str]) -> bool:
         """Check if agent has all required tags"""

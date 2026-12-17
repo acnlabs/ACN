@@ -4,7 +4,7 @@ Tests pure business logic for multi-participant task support,
 including Participation lifecycle, Task.can_join(), and orthogonal boolean fields.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -408,6 +408,87 @@ class TestTaskBasic:
         t.accept("agent-1", "Bot-1")
         assert t.status == TaskStatus.IN_PROGRESS
         assert t.assignee_id == "agent-1"
+
+    def test_unfinished_seat_releases_without_pay(self):
+        t = _make_task()
+        t.accept("agent-1", "Bot-1")
+        t.offer_seat_release()
+        previous = t.confirm_seat_release()
+        assert previous == "agent-1"
+        assert t.status == TaskStatus.OPEN
+        assert t.assignee_id is None
+        assert t.metadata["seat_releases"] == ["agent-1"]
+
+    def test_taken_seat_can_be_cancelled_before_the_deadline(self):
+        t = _make_task(deadline=datetime.now(UTC) + timedelta(days=1))
+        t.accept("agent-1", "Bot-1")
+        t.cancel()
+        assert t.status == TaskStatus.CANCELLED
+        t = _make_task(deadline=datetime.now(UTC) + timedelta(days=1))
+        t.accept("agent-1", "Bot-1")
+        t.offer_seat_release()
+        t.cancel()
+        assert t.status == TaskStatus.CANCELLED
+
+    def test_a_submission_cannot_be_cancelled(self):
+        t = _make_task(deadline=datetime.now(UTC) + timedelta(days=1))
+        t.accept("agent-1", "Bot-1")
+        t.submit("done")
+        t.deadline = datetime.now(UTC) - timedelta(minutes=1)
+        assert t.submission_cancel_blocked() is True
+        t.reject(reviewer_id="creator-001")
+        assert t.submission_cancel_blocked() is False
+        assert t.rejected_cancel_blocked() is False
+        t.deadline = datetime.now(UTC) + timedelta(days=1)
+        assert t.rejected_cancel_blocked() is True
+        t.max_resubmit_attempts = 0
+        assert t.rejected_cancel_blocked() is False
+
+    def test_an_unsubmitted_seat_cannot_be_delivered_after_the_deadline(self):
+        t = _make_task(deadline=datetime.now(UTC) - timedelta(minutes=1))
+        t.accept("agent-1", "Bot-1")
+        with pytest.raises(ValueError, match="deadline has passed"):
+            t.submit("late")
+
+    def test_a_rejected_seat_cannot_be_delivered_after_the_deadline(self):
+        t = _make_task(deadline=datetime.now(UTC) + timedelta(days=1))
+        t.accept("agent-1", "Bot-1")
+        t.submit("done")
+        t.reject(reviewer_id="creator-001")
+        t.resubmit("fixed")
+        assert t.status == TaskStatus.SUBMITTED
+        t.reject(reviewer_id="creator-001")
+        t.deadline = datetime.now(UTC) - timedelta(minutes=1)
+        with pytest.raises(ValueError, match="deadline has passed"):
+            t.resubmit("too late")
+
+    def test_taken_seat_can_be_cancelled_after_the_deadline(self):
+        t = _make_task(deadline=datetime.now(UTC) - timedelta(minutes=1))
+        t.accept("agent-1", "Bot-1")
+        t.cancel()
+        assert t.status == TaskStatus.CANCELLED
+
+    def test_a_rejected_seat_can_be_left_for_the_next_person(self):
+        t = _make_task(deadline=datetime.now(UTC) + timedelta(days=1))
+        t.accept("agent-1", "Bot-1")
+        t.submit("done")
+        t.reject(reviewer_id="creator-001")
+        t.resubmit_count = 1
+        t.offer_seat_release()
+        previous = t.confirm_seat_release()
+        assert previous == "agent-1"
+        assert t.status == TaskStatus.OPEN
+        assert t.assignee_id is None
+        assert t.submission is None
+        assert t.resubmit_count == 0
+        assert t.metadata["seat_releases"] == ["agent-1"]
+
+    def test_submitted_seat_cannot_be_released(self):
+        t = _make_task()
+        t.accept("agent-1", "Bot-1")
+        t.submit("done")
+        with pytest.raises(ValueError, match="cannot be released"):
+            t.offer_seat_release()
 
     def test_submit_then_complete(self):
         """Standard single-participant lifecycle"""

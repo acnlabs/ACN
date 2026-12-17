@@ -151,6 +151,14 @@ class IEscrowProvider(ABC):
         """Retrieve escrow state by task ID."""
         ...
 
+    async def clear_assignee(self, escrow_id: str) -> EscrowDetailResult:
+        """Drop the assignee and return the row to locked. Do not refund.
+
+        A missing escrow is success. The default reports success without a
+        network call so a provider that does not track an assignee stays valid.
+        """
+        return EscrowDetailResult(success=True, escrow_id=escrow_id)
+
     @abstractmethod
     async def refund_v2(
         self,

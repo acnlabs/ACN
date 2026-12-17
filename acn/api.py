@@ -686,6 +686,15 @@ async def lifespan(app: FastAPI):
         unit_of_work=_unit_of_work,
         outbox_enqueue_required=settings.outbox_enqueue_required,
     )
+    from .routes.tasks import configure_board_access
+    from .services.labs_board_access import LabsBoardAccess
+
+    configure_board_access(
+        LabsBoardAccess(
+            settings.backend_url,
+            settings.internal_api_token,
+        )
+    )
 
     # Set task service for routes
     tasks.set_task_service(task_service_instance)

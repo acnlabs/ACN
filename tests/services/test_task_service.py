@@ -5,6 +5,7 @@ using mocked dependencies (no Redis, no network).
 """
 
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -710,3 +711,143 @@ async def test_submit_cannot_revive_concurrently_withdrawn_seat(service, mock_re
     with pytest.raises(TaskStatusConflict):
         await service.submit_task("task-001", "agent-001", "late work", participation_id="part-001")
     mock_task_pool.complete_participation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("subnet_slug", "private_board_id", "recorded"),
+    [(None, None, True), ("private-subnet", None, True), (None, "tb_test", False)],
+)
+async def test_task_creation_records_activity_except_private_boards(
+    service, mock_task_pool, subnet_slug, private_board_id, recorded
+):
+    service.activity = AsyncMock()
+    task = await service.create_task(
+        creator_type="human",
+        creator_id="creator-001",
+        creator_name="Alice",
+        title="Task title",
+        description="Task description",
+        subnet_slug=subnet_slug,
+        private_board_id=private_board_id,
+    )
+
+    mock_task_pool.add.assert_awaited_once_with(task)
+    if recorded:
+        service.activity.record_task_created.assert_awaited_once()
+    else:
+        service.activity.record_task_created.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_confirm_seat_release_clears_escrow_assignee_without_refund(service, mock_repo):
+    task = _make_task(
+        max_participants=1,
+        status=TaskStatus.IN_PROGRESS,
+        assignee_id="agent-1",
+        assignee_name="Bot",
+        metadata={"seat_release_offer": "agent-1"},
+    )
+    mock_repo.find_by_id.return_value = task
+    mock_repo.compare_and_save.return_value = True
+    service.escrow = AsyncMock()
+    service.escrow.get_by_task.return_value = SimpleNamespace(success=True, escrow_id="esc-1")
+    service.escrow.clear_assignee.return_value = SimpleNamespace(success=True)
+    await service.confirm_seat_release("task-001", "creator-001")
+    service.escrow.clear_assignee.assert_awaited_once_with("esc-1")
+    service.escrow.refund_v2.assert_not_called()
+
+
+def _cancel_task(**overrides) -> Task:
+    defaults = dict(
+        max_participants=1,
+        status=TaskStatus.IN_PROGRESS,
+        assignee_id="agent-1",
+        assignee_name="Bot",
+        reward="50",
+        reward_currency="credits",
+        total_budget="50",
+        released_amount="0",
+        deadline=datetime(2099, 1, 1),
+    )
+    defaults.update(overrides)
+    return _make_task(**defaults)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_escrow": False},
+        {"use_escrow": True},
+    ],
+)
+async def test_cancel_of_a_taken_unsubmitted_seat_does_not_refund(
+    service, mock_repo, overrides
+):
+    task = _cancel_task(**overrides)
+    mock_repo.find_by_id.return_value = task
+    mock_repo.compare_and_save.return_value = True
+    service.escrow = AsyncMock()
+    await service.cancel_task("task-001", "creator-001")
+    service.escrow.refund.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_an_unused_bounty_still_refunds(service, mock_repo):
+    task = _cancel_task(
+        use_escrow=True,
+        status=TaskStatus.OPEN,
+        assignee_id=None,
+        assignee_name=None,
+        deadline=datetime(2000, 1, 1),
+    )
+    mock_repo.find_by_id.return_value = task
+    mock_repo.compare_and_save.return_value = True
+    service.escrow = AsyncMock()
+    service.escrow.refund.return_value = SimpleNamespace(success=True)
+    await service.cancel_task("task-001", "creator-001")
+    service.escrow.refund.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_private_board_scope_is_set_before_task_is_saved(service, mock_task_pool):
+    service.activity = AsyncMock()
+    task = await service.create_task(
+        creator_type="human",
+        creator_id="owner",
+        creator_name="Owner",
+        title="Private task",
+        description="Private task",
+        private_board_id="tb_test",
+    )
+    assert task.subnet_slug == "board:tb_test"
+    mock_task_pool.add.assert_awaited_once_with(task)
+    service.activity.record_task_created.assert_not_awaited()
+
+    with pytest.raises(ValueError, match="Reserved task scope"):
+        await service.create_task(
+            creator_type="human",
+            creator_id="owner",
+            creator_name="Owner",
+            title="Forged task",
+            description="Forged task",
+            subnet_slug="board:tb_test",
+        )
+    assert mock_task_pool.add.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_private_board_accept_requires_verified_matching_scope(service, mock_repo, mock_task_pool):
+    task = _make_task(max_participants=1, subnet_slug="board:tb_private")
+    mock_repo.find_by_id.return_value = task
+    mock_task_pool.has_agent_completed.return_value = False
+
+    for scope in (None, "board:tb_other"):
+        with pytest.raises(PermissionError, match="Private board access required"):
+            await service.accept_task(task.task_id, "agent-001", "Bot", authorized_board_scope=scope)
+
+    accepted, _ = await service.accept_task(
+        task.task_id, "agent-001", "Bot", authorized_board_scope=task.subnet_slug
+    )
+    assert accepted.assignee_id == "agent-001"

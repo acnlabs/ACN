@@ -174,6 +174,28 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         except httpx.RequestError as e:
             return EscrowDetailResult(success=False, error=str(e))
 
+    async def clear_assignee(self, escrow_id: str) -> EscrowDetailResult:
+        """Clear the seat holder. The locked amount stays on the task."""
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+                response = await client.post(
+                    f"{self.backend_url}/api/labs/escrow/v2/{escrow_id}/clear-assignee",
+                    headers=self._get_headers(),
+                )
+                if response.status_code in (200, 404):
+                    data = response.json() if response.status_code == 200 else {}
+                    return EscrowDetailResult(
+                        success=True,
+                        escrow_id=data.get("escrow_id", escrow_id),
+                        status=data.get("status"),
+                    )
+                return EscrowDetailResult(
+                    success=False,
+                    error=self._extract_error(response),
+                )
+        except httpx.RequestError as e:
+            return EscrowDetailResult(success=False, error=str(e))
+
     async def get_by_task(self, task_id: str) -> EscrowDetailResult:
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
