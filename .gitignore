@@ -80,6 +80,9 @@ clients/python/uv.lock
 # Internal drafts (not for public release until finalized)
 docs/_drafts/
 
+# Local git worktrees
+.worktrees/
+
 # Local blob object store (A2A FilePart)
 /data/
 
