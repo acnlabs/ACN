@@ -292,8 +292,11 @@ class TestCreateTaskHarnessSnapshot:
             subnet_slug="sn-paperclip",
         )
 
-        assert task.metadata.get("harness_url") == "https://paperclip.example/acn"
-        assert task.metadata.get("harness_secret") == "harness-key"
+        assert task.dispatch_address is None
+        assert task.dispatch_key is None
+        assert "harness_url" not in task.metadata
+        assert "harness_secret" not in task.metadata
+        assert not hasattr(task, "harness")
         mock_task_pool.add.assert_awaited_once()
 
     async def test_no_snapshot_when_subnet_has_no_harness(
@@ -392,13 +395,7 @@ class TestCreateTaskHarnessSnapshot:
 
 
 def _make_task_with_harness(**overrides) -> Task:
-    _SENTINEL = object()
-    metadata = overrides.pop("metadata", _SENTINEL)
-    if metadata is _SENTINEL:
-        metadata = {
-            "harness_url": "https://paperclip.example/acn",
-            "harness_secret": "harness-key",
-        }
+    metadata = overrides.pop("metadata", {})
     defaults = {
         "task_id": "t-harness-1",
         "creator_type": "agent",
@@ -411,6 +408,8 @@ def _make_task_with_harness(**overrides) -> Task:
         "max_participants": 1,
         "subnet_slug": "sn-paperclip",
         "metadata": metadata,
+        "dispatch_address": "https://paperclip.example/acn",
+        "dispatch_key": "subnet:sn-paperclip",
         "status": TaskStatus.IN_PROGRESS,
     }
     defaults.update(overrides)
@@ -418,9 +417,14 @@ def _make_task_with_harness(**overrides) -> Task:
 
 
 class TestNotifyWebhookDualDelivery:
-    async def test_delivers_to_both_platform_and_harness(self, task_service):
+    async def test_delivers_to_both_platform_and_harness(
+        self, task_service, mock_subnet_repo
+    ):
         webhook = AsyncMock()
         task_service.webhook = webhook
+        mock_subnet_repo.find_by_id.return_value = _make_subnet(
+            harness_secret="harness-key",
+        )
         task = _make_task_with_harness()
 
         await task_service._notify_webhook(WebhookEventType.TASK_ACCEPTED, task)
@@ -435,13 +439,13 @@ class TestNotifyWebhookDualDelivery:
         webhook.send_to.assert_awaited_once()
         send_to_kwargs = webhook.send_to.await_args.kwargs
         assert send_to_kwargs["url"] == "https://paperclip.example/acn"
-        assert send_to_kwargs["secret"] == "harness-key"
+        assert send_to_kwargs["secret"] is None
         assert send_to_kwargs["event"] == WebhookEventType.TASK_ACCEPTED
 
     async def test_no_harness_url_skips_send_to(self, task_service):
         webhook = AsyncMock()
         task_service.webhook = webhook
-        task = _make_task_with_harness(metadata={})  # snapshot absent
+        task = _make_task_with_harness(dispatch_address=None, dispatch_key=None)
 
         await task_service._notify_webhook(WebhookEventType.TASK_SUBMITTED, task)
 
@@ -449,7 +453,7 @@ class TestNotifyWebhookDualDelivery:
         webhook.send_to.assert_not_awaited()
 
     async def test_harness_delivery_failure_does_not_break_platform_delivery(
-        self, task_service
+        self, task_service, mock_subnet_repo
     ):
         """Even if Paperclip's harness URL is dead, ACN must not stop firing
         the platform-level webhook (which feeds billing, reputation, etc.)."""
@@ -457,6 +461,9 @@ class TestNotifyWebhookDualDelivery:
         webhook.send_event = AsyncMock(return_value=True)
         webhook.send_to = AsyncMock(side_effect=httpx.ConnectError("conn refused"))
         task_service.webhook = webhook
+        mock_subnet_repo.find_by_id.return_value = _make_subnet(
+            harness_secret="harness-key",
+        )
 
         task = _make_task_with_harness()
 

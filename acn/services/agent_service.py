@@ -248,6 +248,7 @@ class AgentService:
         communication_policy: dict | None = None,
         agent_card_url: str | None = None,
         social_card_url: str | None = None,
+        harness: str | None = None,
     ) -> Agent:
         """
         Register a new agent or update existing one
@@ -316,6 +317,8 @@ class AgentService:
             # endpoint.
             if social_card_url is not None:
                 existing_agent.social_card_url = social_card_url
+            if harness is not None:
+                existing_agent.harness = harness
 
             # The ``set_alive`` call below is the single source of truth
             # for online-ness (see ``touch_alive`` / ``search_agents``
@@ -349,6 +352,7 @@ class AgentService:
             communication_policy=communication_policy,
             agent_card_url=agent_card_url,
             social_card_url=social_card_url,
+            harness=harness,
         )
 
         logger.info("register_new_agent", agent_id=agent_id, name=name)
@@ -1237,6 +1241,7 @@ class AgentService:
         communication_policy: dict | None = None,
         agent_card_url: str | None = None,
         social_card_url: str | None = None,
+        harness: str | None = None,
     ) -> tuple[Agent, str]:
         """
         Autonomous agent joins ACN (self-registration)
@@ -1292,6 +1297,7 @@ class AgentService:
             communication_policy=communication_policy,
             agent_card_url=agent_card_url,
             social_card_url=social_card_url,
+            harness=harness,
         )
 
         logger.info("agent_joined", agent_id=agent_id, name=name, referrer_id=referrer_id)

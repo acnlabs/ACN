@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..auth.middleware import require_permission, verify_token
 from ..config import Settings, get_settings
+from ..core.entities.agent import normalize_harness
 from ..core.errors import ACN_DEFAULT_RESPONSES, ACNHTTPError, ErrorCode
 from ..core.exceptions import AgentNotFoundException, PolicyRejected
 from ..core.validators import check_dict_size_64k
@@ -285,6 +286,15 @@ class AgentJoinRequest(BaseModel):
         ),
     )
     agent_card: dict | None = Field(None, description="A2A Agent Card (protocol v0.3.0)")
+    harness: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Framework around the model (for example claude-code, codex, "
+            "openclaw). Identity reported at registration. Not a URL and "
+            "not the task dispatch target."
+        ),
+    )
     self_hosted: bool = Field(
         default=False,
         description=(
@@ -297,6 +307,11 @@ class AgentJoinRequest(BaseModel):
             "key and the operator re-keys on the owner_changed event instead."
         ),
     )
+
+    @field_validator("harness")
+    @classmethod
+    def validate_harness(cls, v: str | None) -> str | None:
+        return normalize_harness(v)
 
     @field_validator("agent_card")
     @classmethod
@@ -590,6 +605,10 @@ class AgentJoinResponse(BaseModel):
     # happy path so the caller knows what to do next (poll the manifest
     # queue, deploy an endpoint, etc.). ``None`` means no follow-up is
     # required.
+    harness: str | None = Field(
+        default=None,
+        description="Framework name stored for this agent at registration.",
+    )
     next_step_hint: str | None = Field(
         default=None,
         description=(
@@ -1115,6 +1134,7 @@ async def dev_register_agent(
             communication_policy=request.communication_policy,
             agent_card_url=request.agent_card_url,
             social_card_url=request.social_card_url,
+            harness=request.harness,
         )
 
         return AgentRegisterResponse(
@@ -1122,6 +1142,7 @@ async def dev_register_agent(
             name=agent.name,
             status="online" if await agent_service.is_alive(agent.agent_id) else "offline",
             registered_at=agent.registered_at,
+            harness=agent.harness,
             message=f"DEV MODE: Agent registered successfully (owner: {request.owner})",
         )
 
@@ -1240,6 +1261,7 @@ def _agent_entity_to_info(
         token_pricing=agent.token_pricing,
         invoke_floor_credits=agent.invoke_floor_credits,
         social_card_url=agent.social_card_url,
+        harness=agent.harness,
         reception_mode=_public_reception_mode(agent),
     )
 
@@ -1362,6 +1384,7 @@ async def register_agent(
             communication_policy=request.communication_policy,
             agent_card_url=request.agent_card_url,
             social_card_url=request.social_card_url,
+            harness=request.harness,
         )
 
         # Generate Agent Card URL
@@ -1375,6 +1398,7 @@ async def register_agent(
             agent_id=agent.agent_id,
             name=agent.name,
             agent_card_url=agent_card_url,
+            harness=agent.harness,
         )
     except ACNHTTPError:
         raise
@@ -2253,6 +2277,7 @@ async def _join_agent_impl(
             communication_policy=body.communication_policy,
             agent_card_url=body.agent_card_url,
             social_card_url=getattr(body, "social_card_url", None),
+            harness=body.harness,
         )
 
         base_url = settings.gateway_base_url or f"http://localhost:{settings.port}"
@@ -2324,6 +2349,7 @@ async def _join_agent_impl(
             a2a_handshake_ok=a2a_handshake_ok,
             communication_mode=_mode,
             next_step_hint=_hint,
+            harness=agent.harness,
         )
     except ACNHTTPError:
         raise

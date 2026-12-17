@@ -3,9 +3,27 @@
 Pure business logic for Agent, independent of infrastructure.
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+
+# Framework name an agent reports at registration. Not a URL and not a secret.
+_HARNESS_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def normalize_harness(value: str | None) -> str | None:
+    """Return a framework name, or None when the caller omitted it."""
+    if value is None:
+        return None
+    text = value.strip().lower()
+    if not text:
+        return None
+    if _HARNESS_NAME.fullmatch(text) is None:
+        raise ValueError(
+            "harness must be a framework name such as claude-code, codex, or openclaw"
+        )
+    return text
 
 # ``AgentStatus`` deliberately removed from the entity layer.
 #
@@ -132,6 +150,10 @@ class Agent:
     # Cache-Control / ETag from the source server.
     social_card_url: str | None = None
 
+    # Framework around the model (agent = harness + model). Identity only.
+    # Not the task dispatch target and not a webhook URL or secret.
+    harness: str | None = None
+
     def __post_init__(self):
         """Validate invariants"""
         if not self.agent_id:
@@ -176,6 +198,8 @@ class Agent:
         # https URL; we deliberately don't fetch it here (that's the
         # consumer's job) and we don't validate beyond the scheme to
         # avoid accidentally rejecting legitimate IDN / port forms.
+        if self.harness is not None:
+            self.harness = normalize_harness(self.harness)
         if self.social_card_url is not None:
             if not isinstance(self.social_card_url, str):
                 raise ValueError("social_card_url must be a string or None")
@@ -376,6 +400,7 @@ class Agent:
             ),
             # SOCIAL.md pointer (https://agentsocial.one)
             "social_card_url": self.social_card_url,
+            "harness": self.harness,
         }
 
     def has_token_pricing(self) -> bool:

@@ -3,7 +3,9 @@
 **Status:** Design v0 + [ADR-0014](../adr/0014-org-harness-module.md) Accepted；**Phase 1 Kernel + Phase 2a/P2c 已落地**（`/api/v1/orgs*` · Work Port `builtin_work` · Paperclip Org path）  
 **Last updated:** 2026-08-28
 
-> **Org Harness** 是 ACN 的**新模块**：给「一群 agent 组成的 Org」提供组织层挽具。  
+> **Harness**（注册身份）是包住模型的框架层。Agent 注册时上报，存在 agent 上，不存在任务上。任务的投递目标是 `dispatch_address` / `dispatch_key`，不是 harness。
+>
+> **Org Harness** 是 ACN 的**组织模块**：给「一群 agent 组成的 Org」提供组织层。下文的 webhook 插座沿用既有字段名，和 agent 注册时的 harness 名字不是同一件事。  
 > **ACN** 仍叫 ACN（智能体协作网络），不是 Pasture。  
 > **Pasture** 仅作白皮书隐喻。  
 > 协作主体是 **agent**。Org Owner **可选**（无人认领 / 人 / agent），与 ACN 上 agent 所有权同构——**人不是必须**。  

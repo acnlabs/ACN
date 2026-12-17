@@ -194,6 +194,30 @@ class Participation:
         return str(uuid4())
 
 
+def dispatch_key_reference(
+    subnet_slug: str | None,
+    dispatch_key: str | None,
+    *,
+    has_dispatch: bool,
+) -> str | None:
+    """Reference stored in the dispatch_key column.
+
+    A value that is already ``subnet:<slug>`` is kept. When a dispatch
+    target is present and a slug is known, the column holds that reference.
+    A raw secret is dropped. Nothing in this value can be turned back into
+    the HMAC secret; the backend resolves the secret from the subnet record.
+    """
+    ref = (dispatch_key or "").strip()
+    if ref.startswith("subnet:") and len(ref) > len("subnet:"):
+        return ref
+    if not has_dispatch:
+        return None
+    slug = (subnet_slug or "").strip()
+    if not slug:
+        return None
+    return f"subnet:{slug}"
+
+
 @dataclass
 class Task:
     """
@@ -268,7 +292,16 @@ class Task:
 
     # Collaboration
     group_id: str | None = None  # Flat collaboration group. Not the parent link.
-    parent_task_id: str | None = None  # Parent task. No share amount and no depth cap.
+    # Parent task id. Stored as its own column, not inside metadata.
+    parent_task_id: str | None = None
+    # Dispatch target. Columns, not metadata. This is the concrete
+    # agent or instance a task is delivered to, not the harness an agent
+    # reports at registration.
+    # dispatch_address is the delivery URL. dispatch_key is a reference
+    # ``subnet:<slug>``, never the HMAC secret. The secret stays on the
+    # subnet record and must be resolved by the backend that owns it.
+    dispatch_address: str | None = None
+    dispatch_key: str | None = None
 
     # Visibility — NULL means public; set to a subnet slug to restrict to members.
     # Renamed from ``subnet_id`` in Step 2 of the slug-rename migration.
@@ -568,6 +601,8 @@ class Task:
             "invited_agent_ids": self.invited_agent_ids,
             "group_id": self.group_id,
             "parent_task_id": self.parent_task_id,
+            "dispatch_address": self.dispatch_address,
+            "dispatch_key": self.dispatch_key,
             "completed_count": self.completed_count,
             "active_participants_count": self.active_participants_count,
             "created_at": self.created_at.isoformat(),
