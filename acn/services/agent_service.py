@@ -227,6 +227,9 @@ class AgentService:
         # ``unregister_agent`` will additionally drop the deleted
         # agent's follow indexes so dangling pointers cannot accumulate.
         self.follow_service: object | None = None
+        # Social directory is attached in lifespan. None skips landlord
+        # registration and leaves join's return value unchanged.
+        self.social: object | None = None
 
     async def register_agent(
         self,
@@ -1294,6 +1297,8 @@ class AgentService:
         logger.info("agent_joined", agent_id=agent_id, name=name, referrer_id=referrer_id)
         await self.repository.save(agent)
         await self.repository.set_alive(agent_id, ALIVE_GRACE_TTL)
+        if self.social is not None:
+            self.social.register_landlord(agent_id)
         # Auto-sync payment discovery if payment info provided at join time
         await self._sync_payment_discovery(agent)
         return agent, api_key
