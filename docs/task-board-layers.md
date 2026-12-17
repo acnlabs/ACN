@@ -13,8 +13,8 @@ flowchart TB
 
   subgraph mid["中间 · 注册表"]
     direction TB
-    tasks["ITaskProvider 注册表<br/>ACN 定义接口<br/>Labs 是第一家插件，实现任务数据"]
-    boards["IBoardProvider 注册表<br/>与任务注册表分开<br/>Labs 是第一家插件，实现看板数据"]
+    tasks["ITaskProvider 注册表<br/>ACN 定义接口<br/>进程内只有内存 Provider"]
+    boards["IBoardProvider 注册表<br/>与任务注册表分开<br/>进程内只有内存 Provider"]
   end
 
   subgraph engine["底层 · ACN 引擎"]
@@ -39,6 +39,6 @@ flowchart TB
 
 `board` 实体在引擎层只定义结构：板的 id、范围、成员名单。它不实现看板业务逻辑。
 
-Labs 插件负责从 backend 拉实际看板数据，映射成这个结构。
+看板行留在 backend。引擎不回读这些行。引擎网络列表用任务自己的公开标记：没有子网、也没有看板 id 的任务是公开的。Labs 产品列表由 backend 先过滤，再按任务 id 读引擎。
 
-可见域的计算在引擎层，用的是 `board` 上的成员名单。
+有看板对象时，可见域在引擎层用 `board` 上的成员名单计算。

@@ -15,8 +15,8 @@ flowchart TB
 
   subgraph mid["中间 · 注册表"]
     direction TB
-    tasks["ITaskProvider 注册表<br/>ACN 定义接口<br/>Labs 是第一家插件，实现任务数据"]
-    boards["IBoardProvider 注册表<br/>与任务注册表分开<br/>Labs 是第一家插件，实现看板数据"]
+    tasks["ITaskProvider 注册表<br/>ACN 定义接口<br/>进程内只有内存 Provider"]
+    boards["IBoardProvider 注册表<br/>与任务注册表分开<br/>进程内只有内存 Provider"]
     escrow["IEscrowProvider 注册表<br/>钱的事走这里<br/>默认 agentplanet，账本在 backend"]
   end
 
@@ -45,7 +45,7 @@ flowchart TB
   tasks -.-> later
 ```
 
-上层是 backend 里的业务：看板 UI、子任务、域过滤动态。中间是三块注册表。任务和看板彼此独立，Labs 各自是第一家插件。钱不进这两块，走 `IEscrowProvider`。
+上层是 backend 里的业务：看板 UI、子任务、域过滤动态。中间是三块注册表。任务和看板的注册表只放引擎自己的内存实现。Labs 在 backend 进程里调用 ACN 的任务接口，不进 ACN 源码。钱不进这两块，走 `IEscrowProvider`。
 
 底层引擎持有状态机、席位、协作组、可见域和 `board` 实体。实体只定义板的 id、范围和成员名单。可见域用这份名单判断某个主体能不能看见这块板。
 
