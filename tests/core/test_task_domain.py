@@ -3,7 +3,12 @@
 import pytest
 
 from acn.core.entities.board import Board, BoardMember, BoardScope
-from acn.core.entities.task_domain import can_see_domain, resolve_root, visible_task_ids
+from acn.core.entities.task_domain import (
+    can_see_domain,
+    resolve_root,
+    visible_ids_by_public_marker,
+    visible_task_ids,
+)
 
 
 def _board(scope: BoardScope, **kwargs: object) -> Board:
@@ -115,6 +120,36 @@ def test_task_without_a_board_is_hidden():
     )
     assert visible == ("rooted",)
     assert can_see_domain(None, "stranger") is False
+
+
+def test_public_marker_keeps_a_task_with_no_board_and_no_subnet():
+    parents = {"public": None, "boarded": None, "subnet": None, "child": "public"}
+    visible = visible_ids_by_public_marker(
+        parents,
+        {"public": None, "boarded": "board-1", "subnet": None, "child": "board-child"},
+        {"public": None, "boarded": None, "subnet": "acn", "child": None},
+        principal_id=None,
+    )
+    assert visible == ("public", "child")
+
+
+def test_public_marker_opens_a_subnet_task_to_that_slug():
+    parents = {"subnet": None}
+    board_ids = {"subnet": None}
+    subnets = {"subnet": "acn"}
+    assert (
+        visible_ids_by_public_marker(
+            parents, board_ids, subnets, principal_id="member", caller_subnet_slugs=("acn",)
+        )
+        == ("subnet",)
+    )
+    assert (
+        visible_ids_by_public_marker(
+            parents, board_ids, subnets, principal_id="outsider", caller_subnet_slugs=("other",)
+        )
+        == ()
+    )
+    assert visible_ids_by_public_marker(parents, board_ids, subnets, principal_id=None) == ()
 
 
 def test_missing_board_is_hidden_and_blank_principal_is_rejected():

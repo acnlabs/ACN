@@ -6,12 +6,6 @@ Infrastructure layer implements these interfaces.
 
 from .agent_repository import IAgentRepository
 from .allowlist_repository import AllowlistEntry, IAllowlistRepository
-from .board_provider import BoardDraft, BoardProviderError, IBoardProvider
-from .board_registry import (
-    LABS_BOARD_PROVIDER,
-    BoardProviderRegistry,
-    load_board_registry,
-)
 from .escrow_provider import (
     EscrowDetailResult,
     EscrowResult,
@@ -44,12 +38,6 @@ from .task_provider import (
     TaskSubmission,
     TaskView,
 )
-from .task_registry import (
-    LABS_TASK_PROVIDER,
-    TaskProviderRegistry,
-    load_task_registry,
-    register_task_provider_factory,
-)
 from .task_repository import ITaskRepository
 from .unit_of_work import IUnitOfWork
 from .work_pattern import IWorkPattern
@@ -59,12 +47,6 @@ from .workspace_repository import IWorkspaceRepository
 # modules to avoid circular imports (they reference service-layer types).
 __all__ = [
     "IAgentRepository",
-    "IBoardProvider",
-    "BoardDraft",
-    "BoardProviderError",
-    "BoardProviderRegistry",
-    "LABS_BOARD_PROVIDER",
-    "load_board_registry",
     "IAllowlistRepository",
     "AllowlistEntry",
     "IFollowRepository",
@@ -88,10 +70,6 @@ __all__ = [
     "TaskReview",
     "TaskSubmission",
     "TaskView",
-    "LABS_TASK_PROVIDER",
-    "TaskProviderRegistry",
-    "load_task_registry",
-    "register_task_provider_factory",
     "IUnitOfWork",
     "IWorkPattern",
     "IWorkspaceRepository",

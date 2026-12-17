@@ -112,12 +112,6 @@ class Settings(BaseSettings):
     # but Escrow lock/release calls are skipped entirely and a warning is logged.
     escrow_enabled: bool = True
 
-    # Which registered ITaskProvider startup loads. "labs" delegates seat
-    # and state to Backend /api/labs/tasks. Another factory can be
-    # registered and selected with TASK_PROVIDER. This does not select
-    # the escrow provider and does not move task storage.
-    task_provider: str = "labs"
-
     # ACN revenue wallet ID in Backend (wallet_type=PLATFORM, label=acn_revenue).
     # Backend's release/release_partial endpoints split fees and credit this wallet.
     # Paid blob extend credits this wallet via POST /api/internal/wallet/platform-credit

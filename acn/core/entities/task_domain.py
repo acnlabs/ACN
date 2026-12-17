@@ -1,10 +1,17 @@
 """Which tasks a principal can see.
 
-The domain is the root task's board. A child follows that board and ignores
-its own. A task with no board is not visible. A subnet board also opens to
-a principal whose subnet slug matches.
-A private board, and an organization board with the fence on, stay on the
-roster. This module does not read Labs payloads and does not store shares.
+When the caller supplies boards, the domain is the root task's board. A
+child follows that board and ignores its own. A task with no resolved board
+is not visible. A subnet board also opens to a principal whose subnet slug
+matches. A private board, and an organization board with the fence on, stay
+on the roster.
+
+When the caller has no boards, the engine list uses the marker on the task
+itself. An empty subnet slug and no board id is the public marker. A subnet
+slug restricts the task to that slug. A board id is not decided here: the
+product that owns the board filters before it reads the task.
+
+This module does not read an external board store and does not store shares.
 """
 
 from __future__ import annotations
@@ -112,6 +119,36 @@ def filter_visible_ids(
         principal_id=principal_id,
         subnet_slugs=subnet_slugs,
     )
+
+
+def visible_ids_by_public_marker(
+    parents: Mapping[str, str | None],
+    board_ids: Mapping[str, str | None],
+    subnet_slugs_by_task: Mapping[str, str | None],
+    *,
+    principal_id: str | None,
+    caller_subnet_slugs: Collection[str] = (),
+) -> tuple[str, ...]:
+    """Ids to keep when the caller did not supply boards.
+
+    Each task follows its root. A cycle or a missing parent drops the task.
+    A root with a board id is left out. A root with an empty subnet slug is
+    public. A root with a subnet slug is kept when that slug is one of
+    ``caller_subnet_slugs``. A missing principal still sees public roots.
+    A blank principal is rejected.
+    """
+    if principal_id is not None and not principal_id.strip():
+        raise ValueError("principal_id is empty")
+    allowed = set(caller_subnet_slugs)
+    visible: list[str] = []
+    for task_id in parents:
+        root_id = resolve_root(parents, task_id)
+        if root_id is None or board_ids.get(root_id):
+            continue
+        slug = (subnet_slugs_by_task.get(root_id) or "").strip()
+        if not slug or (principal_id is not None and slug in allowed):
+            visible.append(task_id)
+    return tuple(visible)
 
 
 def _resolved_board(

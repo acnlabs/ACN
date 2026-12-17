@@ -9,7 +9,13 @@ from acn.core.entities.task import Task
 from acn.services.task_service import TaskService
 
 
-def _task(task_id: str, *, parent: str | None = None, board_id: str | None = None) -> Task:
+def _task(
+    task_id: str,
+    *,
+    parent: str | None = None,
+    board_id: str | None = None,
+    subnet_slug: str | None = None,
+) -> Task:
     task = Task(
         task_id=task_id,
         creator_type="human",
@@ -18,6 +24,7 @@ def _task(task_id: str, *, parent: str | None = None, board_id: str | None = Non
         title=task_id,
         description="task",
         parent_task_id=parent,
+        subnet_slug=subnet_slug,
     )
     if board_id:
         task.metadata = {"board_id": board_id}
@@ -47,6 +54,20 @@ async def test_list_tasks_hides_a_task_with_no_board():
         boards={public.board_id: public},
     )
     assert [task.task_id for task in found] == ["rooted"]
+
+
+@pytest.mark.asyncio
+async def test_list_without_boards_uses_the_task_public_marker():
+    public = _task("public")
+    boarded = _task("boarded", board_id="board-1")
+    subnet = _task("subnet", subnet_slug="acn")
+    child = _task("child", parent="public", board_id="board-child")
+    pool = AsyncMock()
+    pool.get_open_tasks.return_value = [public, boarded, subnet, child]
+    found = await _service(pool).list_tasks(principal_id="stranger")
+    assert [task.task_id for task in found] == ["public", "child"]
+    found = await _service(pool).list_tasks(principal_id="member", subnet_slugs=("acn",))
+    assert [task.task_id for task in found] == ["public", "subnet", "child"]
 
 
 @pytest.mark.asyncio
