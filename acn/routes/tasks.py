@@ -8,7 +8,16 @@ from typing import Annotated
 
 import httpx
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+)
 from fastapi import Request as _Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -21,6 +30,7 @@ from ..core.exceptions import AgentNotFoundException
 from ..core.validators import check_dict_size_64k
 from ..services import TaskNotFoundException, TaskService, TaskStatusConflict
 from ..services.board_access_client import check_private_board_access
+from ..services.task_service import EscrowClearFailed
 from .dependencies import (  # type: ignore[import-untyped]
     AgentApiKeyDep,
     InternalTokenDep,
@@ -542,6 +552,25 @@ class TaskReviewRequest(BaseModel):
         None, max_length=128, description="Participation ID (for multi-participant tasks)"
     )
     agent_id: str | None = Field(None, max_length=128, description="Agent ID (alternative to participation_id)")
+
+
+class FreeSeatRequest(BaseModel):
+    """Internal request to free one occupied seat.
+
+    ``approved_exit`` defaults to true because this call is an approved leave.
+    Single-seat tasks omit ``participation_id``. A multi-seat id is forwarded
+    unchanged to ``TaskService.free_seat``.
+    """
+
+    approved_exit: bool = Field(
+        default=True,
+        description="Record the retired assignment as an approved exit",
+    )
+    participation_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Participation to free. Required by the service for multi-seat tasks.",
+    )
 
 
 # Keys snapshotted onto task.metadata for delivery — never return to API clients.
@@ -1846,6 +1875,62 @@ async def reject_applicant(
 
 # ========== Internal Endpoints ==========
 # For platform backend to access full task data including metadata
+
+
+@router.post("/{task_id}/seats/free", response_model=TaskResponse)
+@limiter.limit("30/minute")
+async def free_seat(
+    request: Request,
+    task_id: TaskIdPath,
+    _: InternalTokenDep,
+    body: Annotated[FreeSeatRequest | None, Body()] = None,
+    task_service: TaskServiceDep = None,
+) -> TaskResponse:
+    """Free one occupied seat for the backend adapter.
+
+    Requires ``X-Internal-Token``. Calls ``TaskService.free_seat`` and
+    returns the task after the seat is free. The service clears the
+    escrow assignee before it writes ACN. This route does not clear the
+    assignee again, and it does not release or refund.
+    """
+    principal_id = request.headers.get("x-creator-id")
+    seat = body if body is not None else FreeSeatRequest()
+    try:
+        existing_task = await task_service.get_task(task_id)
+        await _assert_private_board_access(existing_task.subnet_slug, task_id, principal_id)
+        task = await task_service.free_seat(
+            task_id,
+            seat.participation_id,
+            approved_exit=seat.approved_exit,
+        )
+        return _task_to_response(task, expose_submission=True)
+    except TaskNotFoundException:
+        raise ACNHTTPError(
+            ErrorCode.TASK_NOT_FOUND,
+            404,
+            details={"task_id": task_id},
+        ) from None
+    except TaskStatusConflict as exc:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(exc),
+            details={"task_id": task_id, "reason": "task_status_conflict"},
+        ) from exc
+    except EscrowClearFailed as exc:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(exc),
+            details={"task_id": task_id, "reason": "escrow_clear_failed"},
+        ) from exc
+    except ValueError as exc:
+        raise ACNHTTPError(
+            ErrorCode.INVALID_REQUEST,
+            400,
+            message=str(exc),
+            details={"task_id": task_id, "reason": "invalid_request"},
+        ) from exc
 
 
 @router.get("/{task_id}/internal")
