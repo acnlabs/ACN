@@ -73,6 +73,16 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
+    async def record_approved_exit(self, task_id: str, assignment_id: str) -> None:
+        """Merge an approved-exit mark into task metadata.
+
+        Writes ``metadata.approved_exits[assignment_id] = true`` and nothing
+        else. Must not rewrite ``active_participants_count``, status, or
+        assignee fields.
+        """
+        pass
+
+    @abstractmethod
     async def find_by_id(self, task_id: str) -> Task | None:
         """Find task by ID"""
         pass

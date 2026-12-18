@@ -380,6 +380,23 @@ class PostgresTaskRepository(ITaskRepository):
             )
             return result.rowcount == 1
 
+    async def record_approved_exit(self, task_id: str, assignment_id: str) -> None:
+        """Merge the approved-exit mark into ``metadata.extra_metadata`` only.
+
+        Does not update status, assignee columns, or the Redis seat counter.
+        """
+        if not assignment_id:
+            raise ValueError("assignment_id is required")
+        async with self._session_scope(None) as sess:
+            row = await sess.get(TaskModel, task_id)
+            if row is None:
+                raise ValueError(f"Task not found: {task_id}")
+            meta = dict(row.task_metadata or {})
+            bag = meta.get("extra_metadata")
+            bag = dict(bag) if isinstance(bag, dict) else {}
+            meta["extra_metadata"] = Task.metadata_with_approved_exit(bag, assignment_id)
+            row.task_metadata = meta
+
     async def find_by_id(self, task_id: str) -> Task | None:
         async with self._session_factory() as session:
             row = await session.get(TaskModel, task_id)

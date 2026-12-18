@@ -407,6 +407,12 @@ class Task:
         self.assignee_type = "agent"
         self.assigned_at = datetime.now(UTC)
         self.status = TaskStatus.IN_PROGRESS
+        # A new occupant gets a new assignment id. Approved-exit marks stay
+        # on retired ids and are not copied onto this one.
+        meta = dict(self.metadata) if isinstance(self.metadata, dict) else {}
+        meta.pop("approved_exit", None)
+        meta["assignment_id"] = str(uuid4())
+        self.metadata = meta
 
     def submit(self, submission: str, artifacts: list[dict] | None = None) -> None:
         """
@@ -513,11 +519,84 @@ class Task:
             raise ValueError("Cannot cancel completed task")
         self.status = TaskStatus.CANCELLED
 
-    def reopen(self) -> None:
-        """Reopen a rejected/cancelled task"""
+    def live_assignment_id(self) -> str | None:
+        """Id of the current single-seat occupant. None when the seat is empty."""
+        meta = self.metadata if isinstance(self.metadata, dict) else {}
+        raw = meta.get("assignment_id")
+        return raw if isinstance(raw, str) and raw else None
+
+    def assignment_is_approved_exit(self, assignment_id: str | None) -> bool:
+        """True only when this retired assignment left with approval.
+
+        The mark is keyed by assignment id. A missing id, the live occupant,
+        and a later silent departure are not approved exits.
+        """
+        if not assignment_id or assignment_id == self.live_assignment_id():
+            return False
+        meta = self.metadata if isinstance(self.metadata, dict) else {}
+        exits = meta.get("approved_exits")
+        if not isinstance(exits, dict):
+            return False
+        return exits.get(assignment_id) is True
+
+    def remember_approved_exit(self, assignment_id: str) -> None:
+        """Record an approved departure on a retired assignment id.
+
+        Refuses the live assignment so the next occupant cannot inherit it.
+        Does not set a task-level approved-exit flag.
+        """
+        if not assignment_id:
+            raise ValueError("assignment_id is required")
+        if assignment_id == self.live_assignment_id():
+            raise ValueError("approved exit cannot be recorded on the live assignment")
+        self.metadata = self.metadata_with_approved_exit(self.metadata, assignment_id)
+
+    @staticmethod
+    def metadata_with_approved_exit(metadata: dict | None, assignment_id: str) -> dict:
+        """Return metadata with this retired id marked, leaving every other key."""
+        meta = dict(metadata) if isinstance(metadata, dict) else {}
+        exits_raw = meta.get("approved_exits")
+        exits = dict(exits_raw) if isinstance(exits_raw, dict) else {}
+        exits[assignment_id] = True
+        meta["approved_exits"] = exits
+        meta.pop("approved_exit", None)
+        return meta
+
+    def _retire_live_assignment(self) -> str:
+        """Drop the live assignment id and return it. Mints one if absent."""
+        meta = dict(self.metadata) if isinstance(self.metadata, dict) else {}
+        current = meta.get("assignment_id")
+        if not isinstance(current, str) or not current:
+            current = str(uuid4())
+        meta.pop("assignment_id", None)
+        meta.pop("approved_exit", None)
+        self.metadata = meta
+        return current
+
+    def reopen(self) -> str:
+        """Free the single seat and return the retired assignment id.
+
+        Status returns to open. Assignee id, name, and type are cleared so
+        another executor can accept. A seat that already has a submission
+        is left unchanged. This does not cancel the task and does not
+        record an approved exit.
+        """
         if self.status == TaskStatus.COMPLETED:
             raise ValueError("Cannot reopen completed task")
+        if self.status == TaskStatus.CANCELLED:
+            raise ValueError("Cannot reopen cancelled task")
+        if self.submitted_at is not None or self.status in (
+            TaskStatus.SUBMITTED,
+            TaskStatus.REJECTED,
+        ):
+            raise ValueError("Cannot release a seat that already has a submission")
+        retired = self._retire_live_assignment()
         self.status = TaskStatus.OPEN
+        self.assignee_id = None
+        self.assignee_name = None
+        self.assignee_type = None
+        self.assigned_at = None
+        return retired
 
     # ========== Queries ==========
 

@@ -278,6 +278,10 @@ class RedisTaskRepository(ITaskRepository):
             has_dispatch=bool(task_dict.get("dispatch_address") or task_dict.get("dispatch_key")),
         )
 
+        # None means the field is cleared. HSET of the remaining keys would
+        # leave a previous assignee_id in the hash after a seat is freed.
+        cleared_fields = [key for key, value in task_dict.items() if value is None]
+
         # Filter out None values and convert booleans
         clean_dict = {}
         for k, v in task_dict.items():
@@ -290,6 +294,8 @@ class RedisTaskRepository(ITaskRepository):
 
         # Save to Redis hash
         await self.redis.hset(task_key, mapping=clean_dict)  # type: ignore[arg-type]
+        if cleared_fields:
+            await self.redis.hdel(task_key, *cleared_fields)
 
         # ===== Update Indices (batched via pipeline to reduce round-trips) =====
         async with self.redis.pipeline(transaction=False) as pipe:
@@ -364,6 +370,33 @@ class RedisTaskRepository(ITaskRepository):
             return False
         await self.save(task)
         return True
+
+    async def record_approved_exit(self, task_id: str, assignment_id: str) -> None:
+        """Merge the approved-exit mark into the task hash's metadata field.
+
+        One ``HSET`` of ``metadata``. The seat count, status, and assignee
+        fields that ``atomic_cancel_participation`` already wrote stay as
+        they are.
+        """
+        if not assignment_id:
+            raise ValueError("assignment_id is required")
+        task_key = f"acn:task:{task_id}"
+        if not await self.redis.exists(task_key):
+            raise ValueError(f"Task not found: {task_id}")
+
+        raw = await self.redis.hget(task_key, "metadata")
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        metadata: dict = {}
+        if isinstance(raw, str) and raw:
+            try:
+                loaded = json.loads(raw)
+            except json.JSONDecodeError:
+                loaded = {}
+            if isinstance(loaded, dict):
+                metadata = loaded
+        metadata = Task.metadata_with_approved_exit(metadata, assignment_id)
+        await self.redis.hset(task_key, mapping={"metadata": json.dumps(metadata)})
 
     async def find_by_id(self, task_id: str) -> Task | None:
         """Find task by ID"""

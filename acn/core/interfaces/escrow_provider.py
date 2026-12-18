@@ -125,6 +125,21 @@ class IEscrowProvider(ABC):
         ...
 
     @abstractmethod
+    async def clear_assignee(
+        self,
+        escrow_id: str,
+        *,
+        participation_id: str | None = None,
+    ) -> EscrowDetailResult:
+        """Clear the leaver on the existing escrow row.
+
+        Does not lock a second row, refund, or release funds. A provider
+        that cannot clear an in_progress assignee returns success=False
+        and leaves the row unchanged.
+        """
+        ...
+
+    @abstractmethod
     async def submit_v2(self, escrow_id: str) -> EscrowDetailResult:
         """Agent submits deliverable; transitions escrow to SUBMITTED."""
         ...
