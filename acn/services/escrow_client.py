@@ -149,6 +149,55 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         except httpx.RequestError as e:
             return EscrowDetailResult(success=False, error=str(e))
 
+    async def clear_assignee(
+        self,
+        escrow_id: str,
+        *,
+        participation_id: str | None = None,
+    ) -> EscrowDetailResult:
+        """Clear the assignee on the existing backend escrow row.
+
+        ``POST /v2/{escrow_id}/clear-assignee`` clears that row and, when the
+        seat has no submission, returns it to ``locked`` so a later accept
+        can call ``set_assignee``. This does not lock a second row, release,
+        or refund. A non-200 or a transport error fails closed.
+        """
+        try:
+            body: dict[str, str] = {}
+            if participation_id:
+                body["participation_id"] = participation_id
+            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+                response = await client.post(
+                    f"{self.backend_url}/api/labs/escrow/v2/{escrow_id}/clear-assignee",
+                    headers=self._get_headers(),
+                    json=body,
+                )
+
+                if response.status_code == 200:
+                    data = response.json()
+                    return EscrowDetailResult(
+                        success=True,
+                        escrow_id=data.get("escrow_id", escrow_id),
+                        task_id=data.get("task_id"),
+                        status=data.get("status"),
+                        total_amount=data.get("total_amount"),
+                        released_amount=data.get("released_amount"),
+                        refunded_amount=data.get("refunded_amount"),
+                    )
+                return EscrowDetailResult(
+                    success=False,
+                    escrow_id=escrow_id,
+                    error=self._extract_error(response),
+                )
+
+        except httpx.RequestError as e:
+            logger.warning(
+                "escrow_clear_assignee_error",
+                escrow_id=escrow_id,
+                error=str(e),
+            )
+            return EscrowDetailResult(success=False, escrow_id=escrow_id, error=str(e))
+
     async def submit_v2(self, escrow_id: str) -> EscrowDetailResult:
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:

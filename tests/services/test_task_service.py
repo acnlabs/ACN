@@ -15,9 +15,11 @@ from acn.core.entities.task import (
     Task,
     TaskStatus,
 )
+from acn.core.interfaces.escrow_provider import EscrowDetailResult
 from acn.core.interfaces.task_repository import ITaskRepository
 from acn.infrastructure.task_pool import TaskPool
-from acn.services.task_service import TaskService
+from acn.services.escrow_client import AgentPlanetEscrowProvider
+from acn.services.task_service import EscrowClearFailed, TaskService, TaskStatusConflict
 
 # ============================================================================
 # Helpers
@@ -772,3 +774,439 @@ async def test_private_board_accept_requires_verified_matching_scope(service, mo
         task.task_id, "agent-001", "Bot", authorized_board_scope=task.subnet_slug
     )
     assert accepted.assignee_id == "agent-001"
+
+
+# ============================================================================
+# free_seat — release the ACN seat only after escrow clear succeeds
+# ============================================================================
+
+
+def _escrow_row(*, clear_ok: bool = True) -> AsyncMock:
+    escrow = AsyncMock()
+    escrow.get_by_task.return_value = EscrowDetailResult(
+        success=True,
+        escrow_id="esc-1",
+        status="in_progress",
+    )
+    if clear_ok:
+        escrow.clear_assignee.return_value = EscrowDetailResult(
+            success=True,
+            escrow_id="esc-1",
+            status="locked",
+        )
+    else:
+        escrow.clear_assignee.return_value = EscrowDetailResult(
+            success=False,
+            escrow_id="esc-1",
+            error="backend has no endpoint that clears an in_progress assignee",
+        )
+    escrow.accept_v2.return_value = EscrowDetailResult(
+        success=True,
+        escrow_id="esc-1",
+        status="in_progress",
+    )
+    return escrow
+
+
+def _occupied_single(**overrides) -> Task:
+    fields = {
+        "max_participants": 1,
+        "status": TaskStatus.IN_PROGRESS,
+        "assignee_id": "agent-old",
+        "assignee_name": "Old",
+        "assignee_type": "agent",
+    }
+    fields.update(overrides)
+    return _make_task(**fields)
+
+
+def _assert_no_money_movement(escrow: AsyncMock) -> None:
+    escrow.release.assert_not_awaited()
+    escrow.release_partial.assert_not_awaited()
+    escrow.refund.assert_not_awaited()
+    escrow.refund_v2.assert_not_awaited()
+    escrow.lock.assert_not_awaited()
+    escrow.lock_v2.assert_not_awaited()
+
+
+async def test_free_seat_lets_a_different_executor_accept(service, mock_repo, mock_task_pool):
+    task = _occupied_single()
+    escrow = _escrow_row()
+    service.escrow = escrow
+    order: list[str] = []
+
+    async def _clear(*_args, **_kwargs):
+        order.append("clear")
+        return EscrowDetailResult(success=True, escrow_id="esc-1", status="locked")
+
+    async def _save(*_args, **_kwargs):
+        order.append("save")
+        return True
+
+    escrow.clear_assignee.side_effect = _clear
+    mock_repo.find_by_id.return_value = task
+    mock_repo.compare_and_save.side_effect = _save
+    mock_task_pool.has_agent_completed.return_value = False
+
+    freed = await service.free_seat(task.task_id)
+
+    assert freed.status == TaskStatus.OPEN
+    assert freed.assignee_id is None
+    assert freed.assignee_name is None
+    assert freed.assignee_type is None
+    assert freed.can_be_accepted() is True
+    assert freed.reward == "50"
+    assert freed.released_amount == "0"
+    assert order == ["clear", "save"]
+    escrow.clear_assignee.assert_awaited_once()
+    assert escrow.clear_assignee.await_args.args[0] == "esc-1"
+    _assert_no_money_movement(escrow)
+
+    accepted, pid = await service.accept_task(task.task_id, "agent-new", "New")
+    assert pid is None
+    assert accepted.assignee_id == "agent-new"
+    assert accepted.status == TaskStatus.IN_PROGRESS
+    assert accepted.assignment_is_approved_exit(accepted.live_assignment_id()) is False
+
+
+async def test_free_seat_refuses_submitted_work(service, mock_repo, mock_task_pool):
+    task = _occupied_single(
+        status=TaskStatus.SUBMITTED,
+        submission="done",
+        submitted_at=datetime(2025, 6, 2),
+    )
+    escrow = _escrow_row()
+    service.escrow = escrow
+    mock_repo.find_by_id.return_value = task
+
+    with pytest.raises(TaskStatusConflict):
+        await service.free_seat(task.task_id)
+
+    escrow.get_by_task.assert_not_awaited()
+    escrow.clear_assignee.assert_not_awaited()
+    mock_repo.compare_and_save.assert_not_awaited()
+    assert task.status == TaskStatus.SUBMITTED
+    assert task.assignee_id == "agent-old"
+    _assert_no_money_movement(escrow)
+
+
+async def test_free_seat_refuses_submitted_participation(service, mock_repo, mock_task_pool):
+    task = _make_task()
+    participant = _make_participation(
+        status=ParticipationStatus.SUBMITTED,
+        submitted_at=datetime(2025, 6, 2),
+    )
+    escrow = _escrow_row()
+    service.escrow = escrow
+    mock_repo.find_by_id.return_value = task
+    mock_task_pool.get_participation.return_value = participant
+
+    with pytest.raises(TaskStatusConflict):
+        await service.free_seat(task.task_id, participant.participation_id)
+
+    mock_task_pool.cancel_participation.assert_not_awaited()
+    escrow.clear_assignee.assert_not_awaited()
+    assert task.status == TaskStatus.OPEN
+    assert task.status != TaskStatus.CANCELLED
+    _assert_no_money_movement(escrow)
+
+
+async def test_free_multi_seat_lets_another_executor_join(service, mock_repo, mock_task_pool):
+    task = _make_task()
+    participant = _make_participation()
+    escrow = _escrow_row()
+    service.escrow = escrow
+    mock_repo.find_by_id.return_value = task
+    mock_task_pool.get_participation.return_value = participant
+    mock_task_pool.join_task.return_value = "part-new"
+
+    await service.free_seat(task.task_id, participant.participation_id, approved_exit=True)
+
+    assert task.status == TaskStatus.OPEN
+    mock_task_pool.cancel_participation.assert_awaited_once()
+    escrow.clear_assignee.assert_awaited_once()
+    assert escrow.clear_assignee.await_args.kwargs["participation_id"] == participant.participation_id
+    assert task.assignment_is_approved_exit(participant.participation_id) is True
+    assert "approved_exit" not in task.metadata
+    _assert_no_money_movement(escrow)
+
+    _accepted, pid = await service.accept_task(task.task_id, "agent-new", "New")
+    assert pid == "part-new"
+    new_participant = mock_task_pool.join_task.await_args.kwargs["participation"]
+    assert new_participant.participation_id != participant.participation_id
+    assert task.assignment_is_approved_exit(new_participant.participation_id) is False
+
+    new_participant.status = ParticipationStatus.ACTIVE
+    new_participant.submitted_at = None
+    mock_task_pool.get_participation.return_value = new_participant
+    await service.free_seat(
+        task.task_id,
+        new_participant.participation_id,
+        approved_exit=False,
+    )
+    assert task.assignment_is_approved_exit(new_participant.participation_id) is False
+    assert task.assignment_is_approved_exit(participant.participation_id) is True
+    assert task.status != TaskStatus.CANCELLED
+
+
+async def test_approved_exit_does_not_mark_the_next_assignment(
+    service, mock_repo, mock_task_pool
+):
+    task = _occupied_single()
+    service.escrow = _escrow_row()
+    mock_repo.find_by_id.return_value = task
+    mock_repo.compare_and_save.return_value = True
+    mock_task_pool.has_agent_completed.return_value = False
+
+    await service.free_seat(task.task_id, approved_exit=True)
+
+    retired_ids = list(task.metadata["approved_exits"])
+    assert len(retired_ids) == 1
+    retired_id = retired_ids[0]
+    assert task.assignment_is_approved_exit(retired_id) is True
+    assert task.live_assignment_id() is None
+    assert "approved_exit" not in task.metadata
+    assert "approved_exit" not in task.__dataclass_fields__
+
+    accepted, _pid = await service.accept_task(task.task_id, "agent-new", "New")
+    new_id = accepted.live_assignment_id()
+    assert new_id is not None
+    assert new_id != retired_id
+    assert accepted.assignee_id == "agent-new"
+    assert accepted.assignment_is_approved_exit(new_id) is False
+
+    await service.free_seat(task.task_id, approved_exit=False)
+
+    assert task.assignment_is_approved_exit(new_id) is False
+    assert task.assignment_is_approved_exit(retired_id) is True
+    assert task.metadata.get("approved_exit") is None
+    assert task.assignee_id is None
+    assert task.status == TaskStatus.OPEN
+
+
+async def test_free_seat_leaves_acn_occupied_when_escrow_clear_fails(
+    service, mock_repo, mock_task_pool
+):
+    task = _occupied_single()
+    escrow = _escrow_row(clear_ok=False)
+    service.escrow = escrow
+    mock_repo.find_by_id.return_value = task
+
+    with pytest.raises(EscrowClearFailed):
+        await service.free_seat(task.task_id, approved_exit=True)
+
+    assert task.status == TaskStatus.IN_PROGRESS
+    assert task.assignee_id == "agent-old"
+    assert task.assignee_name == "Old"
+    assert task.assignee_type == "agent"
+    mock_repo.compare_and_save.assert_not_awaited()
+    mock_repo.save.assert_not_awaited()
+    assert "approved_exits" not in task.metadata
+    assert "approved_exit" not in task.metadata
+    _assert_no_money_movement(escrow)
+
+
+class _CountRecordingRepository:
+    """Stores the seat count apart from the Task object free_seat holds.
+
+    ``save`` copies ``active_participants_count`` from the object it is
+    given, which is how a stale in-memory task overwrites the hash.
+    ``record_approved_exit`` merges metadata and leaves the count alone.
+    """
+
+    def __init__(self, *, count: int) -> None:
+        self.count = count
+        self.status = TaskStatus.OPEN
+        self.assignee_id = "agent-holder"
+        self.metadata: dict = {"board_id": "board-1"}
+        self.participation = _make_participation()
+        self.events: list[str] = []
+        self.saved_counts: list[int] = []
+
+    def _snapshot(self) -> Task:
+        return _make_task(
+            status=self.status,
+            assignee_id=self.assignee_id,
+            active_participants_count=self.count,
+            metadata=dict(self.metadata),
+        )
+
+    async def find_by_id(self, task_id: str) -> Task:
+        del task_id
+        return self._snapshot()
+
+    async def save(self, task: Task, *, session: object | None = None) -> None:
+        del session
+        self.events.append("save")
+        self.saved_counts.append(task.active_participants_count)
+        self.count = task.active_participants_count
+        self.status = task.status
+        self.assignee_id = task.assignee_id
+        self.metadata = dict(task.metadata or {})
+
+    async def record_approved_exit(self, task_id: str, assignment_id: str) -> None:
+        del task_id
+        self.events.append("approved_exit")
+        self.metadata = Task.metadata_with_approved_exit(self.metadata, assignment_id)
+
+    async def find_participation_by_id(self, participation_id: str) -> Participation | None:
+        if participation_id != self.participation.participation_id:
+            return None
+        return self.participation
+
+    async def atomic_cancel_participation(
+        self,
+        participation_id: str,
+        task_id: str,
+        *,
+        expected_status: str | None = None,
+    ) -> None:
+        del task_id
+        if participation_id != self.participation.participation_id:
+            raise ValueError("Participation not found")
+        current = self.participation.status.value
+        if expected_status and current != expected_status:
+            raise ValueError("Participation is no longer in the expected status")
+        if current in ("completed", "cancelled"):
+            raise ValueError("CANNOT_CANCEL")
+        self.events.append("cancel")
+        self.participation.cancel()
+        if current in ("active", "submitted"):
+            self.count = max(0, self.count - 1)
+
+
+async def test_approved_exit_keeps_the_decremented_seat_count():
+    repo = _CountRecordingRepository(count=2)
+    escrow = _escrow_row()
+    service = TaskService(repository=repo, task_pool=TaskPool(repo), escrow_client=escrow)
+
+    freed = await service.free_seat(
+        "task-001",
+        repo.participation.participation_id,
+        approved_exit=True,
+    )
+
+    assert repo.participation.status == ParticipationStatus.CANCELLED
+    assert repo.count == 1
+    assert repo.saved_counts == []
+    assert "save" not in repo.events
+    assert repo.events == ["cancel", "approved_exit"]
+    assert repo.status == TaskStatus.OPEN
+    assert repo.assignee_id == "agent-holder"
+    assert freed.active_participants_count == 1
+    assert freed.status == TaskStatus.OPEN
+    assert freed.assignee_id == "agent-holder"
+    assert freed.assignment_is_approved_exit(repo.participation.participation_id) is True
+    assert freed.metadata["board_id"] == "board-1"
+    assert "approved_exit" not in freed.metadata
+    _assert_no_money_movement(escrow)
+
+
+async def test_failed_clear_leaves_the_recorded_seat_occupied():
+    repo = _CountRecordingRepository(count=2)
+    escrow = _escrow_row(clear_ok=False)
+    service = TaskService(repository=repo, task_pool=TaskPool(repo), escrow_client=escrow)
+
+    with pytest.raises(EscrowClearFailed):
+        await service.free_seat(
+            "task-001",
+            repo.participation.participation_id,
+            approved_exit=True,
+        )
+
+    assert repo.participation.status == ParticipationStatus.ACTIVE
+    assert repo.count == 2
+    assert repo.events == []
+    assert "approved_exits" not in repo.metadata
+
+
+async def test_agentplanet_clear_assignee_fails_closed(monkeypatch):
+    import acn.services.escrow_client as client_mod
+
+    posts: list[tuple[str, dict, dict]] = []
+
+    class _Response:
+        status_code = 400
+        text = "cannot clear"
+
+        def json(self) -> dict:
+            return {"detail": "Cannot clear assignee in status: submitted"}
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def post(self, url, headers=None, json=None):
+            posts.append((url, headers or {}, json or {}))
+            return _Response()
+
+    monkeypatch.setattr(client_mod.httpx, "AsyncClient", _Client)
+    provider = AgentPlanetEscrowProvider(
+        "http://backend.test",
+        timeout=0.01,
+        internal_token="internal-test-token",
+    )
+
+    result = await provider.clear_assignee("esc-1", participation_id="part-1")
+
+    assert result.success is False
+    assert result.error == "Cannot clear assignee in status: submitted"
+    assert len(posts) == 1
+    url, headers, body = posts[0]
+    assert url == "http://backend.test/api/labs/escrow/v2/esc-1/clear-assignee"
+    assert headers["X-Internal-Token"] == "internal-test-token"
+    assert body["participation_id"] == "part-1"
+
+
+async def test_agentplanet_clear_assignee_reads_a_locked_row(monkeypatch):
+    import acn.services.escrow_client as client_mod
+
+    class _Response:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict:
+            return {
+                "escrow_id": "esc-1",
+                "task_id": "task-001",
+                "status": "locked",
+                "total_amount": 100,
+                "released_amount": 40,
+                "refunded_amount": 0,
+            }
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+            self.called = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def post(self, url, headers=None, json=None):
+            del url, headers, json
+            self.called = True
+            return _Response()
+
+    monkeypatch.setattr(client_mod.httpx, "AsyncClient", _Client)
+    provider = AgentPlanetEscrowProvider(
+        "http://backend.test",
+        timeout=0.01,
+        internal_token="internal-test-token",
+    )
+
+    result = await provider.clear_assignee("esc-1")
+
+    assert result.success is True
+    assert result.status == "locked"
+    assert result.released_amount == 40
+    assert result.refunded_amount == 0

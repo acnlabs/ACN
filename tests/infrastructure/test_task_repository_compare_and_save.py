@@ -12,6 +12,7 @@ infra we don't have in unit tests.
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -104,3 +105,67 @@ class TestRedisCompareAndSave:
             )
 
         assert cas_script.await_args.kwargs["keys"] == ["acn:task:t-cas"]
+
+
+class TestRedisSaveClearsAssignee:
+    async def test_save_drops_cleared_assignee_fields(
+        self, repo: RedisTaskRepository, redis_client: AsyncMock
+    ) -> None:
+        """A freed seat must not leave assignee_id in the Redis hash."""
+        from contextlib import asynccontextmanager
+        from unittest.mock import MagicMock
+
+        task = Task(
+            task_id="t-free",
+            creator_type="human",
+            creator_id="creator-1",
+            creator_name="Creator",
+            title="free",
+            description="seat freed",
+            status=TaskStatus.OPEN,
+            assignee_id=None,
+            assignee_name=None,
+            assignee_type=None,
+        )
+        pipe = MagicMock()
+        pipe.execute = AsyncMock()
+
+        @asynccontextmanager
+        async def _pipeline(*_args, **_kwargs):
+            yield pipe
+
+        redis_client.pipeline = _pipeline  # type: ignore[method-assign]
+        with patch.object(repo, "find_by_id", new=AsyncMock(return_value=None)):
+            await repo.save(task)
+
+        dropped = set(redis_client.hdel.await_args.args[1:])
+        assert {"assignee_id", "assignee_name", "assignee_type"} <= dropped
+        stored = redis_client.hset.await_args.kwargs["mapping"]
+        assert "assignee_id" not in stored
+        assert stored["status"] == "open"
+
+
+class TestRecordApprovedExit:
+    async def test_writes_only_the_metadata_field(
+        self, repo: RedisTaskRepository, redis_client: AsyncMock
+    ) -> None:
+        redis_client.exists = AsyncMock(return_value=1)
+        redis_client.hget = AsyncMock(
+            return_value=json.dumps({"board_id": "b", "approved_exits": {"old": True}})
+        )
+        redis_client.hset = AsyncMock()
+
+        await repo.record_approved_exit("t-1", "part-9")
+
+        redis_client.hset.assert_awaited_once()
+        assert redis_client.hset.await_args.args[0] == "acn:task:t-1"
+        mapping = redis_client.hset.await_args.kwargs["mapping"]
+        assert set(mapping) == {"metadata"}
+        stored = json.loads(mapping["metadata"])
+        assert stored["board_id"] == "b"
+        assert stored["approved_exits"] == {"old": True, "part-9": True}
+        assert "approved_exit" not in stored
+        assert "active_participants_count" not in mapping
+        assert "status" not in mapping
+        assert "assignee_id" not in mapping
+        redis_client.hdel.assert_not_called()

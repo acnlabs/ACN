@@ -6,6 +6,7 @@ Business logic for task management, including AP2 payment integration.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -83,6 +84,36 @@ class TaskStatusConflict(Exception):
         self.expected = expected
         self.actual = actual
         super().__init__(f"Task {task_id} is {actual}, not {expected}")
+
+
+class EscrowClearFailed(Exception):
+    """The escrow assignee was not cleared, so the ACN seat stays occupied."""
+
+    def __init__(self, task_id: str, reason: str) -> None:
+        self.task_id = task_id
+        self.reason = reason
+        super().__init__(f"Escrow assignee for task {task_id} was not cleared: {reason}")
+
+
+def _snapshot_single_seat(task: Task) -> dict[str, Any]:
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
+    return {
+        "status": task.status,
+        "assignee_id": task.assignee_id,
+        "assignee_name": task.assignee_name,
+        "assignee_type": task.assignee_type,
+        "assigned_at": task.assigned_at,
+        "metadata": deepcopy(meta),
+    }
+
+
+def _restore_single_seat(task: Task, snap: dict[str, Any]) -> None:
+    task.status = snap["status"]
+    task.assignee_id = snap["assignee_id"]
+    task.assignee_name = snap["assignee_name"]
+    task.assignee_type = snap["assignee_type"]
+    task.assigned_at = snap["assigned_at"]
+    task.metadata = snap["metadata"]
 
 
 def _task_board_id(task: Task) -> str | None:
@@ -1523,6 +1554,173 @@ class TaskService:
         )
 
         return await self.get_task(task_id)
+
+    async def free_seat(
+        self,
+        task_id: str,
+        participation_id: str | None = None,
+        *,
+        approved_exit: bool = False,
+    ) -> Task:
+        """Free one occupied seat on the task and on its escrow row.
+
+        Escrow is cleared first, on the existing row. The ACN seat is
+        written only after that clear succeeds. A failed clear leaves the
+        seat occupied. This does not cancel the task, refund, or call
+        release / release_partial.
+
+        ``approved_exit`` is stored on the retired assignment id
+        (participation id, or the single-seat assignment id). It is not
+        a flag on the task. The next accept starts unmarked.
+        """
+        task = await self.get_task(task_id)
+        if task.status in (TaskStatus.CANCELLED, TaskStatus.COMPLETED):
+            raise ValueError(f"Cannot free a seat on a {task.status.value} task")
+
+        if task._is_multi():
+            await self._free_multi_seat(
+                task,
+                participation_id,
+                approved_exit=approved_exit,
+            )
+        else:
+            await self._free_single_seat(
+                task,
+                participation_id,
+                approved_exit=approved_exit,
+            )
+        return await self.get_task(task_id)
+
+    async def _clear_escrow_seat(
+        self,
+        task: Task,
+        participation_id: str | None,
+    ) -> None:
+        """Clear the leaver on the current escrow row, or fail closed.
+
+        No escrow client, or no escrow row, means there is no assignee to
+        clear. A lookup or clear failure aborts before any ACN write.
+        """
+        if self.escrow is None or task.reward_currency.lower() not in PLATFORM_CURRENCIES:
+            return
+        try:
+            info = await self.escrow.get_by_task(task.task_id)
+        except Exception as exc:
+            raise EscrowClearFailed(task.task_id, str(exc)) from exc
+        if not info.success:
+            if "not found" in (info.error or "").lower():
+                return
+            raise EscrowClearFailed(task.task_id, info.error or "escrow lookup failed")
+        if not info.escrow_id:
+            return
+        try:
+            cleared = await self.escrow.clear_assignee(
+                info.escrow_id,
+                participation_id=participation_id,
+            )
+        except Exception as exc:
+            raise EscrowClearFailed(task.task_id, str(exc)) from exc
+        if not cleared.success:
+            raise EscrowClearFailed(
+                task.task_id,
+                cleared.error or "escrow assignee was not cleared",
+            )
+
+    async def _free_single_seat(
+        self,
+        task: Task,
+        participation_id: str | None,
+        *,
+        approved_exit: bool,
+    ) -> None:
+        if participation_id is not None:
+            raise ValueError("Single-seat release does not take a participation id")
+        if task.submitted_at is not None or task.status in (
+            TaskStatus.SUBMITTED,
+            TaskStatus.REJECTED,
+        ):
+            actual = task.status.value
+            raise TaskStatusConflict(task.task_id, "in_progress without submission", actual)
+        if task.status != TaskStatus.IN_PROGRESS:
+            raise ValueError(f"Cannot free a seat in status: {task.status.value}")
+
+        await self._clear_escrow_seat(task, None)
+
+        snap = _snapshot_single_seat(task)
+        try:
+            retired = task.reopen()
+            if approved_exit:
+                task.remember_approved_exit(retired)
+            saved = await self.repository.compare_and_save(
+                task,
+                expected_status=TaskStatus.IN_PROGRESS,
+            )
+        except Exception:
+            _restore_single_seat(task, snap)
+            raise
+        if not saved:
+            _restore_single_seat(task, snap)
+            raise TaskStatusConflict(task.task_id, TaskStatus.IN_PROGRESS.value, "changed")
+
+        logger.info(
+            "seat_freed",
+            task_id=task.task_id,
+            retired_assignment_id=retired,
+            approved_exit=approved_exit,
+        )
+
+    async def _free_multi_seat(
+        self,
+        task: Task,
+        participation_id: str | None,
+        *,
+        approved_exit: bool,
+    ) -> None:
+        if not participation_id:
+            raise ValueError("participation_id is required to free a multi-seat")
+        participant = await self.task_pool.get_participation(participation_id)
+        if not participant:
+            raise ValueError("Participation not found")
+        if participant.task_id != task.task_id:
+            raise ValueError("Participation does not belong to this task")
+        if participant.submitted_at or participant.status not in (
+            ParticipationStatus.ACTIVE,
+            ParticipationStatus.APPLIED,
+        ):
+            actual = (
+                participant.status.value
+                if isinstance(participant.status, ParticipationStatus)
+                else str(participant.status)
+            )
+            raise TaskStatusConflict(task.task_id, "active or applied without submission", actual)
+
+        await self._clear_escrow_seat(task, participation_id)
+
+        expected_status = participant.status.value
+        try:
+            await self.task_pool.cancel_participation(
+                participation_id,
+                task.task_id,
+                expected_status=expected_status,
+            )
+        except ValueError as exc:
+            if "expected status" in str(exc):
+                raise TaskStatusConflict(task.task_id, expected_status, "changed") from exc
+            raise
+
+        if approved_exit:
+            # cancel_participation already decremented the stored seat count.
+            # Saving this in-memory task would write that stale count, and
+            # the status and assignee fields, back over the row.
+            task.remember_approved_exit(participation_id)
+            await self.repository.record_approved_exit(task.task_id, participation_id)
+
+        logger.info(
+            "seat_freed",
+            task_id=task.task_id,
+            participation_id=participation_id,
+            approved_exit=approved_exit,
+        )
 
     async def approve_applicant(
         self,
