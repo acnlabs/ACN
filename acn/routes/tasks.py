@@ -585,6 +585,9 @@ def _task_to_response(task, *, expose_submission: bool = False) -> TaskResponse:
     from the public response; delivery still uses the stored entity metadata.
     """
     meta = _public_task_metadata(task.metadata if isinstance(task.metadata, dict) else {})
+    parent_task_id = getattr(task, "parent_task_id", None)
+    if not isinstance(parent_task_id, str):
+        parent_task_id = None
     return TaskResponse(
         task_id=task.task_id,
         status=task.status.value,
@@ -615,7 +618,7 @@ def _task_to_response(task, *, expose_submission: bool = False) -> TaskResponse:
         created_at=task.created_at.isoformat(),
         deadline=task.deadline.isoformat() if task.deadline else None,
         group_id=task.group_id,
-        parent_task_id=task.parent_task_id,
+        parent_task_id=parent_task_id,
         metadata=meta,
         ui_spec=meta.get("ui_spec"),
         submission=task.submission if expose_submission else None,
