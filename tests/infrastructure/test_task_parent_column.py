@@ -198,6 +198,17 @@ class _MemRedis:
     async def hset(self, key: str, mapping: dict[str, str]) -> None:
         self.hashes.setdefault(key, {}).update(mapping)
 
+    async def hdel(self, key: str, *fields: str) -> int:
+        bucket = self.hashes.get(key)
+        if not bucket:
+            return 0
+        removed = 0
+        for field in fields:
+            if field in bucket:
+                del bucket[field]
+                removed += 1
+        return removed
+
     def pipeline(self, transaction: bool = False) -> _Pipe:
         del transaction
         return _Pipe()
