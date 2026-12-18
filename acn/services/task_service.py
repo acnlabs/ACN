@@ -63,6 +63,12 @@ logger = structlog.get_logger()
 _OUTBOX_EVENT_NS = uuid5(NAMESPACE_URL, "https://acnlabs.dev/settlement-outbox/v0.1")
 
 
+def _shows_in_activity(task: object) -> bool:
+    """Private boards stay out of the activity feed. Ordinary subnets stay in."""
+    slug = getattr(task, "subnet_slug", None)
+    return not (isinstance(slug, str) and slug.startswith("board:"))
+
+
 class TaskNotFoundException(Exception):
     """Task not found"""
 
@@ -512,7 +518,7 @@ class TaskService:
         await self.task_pool.add(task)
         await self._notify_webhook(WebhookEventType.TASK_CREATED, task)
 
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record_task_created(
                 creator_type=creator_type,
                 creator_id=creator_id,
@@ -626,7 +632,7 @@ class TaskService:
                 status=ParticipationStatus.APPLIED,
             )
             await self.repository.add_application(task_id, participation)
-            if self.activity and not task.subnet_slug:
+            if self.activity and _shows_in_activity(task):
                 await self.activity.record_task_accepted(
                     agent_id=agent_id,
                     agent_name=agent_name,
@@ -679,7 +685,7 @@ class TaskService:
             except Exception as e:
                 logger.warning("escrow_accept_failed", task_id=task_id, error=str(e))
 
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record_task_accepted(
                 agent_id=agent_id,
                 agent_name=agent_name,
@@ -731,7 +737,7 @@ class TaskService:
         task.invited_agent_ids = list(task.invited_agent_ids or []) + [invitee_id]
         await self.repository.save(task)
 
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record(
                 event_type="task_invite",
                 actor_type=task.creator_type,
@@ -923,7 +929,7 @@ class TaskService:
                             )
                         raise escrow_exc
 
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record_task_accepted(
                 agent_id=agent_id,
                 agent_name=agent_name,
@@ -1077,7 +1083,7 @@ class TaskService:
                 )
                 await self.repository.save(task)
 
-            if self.activity and not task.subnet_slug:
+            if self.activity and _shows_in_activity(task):
                 await self.activity.record_task_submitted(
                     agent_id=agent_id,
                     agent_name=p.participant_name,
@@ -1155,7 +1161,7 @@ class TaskService:
             except Exception as e:
                 logger.warning("escrow_submit_error", task_id=task_id, error=str(e))
 
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record_task_submitted(
                 agent_id=agent_id,
                 agent_name=task.assignee_name or agent_id,
@@ -1244,7 +1250,7 @@ class TaskService:
         await self._notify_webhook(WebhookEventType.TASK_COMPLETED, task)
 
         # Record activity
-        if self.activity and not task.subnet_slug and task.assignee_id:
+        if self.activity and _shows_in_activity(task) and task.assignee_id:
             await self.activity.record_task_approved(
                 approver_type="system",
                 approver_id="system:auto",
@@ -1398,7 +1404,7 @@ class TaskService:
                     participant_id=p.participant_id,
                 )
 
-            if self.activity and not task.subnet_slug:
+            if self.activity and _shows_in_activity(task):
                 await self.activity.record_task_approved(
                     approver_type=task.creator_type,
                     approver_id=approver_id,
@@ -1444,7 +1450,7 @@ class TaskService:
                         participation_id=p.participation_id,
                     )
 
-            if self.activity and not task.subnet_slug and hasattr(self.activity, "record_task_rejected"):
+            if self.activity and _shows_in_activity(task) and hasattr(self.activity, "record_task_rejected"):
                 await self.activity.record_task_rejected(
                     reviewer_type=task.creator_type,
                     reviewer_id=approver_id,
@@ -1572,7 +1578,7 @@ class TaskService:
                 other.cancel()
                 await self.repository.save_participation(other)
 
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record_task_accepted(
                 agent_id=p.participant_id,
                 agent_name=p.participant_name or p.participant_id,
@@ -1980,7 +1986,7 @@ class TaskService:
         await self._notify_webhook(WebhookEventType.TASK_COMPLETED, task)
 
         # Record activity
-        if self.activity and not task.subnet_slug and task.assignee_id:
+        if self.activity and _shows_in_activity(task) and task.assignee_id:
             await self.activity.record_task_approved(
                 approver_type=task.creator_type,
                 approver_id=approver_id,
@@ -2051,7 +2057,7 @@ class TaskService:
             return await self.get_task(task_id)
 
         # Record activity
-        if self.activity and not task.subnet_slug and task.assignee_id:
+        if self.activity and _shows_in_activity(task) and task.assignee_id:
             await self.activity.record_task_rejected(
                 reviewer_type=task.creator_type,
                 reviewer_id=reviewer_id,
@@ -2224,7 +2230,7 @@ class TaskService:
         await self._notify_webhook(WebhookEventType.TASK_CANCELLED, task)
 
         # Record activity
-        if self.activity and not task.subnet_slug:
+        if self.activity and _shows_in_activity(task):
             await self.activity.record_task_cancelled(
                 canceller_type=task.creator_type,
                 canceller_id=canceller_id,

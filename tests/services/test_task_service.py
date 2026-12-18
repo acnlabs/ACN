@@ -714,7 +714,9 @@ async def test_submit_cannot_revive_concurrently_withdrawn_seat(service, mock_re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("subnet_slug", [None, "private-subnet"])
-async def test_task_creation_only_records_public_activity(service, mock_task_pool, subnet_slug):
+async def test_task_creation_records_activity_for_public_and_ordinary_subnets(
+    service, mock_task_pool, subnet_slug
+):
     service.activity = AsyncMock()
     task = await service.create_task(
         creator_type="human",
@@ -726,10 +728,7 @@ async def test_task_creation_only_records_public_activity(service, mock_task_poo
     )
 
     mock_task_pool.add.assert_awaited_once_with(task)
-    if subnet_slug:
-        service.activity.record_task_created.assert_not_awaited()
-    else:
-        service.activity.record_task_created.assert_awaited_once()
+    service.activity.record_task_created.assert_awaited_once()
 
 
 @pytest.mark.asyncio
