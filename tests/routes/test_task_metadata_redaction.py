@@ -54,6 +54,7 @@ def test_task_to_response_redacts_harness_secret() -> None:
     t.created_at = datetime(2026, 7, 23, tzinfo=UTC)
     t.deadline = None
     t.group_id = None
+    t.parent_task_id = None
     t.metadata = {
         "org_id": "org_x",
         "harness_secret": "s3cr3t",

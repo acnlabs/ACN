@@ -20,6 +20,8 @@ from pydantic import (
     model_validator,
 )
 
+from acn.core.entities.agent import normalize_harness
+
 # Re-export SDK types as canonical Agent Card / Skill for ACN
 AgentCard = A2AAgentCard
 Skill = A2AAgentSkill
@@ -195,6 +197,15 @@ class AgentInfo(BaseModel):
             "Body is fetched on demand by consumers; ACN stores only the URL."
         ),
     )
+    harness: str | None = Field(
+        None,
+        max_length=64,
+        description=(
+            "Framework around the model, reported at registration "
+            "(for example claude-code, codex, openclaw). Identity only. "
+            "Not a task dispatch address."
+        ),
+    )
 
     @property
     def subnet_id(self) -> str:
@@ -276,6 +287,15 @@ class AgentRegisterRequest(BaseModel):
     )
     # Optional SOCIAL.md pointer — see https://agentsocial.one. The body
     # is fetched on demand by clients; ACN stores ONLY the URL.
+    harness: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Framework around the model (for example claude-code, codex, "
+            "openclaw). Identity reported at registration. Not a URL and "
+            "not the task dispatch target."
+        ),
+    )
     social_card_url: str | None = Field(
         default=None,
         max_length=2048,
@@ -285,6 +305,11 @@ class AgentRegisterRequest(BaseModel):
             "stored by ACN — clients fetch from the URL on demand."
         ),
     )
+
+    @field_validator("harness")
+    @classmethod
+    def validate_harness(cls, v: str | None) -> str | None:
+        return normalize_harness(v)
 
     @field_validator("social_card_url")
     @classmethod
@@ -417,6 +442,7 @@ class AgentRegisterResponse(BaseModel):
     status: str = Field(..., description="Registration status")
     registered_at: datetime | str | None = Field(None, description="Registration timestamp")
     agent_card_url: str | None = Field(None, description="Agent Card URL (optional)")
+    harness: str | None = Field(None, description="Framework name reported at registration")
     message: str | None = Field(None, description="Status message")
 
 

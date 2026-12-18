@@ -5,6 +5,7 @@ Business logic for task management, including AP2 payment integration.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -13,6 +14,9 @@ import structlog
 from a2a.compat.v0_3.types import DataPart, Message, TextPart  # type: ignore[import-untyped]
 
 from ..core.entities import Participation, ParticipationStatus, Task, TaskStatus
+from ..core.entities.board import Board
+from ..core.entities.task_domain import filter_visible_ids, visible_ids_by_public_marker
+from ..core.entities.task_tree import ensure_parent_link
 from ..core.exceptions import SubnetNotFoundException
 from ..core.interfaces import (
     IAgentRepository,
@@ -73,6 +77,66 @@ class TaskStatusConflict(Exception):
         self.expected = expected
         self.actual = actual
         super().__init__(f"Task {task_id} is {actual}, not {expected}")
+
+
+def _task_board_id(task: Task) -> str | None:
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
+    board_id = meta.get("board_id")
+    if isinstance(board_id, str) and board_id.strip():
+        return board_id.strip()
+    return None
+
+
+def _filter_tasks(
+    tasks: list[Task],
+    *,
+    principal_id: str | None,
+    boards: Mapping[str, Board] | None,
+    subnet_slugs: Collection[str] = (),
+) -> list[Task]:
+    """Drop tasks this principal cannot see. No board stays hidden."""
+    if not tasks:
+        return tasks
+    parents = {task.task_id: task.parent_task_id for task in tasks}
+    board_ids = {task.task_id: _task_board_id(task) for task in tasks}
+    allowed = set(
+        filter_visible_ids(
+            parents,
+            board_ids,
+            boards or {},
+            principal_id=principal_id,
+            subnet_slugs=subnet_slugs,
+        )
+    )
+    return [task for task in tasks if task.task_id in allowed]
+
+
+def _filter_tasks_by_public_marker(
+    tasks: list[Task],
+    *,
+    principal_id: str | None,
+    subnet_slugs: Collection[str] = (),
+) -> list[Task]:
+    """Keep tasks the engine can judge without a board object.
+
+    A board id on the root stays out of this list. The product that owns
+    the board filters first, then reads the task by id.
+    """
+    if not tasks:
+        return tasks
+    parents = {task.task_id: task.parent_task_id for task in tasks}
+    board_ids = {task.task_id: _task_board_id(task) for task in tasks}
+    subnet_by_task = {task.task_id: task.subnet_slug for task in tasks}
+    allowed = set(
+        visible_ids_by_public_marker(
+            parents,
+            board_ids,
+            subnet_by_task,
+            principal_id=principal_id,
+            caller_subnet_slugs=subnet_slugs,
+        )
+    )
+    return [task for task in tasks if task.task_id in allowed]
 
 
 def clean_task_items(items: object) -> list[dict]:
@@ -300,6 +364,7 @@ class TaskService:
         max_total_budget: str | None = None,
         use_escrow: bool = False,
         group_id: str | None = None,
+        parent_task_id: str | None = None,
         deadline_hours: int | None = None,
         metadata: dict | None = None,
         subnet_slug: str | None = None,
@@ -333,6 +398,8 @@ class TaskService:
             Created task
         """
         task_id = str(uuid4())
+        if parent_task_id:
+            await self._ensure_new_parent(task_id, parent_task_id)
 
         if subnet_slug and subnet_slug.startswith("board:"):
             raise ValueError("Reserved task scope")
@@ -356,28 +423,14 @@ class TaskService:
         else:
             total_budget = str(reward_float)
 
-        # Snapshot Org Harness URL+secret from the parent subnet onto the task.
-        # Done at creation only so all later events (TASK_ACCEPTED / SUBMITTED /
-        # COMPLETED / CANCELLED) can deliver to the harness without paying for
-        # an extra subnet read per event. If the subnet owner rotates the
-        # harness URL later, only NEW tasks pick it up — in-flight tasks stay
-        # bound to the harness that owned them at creation, which is the
-        # desired guarantee for any orchestrator that has already taken over.
         metadata = dict(metadata) if metadata else {}
-        if subnet_slug and not private_board_id and self.subnet_repository:
-            try:
-                parent_subnet = await self.subnet_repository.find_by_id(subnet_slug)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "task_create_subnet_harness_snapshot_failed",
-                    subnet_slug=subnet_slug,
-                    error=str(e),
-                )
-                parent_subnet = None
-            if parent_subnet and parent_subnet.harness_url:
-                metadata["harness_url"] = parent_subnet.harness_url
-                if parent_subnet.harness_secret:
-                    metadata["harness_secret"] = parent_subnet.harness_secret
+        for stale_key in (
+            "harness_url",
+            "harness_secret",
+            "dispatch_address",
+            "dispatch_key",
+        ):
+            metadata.pop(stale_key, None)
 
         task = Task(
             task_id=task_id,
@@ -400,6 +453,7 @@ class TaskService:
             allow_repeat_by_same=allow_repeat_by_same,
             use_escrow=use_escrow,
             group_id=group_id,
+            parent_task_id=parent_task_id,
             deadline=deadline,
             metadata=metadata or {},
             subnet_slug=subnet_slug,
@@ -478,6 +532,22 @@ class TaskService:
         )
 
         return task
+
+    async def _ensure_new_parent(self, child_id: str, parent_id: str) -> None:
+        """Load the ancestor chain and reject a missing parent or a cycle."""
+        links: dict[str, str | None] = {}
+        current_id: str | None = parent_id
+        seen: set[str] = set()
+        while current_id and current_id not in seen:
+            seen.add(current_id)
+            found = await self.repository.find_by_id(current_id)
+            if found is None:
+                if current_id == parent_id:
+                    raise TaskNotFoundException(f"parent {parent_id} does not exist")
+                break
+            links[found.task_id] = found.parent_task_id
+            current_id = found.parent_task_id
+        ensure_parent_link(links, child_id=child_id, parent_id=parent_id)
 
     async def get_task(self, task_id: str) -> Task:
         """
@@ -620,10 +690,9 @@ class TaskService:
         logger.info("task_accepted", task_id=task_id, agent_id=agent_id)
 
         # Symmetry with the multi-participant path (_join_task line 630): emit
-        # TASK_ACCEPTED webhook so Org Harnesses (e.g. paperclip-acn-plugin)
-        # can mirror state. Without this, single-participant tasks silently
-        # skip the accept notification and downstream harnesses are stuck
-        # showing "open".
+        # TASK_ACCEPTED webhook so a dispatch target can mirror state.
+        # Without this, single-participant tasks silently skip the accept
+        # notification and the listener stays on "open".
         await self._notify_webhook(WebhookEventType.TASK_ACCEPTED, task)
         return task, None
 
@@ -2234,6 +2303,9 @@ class TaskService:
         limit: int = 50,
         offset: int = 0,
         requesting_agent_id: str | None = None,
+        principal_id: str | None = None,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> list[Task]:
         """
         List tasks with filters
@@ -2272,12 +2344,27 @@ class TaskService:
                 requesting_agent_id=requesting_agent_id,
             )
 
-        return tasks
+        subject = principal_id if principal_id is not None else requesting_agent_id
+        if boards is None:
+            slugs = subnet_slugs
+            if not slugs and subject and self.agent_repository is not None:
+                agent = await self.agent_repository.find_by_id(subject)
+                if agent is not None:
+                    slugs = tuple(agent.subnet_ids or ())
+            return _filter_tasks_by_public_marker(
+                tasks,
+                principal_id=subject,
+                subnet_slugs=slugs,
+            )
+        return _filter_tasks(tasks, principal_id=subject, boards=boards, subnet_slugs=subnet_slugs)
 
     async def get_tasks_for_agent(
         self,
         agent_tags: list[str],
         limit: int = 20,
+        principal_id: str | None = None,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> list[Task]:
         """
         Get tasks suitable for an agent
@@ -2289,12 +2376,20 @@ class TaskService:
         Returns:
             List of matching tasks
         """
-        return await self.task_pool.find_tasks_for_agent(agent_tags, limit)
+        tasks = await self.task_pool.find_tasks_for_agent(agent_tags, limit)
+        return _filter_tasks(
+            tasks,
+            principal_id=principal_id,
+            boards=boards,
+            subnet_slugs=subnet_slugs,
+        )
 
     async def get_agent_task_history(
         self,
         agent_id: str,
         limit: int = 50,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
     ) -> list[dict]:
         """Return a condensed task history for an agent, suitable for Dreaming / self-reflection.
 
@@ -2311,6 +2406,12 @@ class TaskService:
 
         # ── Single-participant tasks (agent was the sole assignee) ──────────
         single_tasks = await self.repository.find_by_assignee(agent_id, limit)
+        single_tasks = _filter_tasks(
+            single_tasks,
+            principal_id=agent_id,
+            boards=boards,
+            subnet_slugs=subnet_slugs,
+        )
         for task in single_tasks:
             seen_task_ids.add(task.task_id)
             results.append({
@@ -2344,10 +2445,19 @@ class TaskService:
                 task_cache[tid] = await self.get_task(tid)
             except Exception:  # noqa: BLE001
                 pass  # task deleted/inaccessible — skip
+        visible_multi = {
+            task.task_id
+            for task in _filter_tasks(
+                list(task_cache.values()),
+                principal_id=agent_id,
+                boards=boards,
+                subnet_slugs=subnet_slugs,
+            )
+        }
 
         for p in participations:
             task = task_cache.get(p.task_id)
-            if not task:
+            if not task or task.task_id not in visible_multi:
                 continue
             results.append({
                 "task_id": task.task_id,
@@ -2480,12 +2590,9 @@ class TaskService:
 
         1. Platform-level default webhook (``self.webhook.send_event``) — same
            as before; configured via ``ACN_WEBHOOK_URL`` env.
-        2. Per-subnet Org Harness — if the task carries ``harness_url`` in
-           ``metadata`` (snapshotted at creation in :meth:`create_task`),
-           deliver the same payload there too, HMAC-signed with the snapshotted
-           ``harness_secret``. This is what makes Org Harnesses pluggable:
-           Paperclip / OpenHarness / etc. only need to register a URL on the
-           subnet and they will receive the full task lifecycle.
+        2. Dispatch target — if the task already carries ``dispatch_address``,
+           deliver the same payload there too. The signing secret is not
+           stored on the task.
 
         ``extra`` is merged into the top-level payload (e.g. ``invitee_id``
         on ``task.invited``). Failures are logged and never raised.
@@ -2525,22 +2632,23 @@ class TaskService:
         except Exception as e:
             logger.warning("webhook_notification_failed", error=str(e))
 
-        # Per-subnet Org Harness delivery (uses snapshot on task.metadata).
-        harness_url = (task.metadata or {}).get("harness_url")
-        if harness_url:
-            harness_secret = (task.metadata or {}).get("harness_secret")
+        # Dispatch-target delivery. The address is a task field. The signing
+        # secret is not stored on the task.
+        dispatch_url = task.dispatch_address
+        if dispatch_url:
+            dispatch_secret = None
             try:
                 await self.webhook.send_to(
-                    url=harness_url,
-                    secret=harness_secret,
+                    url=dispatch_url,
+                    secret=dispatch_secret,
                     event=event,
                     task_id=task.task_id,
                     data=payload,
-                    outbox=False,  # Org-Harness lifecycle: fire-and-forget, reconcile out-of-band
+                    outbox=False,  # Dispatch delivery: fire-and-forget, reconcile out-of-band
                 )
             except Exception as e:  # noqa: BLE001
                 logger.warning(
-                    "task_harness_webhook_failed",
+                    "task_dispatch_webhook_failed",
                     task_id=task.task_id,
                     subnet_slug=task.subnet_slug,
                     webhook_event=event.value if hasattr(event, "value") else str(event),
@@ -2596,21 +2704,21 @@ class TaskService:
         except Exception as e:
             logger.warning("participation_webhook_notification_failed", error=str(e))
 
-        harness_url = (task.metadata or {}).get("harness_url")
-        if harness_url:
-            harness_secret = (task.metadata or {}).get("harness_secret")
+        dispatch_url = task.dispatch_address
+        if dispatch_url:
+            dispatch_secret = None
             try:
                 await self.webhook.send_to(
-                    url=harness_url,
-                    secret=harness_secret,
+                    url=dispatch_url,
+                    secret=dispatch_secret,
                     event=event,
                     task_id=task.task_id,
                     data=payload,
-                    outbox=False,  # Org-Harness lifecycle: fire-and-forget, reconcile out-of-band
+                    outbox=False,  # Dispatch delivery: fire-and-forget, reconcile out-of-band
                 )
             except Exception as e:
                 logger.warning(
-                    "task_harness_participation_webhook_failed",
+                    "task_dispatch_participation_webhook_failed",
                     task_id=task.task_id,
                     subnet_slug=task.subnet_slug,
                     webhook_event=event.value if hasattr(event, "value") else str(event),

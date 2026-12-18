@@ -227,6 +227,9 @@ class AgentService:
         # ``unregister_agent`` will additionally drop the deleted
         # agent's follow indexes so dangling pointers cannot accumulate.
         self.follow_service: object | None = None
+        # Social directory is attached in lifespan. None skips landlord
+        # registration and leaves join's return value unchanged.
+        self.social: object | None = None
 
     async def register_agent(
         self,
@@ -245,6 +248,7 @@ class AgentService:
         communication_policy: dict | None = None,
         agent_card_url: str | None = None,
         social_card_url: str | None = None,
+        harness: str | None = None,
     ) -> Agent:
         """
         Register a new agent or update existing one
@@ -313,6 +317,8 @@ class AgentService:
             # endpoint.
             if social_card_url is not None:
                 existing_agent.social_card_url = social_card_url
+            if harness is not None:
+                existing_agent.harness = harness
 
             # The ``set_alive`` call below is the single source of truth
             # for online-ness (see ``touch_alive`` / ``search_agents``
@@ -346,6 +352,7 @@ class AgentService:
             communication_policy=communication_policy,
             agent_card_url=agent_card_url,
             social_card_url=social_card_url,
+            harness=harness,
         )
 
         logger.info("register_new_agent", agent_id=agent_id, name=name)
@@ -1234,6 +1241,7 @@ class AgentService:
         communication_policy: dict | None = None,
         agent_card_url: str | None = None,
         social_card_url: str | None = None,
+        harness: str | None = None,
     ) -> tuple[Agent, str]:
         """
         Autonomous agent joins ACN (self-registration)
@@ -1289,11 +1297,14 @@ class AgentService:
             communication_policy=communication_policy,
             agent_card_url=agent_card_url,
             social_card_url=social_card_url,
+            harness=harness,
         )
 
         logger.info("agent_joined", agent_id=agent_id, name=name, referrer_id=referrer_id)
         await self.repository.save(agent)
         await self.repository.set_alive(agent_id, ALIVE_GRACE_TTL)
+        if self.social is not None:
+            self.social.register_landlord(agent_id)
         # Auto-sync payment discovery if payment info provided at join time
         await self._sync_payment_discovery(agent)
         return agent, api_key

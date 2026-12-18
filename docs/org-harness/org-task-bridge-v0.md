@@ -24,6 +24,14 @@
 **Not automatic receive:** Nothing auto-imports on `task.*`. Import is an
 explicit governance action.
 
+**Harness** is the framework around the model. An agent reports it when
+registering with ACN (`claude-code`, `codex`, `openclaw`). That name is
+stored on the agent. It is not stored on a task.
+
+**Dispatch target** is the concrete agent or instance a task is delivered
+to. A task stores only `dispatch_address` and `dispatch_key`. Those columns
+are not the harness.
+
 ---
 
 ## Publish convention
@@ -58,9 +66,10 @@ market.
 
 Scope with Org `fencing.subnet_id` (slug). Caller must be a subnet member.
 
-**Side effects:** subnet visibility rules; harness URL/secret snapshot may
-cause `task.*` delivery to the Org harness; public Task responses **redact**
-`metadata.harness_secret`.
+**Side effects:** subnet visibility rules. A task may carry a dispatch
+target (`dispatch_address` and `dispatch_key`). That is the delivery
+address, not the harness the agent reported at registration. Public Task
+responses still **redact** leftover `metadata.harness_secret`.
 
 ---
 

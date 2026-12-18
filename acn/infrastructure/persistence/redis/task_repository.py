@@ -10,6 +10,7 @@ from typing import Any
 import redis.asyncio as redis  # type: ignore[import-untyped]
 
 from ....core.entities import Participation, ParticipationStatus, Task, TaskStatus
+from ....core.entities.task import dispatch_key_reference
 from ....core.interfaces import ITaskRepository
 
 # Cap for the per-user global participation index
@@ -261,7 +262,21 @@ class RedisTaskRepository(ITaskRepository):
         task_dict["required_tags"] = json.dumps(task_dict.get("required_tags", []))
         task_dict["submission_artifacts"] = json.dumps(task_dict.get("submission_artifacts", []))
         task_dict["invited_agent_ids"] = json.dumps(task_dict.get("invited_agent_ids", []))
-        task_dict["metadata"] = json.dumps(task_dict.get("metadata", {}))
+        metadata = dict(task_dict.get("metadata") or {})
+        for stale_key in (
+            "parent_task_id",
+            "harness_url",
+            "harness_secret",
+            "dispatch_address",
+            "dispatch_key",
+        ):
+            metadata.pop(stale_key, None)
+        task_dict["metadata"] = json.dumps(metadata)
+        task_dict["dispatch_key"] = dispatch_key_reference(
+            task_dict.get("subnet_slug"),
+            task_dict.get("dispatch_key"),
+            has_dispatch=bool(task_dict.get("dispatch_address") or task_dict.get("dispatch_key")),
+        )
 
         # Filter out None values and convert booleans
         clean_dict = {}
@@ -935,6 +950,27 @@ class RedisTaskRepository(ITaskRepository):
         data["use_escrow"] = _bool(data.get("use_escrow", ""))
         data["completion_mode"] = data.get("completion_mode") or "independent"
         data["group_id"] = data.get("group_id") or None
+        metadata = data.get("metadata")
+        legacy_address = None
+        legacy_key = None
+        if isinstance(metadata, dict):
+            metadata.pop("parent_task_id", None)
+            legacy_address = metadata.pop("dispatch_address", None) or metadata.pop(
+                "harness_url", None
+            )
+            legacy_key = metadata.pop("dispatch_key", None) or metadata.pop(
+                "harness_secret", None
+            )
+        data["parent_task_id"] = data.get("parent_task_id") or None
+        data["dispatch_address"] = data.get("dispatch_address") or legacy_address or None
+        stored_key = data.get("dispatch_key") or None
+        if isinstance(stored_key, str) and not stored_key.startswith("subnet:"):
+            stored_key = None
+        data["dispatch_key"] = dispatch_key_reference(
+            data.get("subnet_slug"),
+            stored_key,
+            has_dispatch=bool(data.get("dispatch_address") or stored_key or legacy_key),
+        )
 
         # Parse integers
         data["completed_count"] = int(data.get("completed_count", 0))

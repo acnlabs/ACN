@@ -66,6 +66,29 @@ class TaskModel(Base):
     # environments have run the migration; remove the "subnet_slug" string
     # arg once the rename is confirmed deployed everywhere.
     subnet_slug: Mapped[str | None] = mapped_column("subnet_slug", String(100), nullable=True, index=True)
+    parent_task_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    creator_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    task_type: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    assignee_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    assignee_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submission: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submission_artifacts: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    completion_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    require_join_approval: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    auto_approve: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    allow_repeat_by_same: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    invited_agent_ids: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    group_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    max_resubmit_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resubmit_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dispatch_address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Reference ``subnet:<slug>``. Not the HMAC secret.
+    dispatch_key: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         Index("ix_tasks_mode", "mode"),
@@ -147,6 +170,8 @@ class AgentModel(Base):
     # the source URL; ACN deliberately does NOT cache the body to avoid
     # turning into a stale mirror of every agent's social profile.
     social_card_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Framework name reported at registration. Not a task dispatch field.
+    harness: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Gateway-level communication policy (see docs/features/acn-communication-economic-model.md).
     # JSONB so we can extend the schema in Phase 2/3 (allowlist, rate_limit,
     # attention_fee thresholds, ...) without another migration. NULL is treated

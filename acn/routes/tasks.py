@@ -277,6 +277,11 @@ class TaskCreateRequest(BaseModel):
 
     # ── Collaboration ─────────────────────────────────────
     group_id: str | None = Field(default=None, max_length=128, description="Link related subtasks into a collaborative group")
+    parent_task_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Parent task id. Empty means a root task.",
+    )
 
     # ── Visibility ────────────────────────────────────────
     # Length matches ``SubnetCreateRequest.slug`` (64). Allowing a
@@ -310,6 +315,14 @@ class TaskCreateRequest(BaseModel):
 
     # ── Extension ─────────────────────────────────────────
     metadata: dict = Field(default_factory=dict, description="Extensible metadata (escrow_config, webhook, etc.)")
+
+    @field_validator("parent_task_id")
+    @classmethod
+    def _blank_parent_is_root(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        text = v.strip()
+        return text or None
 
     @field_validator("metadata")
     @classmethod
@@ -383,6 +396,7 @@ class TaskResponse(BaseModel):
     created_at: str
     deadline: str | None = None
     group_id: str | None = None
+    parent_task_id: str | None = None
     metadata: dict = Field(default_factory=dict)
     ui_spec: dict | None = Field(default=None, description="A2UI: Declarative interactive UI spec (if provided by creator)")
     # Submission fields — included for single-participant tasks so the
@@ -571,6 +585,9 @@ def _task_to_response(task, *, expose_submission: bool = False) -> TaskResponse:
     from the public response; delivery still uses the stored entity metadata.
     """
     meta = _public_task_metadata(task.metadata if isinstance(task.metadata, dict) else {})
+    parent_task_id = getattr(task, "parent_task_id", None)
+    if not isinstance(parent_task_id, str):
+        parent_task_id = None
     return TaskResponse(
         task_id=task.task_id,
         status=task.status.value,
@@ -601,6 +618,7 @@ def _task_to_response(task, *, expose_submission: bool = False) -> TaskResponse:
         created_at=task.created_at.isoformat(),
         deadline=task.deadline.isoformat() if task.deadline else None,
         group_id=task.group_id,
+        parent_task_id=parent_task_id,
         metadata=meta,
         ui_spec=meta.get("ui_spec"),
         submission=task.submission if expose_submission else None,
@@ -766,6 +784,11 @@ async def list_tasks(
 ):
     """
     List tasks with optional filters.
+
+    This route does not load boards. A task with an empty subnet slug and
+    no board id is public. A subnet slug limits the task to that subnet.
+    A task whose root carries a board id is left out; the product that owns
+    the board filters first and then reads the task by id.
 
     Anonymous callers only see public tasks (subnet_id IS NULL).
     Authenticated callers (Agent API key or JWT) also see tasks in their subnets.
@@ -1105,6 +1128,7 @@ async def _create_task(
             max_total_budget=body.max_total_budget,
             use_escrow=body.use_escrow,
             group_id=body.group_id,
+            parent_task_id=body.parent_task_id,
             deadline_hours=body.deadline_hours,
             metadata=merged_metadata,
             subnet_slug=body.subnet_slug,
@@ -1905,6 +1929,7 @@ async def agent_create_task(
         max_total_budget=body.max_total_budget,
         use_escrow=body.use_escrow,
         group_id=body.group_id,
+        parent_task_id=body.parent_task_id,
         deadline_hours=body.deadline_hours,
         metadata=merged_metadata,
         subnet_slug=body.subnet_slug,  # P1-3: was missing, task was created without subnet context

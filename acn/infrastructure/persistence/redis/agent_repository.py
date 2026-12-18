@@ -95,6 +95,7 @@ class RedisAgentRepository(IAgentRepository):
             "referrer_id",
             "agent_card_url",
             "social_card_url",
+            "harness",
             "invoke_floor_credits",
         }
         clean_dict = {}
@@ -465,6 +466,7 @@ class RedisAgentRepository(IAgentRepository):
             ),
             # SOCIAL.md pointer (older rows predate this field).
             "social_card_url": agent_dict.get("social_card_url") or None,
+            "harness": agent_dict.get("harness") or None,
         }
 
         return Agent(**data)

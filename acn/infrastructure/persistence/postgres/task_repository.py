@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ....core.entities import Participation, Task, TaskStatus
-from ....core.entities.task import ParticipationStatus
+from ....core.entities.task import ParticipationStatus, dispatch_key_reference
 from ....core.interfaces import ITaskRepository
 from .models import ParticipationModel, TaskModel
 
@@ -31,6 +31,59 @@ def _tz(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+_METADATA_ONLY_KEYS = (
+    "parent_task_id",
+    "harness_url",
+    "harness_secret",
+    "dispatch_address",
+    "dispatch_key",
+)
+
+
+def _flag(value: bool | None) -> bool:
+    return bool(value) if value is not None else False
+
+
+def _task_column_values(model: TaskModel) -> dict:
+    """Columns written on every update. Money stays inside task_metadata."""
+    return {
+        "task_metadata": model.task_metadata,
+        "subnet_slug": model.subnet_slug,
+        "parent_task_id": model.parent_task_id,
+        "creator_name": model.creator_name,
+        "task_type": model.task_type,
+        "assignee_name": model.assignee_name,
+        "assignee_type": model.assignee_type,
+        "assigned_at": model.assigned_at,
+        "submission": model.submission,
+        "submission_artifacts": model.submission_artifacts,
+        "submitted_at": model.submitted_at,
+        "review_notes": model.review_notes,
+        "reviewed_by": model.reviewed_by,
+        "completion_mode": model.completion_mode,
+        "require_join_approval": model.require_join_approval,
+        "auto_approve": model.auto_approve,
+        "allow_repeat_by_same": model.allow_repeat_by_same,
+        "invited_agent_ids": model.invited_agent_ids,
+        "group_id": model.group_id,
+        "max_resubmit_attempts": model.max_resubmit_attempts,
+        "resubmit_count": model.resubmit_count,
+        "completed_at": model.completed_at,
+        "dispatch_address": model.dispatch_address,
+        "dispatch_key": model.dispatch_key,
+    }
+
+
+def _stored_bag(raw: dict | None) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if key not in _METADATA_ONLY_KEYS
+    }
 
 
 class PostgresTaskRepository(ITaskRepository):
@@ -84,41 +137,31 @@ class PostgresTaskRepository(ITaskRepository):
 
     def _model_to_task(self, row: TaskModel, active_count: int = 0) -> Task:
         meta = row.task_metadata or {}
-        # Compat reads: derive new boolean fields from old DB columns when JSONB fields absent
-        require_join_approval = meta.get(
-            "require_join_approval",
-            row.mode == "assigned",  # legacy: assigned mode implied join approval
-        )
-        auto_approve = meta.get(
-            "auto_approve",
-            meta.get("approval_type") == "auto",  # legacy: approval_type=="auto"
-        )
         use_escrow = meta.get("use_escrow", False)
         # max_participants maps to max_completions DB column (renamed, semantics preserved)
         max_participants = row.max_completions
         if max_participants is None and not row.is_multi_participant:
             max_participants = 1  # legacy single-participant tasks
+        bag = _stored_bag(meta.get("extra_metadata"))
         return Task(
             task_id=row.task_id,
             status=TaskStatus(row.status),
             creator_id=row.creator_id,
             creator_type=row.creator_type,
-            creator_name=meta.get("creator_name", ""),
+            creator_name=row.creator_name or "",
             title=row.title,
             description=row.description or "",
-            task_type=meta.get("task_type", "general"),
+            task_type=row.task_type or "general",
             required_tags=list(row.required_tags or []),
             assignee_id=row.assignee_id,
-            assignee_name=meta.get("assignee_name"),
-            assignee_type=meta.get("assignee_type"),
-            assigned_at=meta.get("assigned_at")
-            and datetime.fromisoformat(meta["assigned_at"]),
-            submission=meta.get("submission"),
-            submission_artifacts=meta.get("submission_artifacts", []),
-            submitted_at=meta.get("submitted_at")
-            and datetime.fromisoformat(meta["submitted_at"]),
-            review_notes=meta.get("review_notes"),
-            reviewed_by=meta.get("reviewed_by"),
+            assignee_name=row.assignee_name,
+            assignee_type=row.assignee_type,
+            assigned_at=row.assigned_at,
+            submission=row.submission,
+            submission_artifacts=list(row.submission_artifacts or []),
+            submitted_at=row.submitted_at,
+            review_notes=row.review_notes,
+            reviewed_by=row.reviewed_by,
             reward=row.reward_amount,  # DB column reward_amount maps to reward
             reward_currency=row.reward_currency,
             payment_task_id=meta.get("payment_task_id"),
@@ -126,59 +169,39 @@ class PostgresTaskRepository(ITaskRepository):
             released_amount=meta.get("released_amount", "0"),
             max_total_budget=meta.get("max_total_budget"),
             max_participants=max_participants,
-            completion_mode=meta.get("completion_mode", "independent"),
-            require_join_approval=require_join_approval,
-            auto_approve=auto_approve,
-            allow_repeat_by_same=meta.get("allow_repeat_by_same", False),
+            completion_mode=row.completion_mode or "independent",
+            require_join_approval=_flag(row.require_join_approval),
+            auto_approve=_flag(row.auto_approve),
+            allow_repeat_by_same=_flag(row.allow_repeat_by_same),
             use_escrow=use_escrow,
-            group_id=meta.get("group_id"),
+            group_id=row.group_id or None,
+            parent_task_id=row.parent_task_id or None,
+            dispatch_address=row.dispatch_address or None,
+            dispatch_key=row.dispatch_key or None,
             completed_count=row.completed_count,
             active_participants_count=active_count,
             created_at=row.created_at,
             deadline=row.deadline,
-            completed_at=meta.get("completed_at")
-            and datetime.fromisoformat(meta["completed_at"]),
-            invited_agent_ids=meta.get("invited_agent_ids", []),
-            metadata=meta.get("extra_metadata", {}),
+            completed_at=row.completed_at,
+            invited_agent_ids=list(row.invited_agent_ids or []),
+            metadata=bag,
             subnet_slug=row.subnet_slug,
-            max_resubmit_attempts=meta.get("max_resubmit_attempts"),
-            resubmit_count=int(meta.get("resubmit_count", 0)),
+            max_resubmit_attempts=row.max_resubmit_attempts,
+            resubmit_count=int(row.resubmit_count or 0),
         )
 
     def _task_to_model(self, task: Task) -> TaskModel:
         """Convert Task entity → ORM model (upsert-safe)."""
-        # New boolean fields stored in JSONB; DB columns kept for indexing compat
+        # Money fields stay in the JSON blob. Engine fields are columns.
         extra_meta: dict = {
-            "creator_name": task.creator_name,
-            "task_type": task.task_type,
-            "submission": task.submission,
-            "submission_artifacts": task.submission_artifacts,
-            "submitted_at": task.submitted_at.isoformat() if task.submitted_at else None,
-            "review_notes": task.review_notes,
-            "reviewed_by": task.reviewed_by,
             "payment_task_id": task.payment_task_id,
             "total_budget": task.total_budget,
             "released_amount": task.released_amount,
-            "allow_repeat_by_same": task.allow_repeat_by_same,
-            "assignee_name": task.assignee_name,
-            "assignee_type": task.assignee_type,
-            "assigned_at": task.assigned_at.isoformat() if task.assigned_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-            # New orthogonal boolean fields
-            "require_join_approval": task.require_join_approval,
-            "auto_approve": task.auto_approve,
             "use_escrow": task.use_escrow,
-            "completion_mode": task.completion_mode,
-            "group_id": task.group_id,
-            "invited_agent_ids": task.invited_agent_ids,
-            "extra_metadata": task.metadata,
+            "extra_metadata": _stored_bag(task.metadata),
         }
         if task.max_total_budget is not None:
             extra_meta["max_total_budget"] = task.max_total_budget
-        if task.max_resubmit_attempts is not None:
-            extra_meta["max_resubmit_attempts"] = task.max_resubmit_attempts
-        if task.resubmit_count:
-            extra_meta["resubmit_count"] = task.resubmit_count
         # DB mode column: keep writing for legacy index; "assigned" if require_join_approval
         db_mode = "assigned" if task.require_join_approval else "open"
         # DB is_multi_participant: True when max_participants != 1
@@ -202,6 +225,32 @@ class PostgresTaskRepository(ITaskRepository):
             deadline=_tz(task.deadline),
             task_metadata=extra_meta,
             subnet_slug=task.subnet_slug,
+            parent_task_id=task.parent_task_id,
+            creator_name=task.creator_name,
+            task_type=task.task_type,
+            assignee_name=task.assignee_name,
+            assignee_type=task.assignee_type,
+            assigned_at=_tz(task.assigned_at),
+            submission=task.submission,
+            submission_artifacts=task.submission_artifacts or None,
+            submitted_at=_tz(task.submitted_at),
+            review_notes=task.review_notes,
+            reviewed_by=task.reviewed_by,
+            completion_mode=task.completion_mode,
+            require_join_approval=task.require_join_approval,
+            auto_approve=task.auto_approve,
+            allow_repeat_by_same=task.allow_repeat_by_same,
+            invited_agent_ids=task.invited_agent_ids or None,
+            group_id=task.group_id,
+            max_resubmit_attempts=task.max_resubmit_attempts,
+            resubmit_count=task.resubmit_count,
+            completed_at=_tz(task.completed_at),
+            dispatch_address=task.dispatch_address,
+            dispatch_key=dispatch_key_reference(
+                task.subnet_slug,
+                task.dispatch_key,
+                has_dispatch=bool(task.dispatch_address or task.dispatch_key),
+            ),
         )
 
     # ---- Participation mapping -----------------------------------------------
@@ -280,8 +329,7 @@ class PostgresTaskRepository(ITaskRepository):
                         completed_count=model.completed_count,
                         required_tags=model.required_tags,
                         deadline=model.deadline,
-                        task_metadata=model.task_metadata,
-                        subnet_slug=model.subnet_slug,
+                        **_task_column_values(model),
                     )
                 )
             else:
@@ -327,8 +375,7 @@ class PostgresTaskRepository(ITaskRepository):
                     completed_count=model.completed_count,
                     required_tags=model.required_tags,
                     deadline=model.deadline,
-                    task_metadata=model.task_metadata,
-                    subnet_slug=model.subnet_slug,
+                    **_task_column_values(model),
                 )
             )
             return result.rowcount == 1
@@ -364,7 +411,7 @@ class PostgresTaskRepository(ITaskRepository):
             if task_type:
                 # task_type is stored in JSONB metadata column
                 stmt = stmt.where(
-                    TaskModel.task_metadata["task_type"].astext == task_type
+                    TaskModel.task_type == task_type
                 )
             # Subnet visibility: NULL=public (anyone), non-NULL=private (subnet members only)
             if requesting_agent_id:
@@ -442,7 +489,7 @@ class PostgresTaskRepository(ITaskRepository):
         async with self._session_factory() as session:
             result = await session.execute(
                 select(TaskModel)
-                .where(TaskModel.task_metadata["group_id"].astext == group_id)
+                .where(TaskModel.group_id == group_id)
                 .order_by(TaskModel.created_at.asc())
                 .limit(limit)
             )

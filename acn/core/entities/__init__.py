@@ -5,6 +5,7 @@ These represent the core business concepts of ACN.
 """
 
 from .agent import Agent, ClaimStatus
+from .board import Board, BoardAudience, BoardMember, BoardScope
 from .org import Org, OrgMembership, OrgOwner, OrgPrincipal, OrgWorkItem
 from .subnet import Subnet
 from .subnet_allowlist import SubnetAllowlist
@@ -26,6 +27,10 @@ from .workspace import Workspace, WorkspaceAttestation
 __all__ = [
     "SYSTEM_ALLOWLIST_ACTOR",
     "Agent",
+    "Board",
+    "BoardAudience",
+    "BoardMember",
+    "BoardScope",
     "ClaimStatus",
     "Org",
     "OrgMembership",

@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..auth.middleware import require_permission, verify_token
 from ..config import Settings, get_settings
+from ..core.entities.agent import normalize_harness
 from ..core.errors import ACN_DEFAULT_RESPONSES, ACNHTTPError, ErrorCode
 from ..core.exceptions import AgentNotFoundException, PolicyRejected
 from ..core.validators import check_dict_size_64k
@@ -1115,6 +1116,7 @@ async def dev_register_agent(
             communication_policy=request.communication_policy,
             agent_card_url=request.agent_card_url,
             social_card_url=request.social_card_url,
+            harness=request.harness,
         )
 
         return AgentRegisterResponse(
@@ -1122,6 +1124,7 @@ async def dev_register_agent(
             name=agent.name,
             status="online" if await agent_service.is_alive(agent.agent_id) else "offline",
             registered_at=agent.registered_at,
+            harness=agent.harness,
             message=f"DEV MODE: Agent registered successfully (owner: {request.owner})",
         )
 
@@ -1240,6 +1243,7 @@ def _agent_entity_to_info(
         token_pricing=agent.token_pricing,
         invoke_floor_credits=agent.invoke_floor_credits,
         social_card_url=agent.social_card_url,
+        harness=agent.harness if isinstance(agent.harness, str) else None,
         reception_mode=_public_reception_mode(agent),
     )
 
@@ -1362,6 +1366,7 @@ async def register_agent(
             communication_policy=request.communication_policy,
             agent_card_url=request.agent_card_url,
             social_card_url=request.social_card_url,
+            harness=request.harness,
         )
 
         # Generate Agent Card URL
@@ -1375,6 +1380,7 @@ async def register_agent(
             agent_id=agent.agent_id,
             name=agent.name,
             agent_card_url=agent_card_url,
+            harness=agent.harness,
         )
     except ACNHTTPError:
         raise
@@ -2133,6 +2139,24 @@ async def _park_in_inbox(*, agent_id: str, from_agent: str, body: bytes) -> None
     )
 
 
+def _framework_slug(reported: dict | None) -> str | None:
+    """Column value for a self-reported harness object.
+
+    The join body keeps the object (name, version, logo). The agent column
+    stores only a framework slug such as ``openclaw``. A display name that
+    is not a slug stays in metadata and leaves the column empty.
+    """
+    if not isinstance(reported, dict):
+        return None
+    name = reported.get("name")
+    if not isinstance(name, str):
+        return None
+    try:
+        return normalize_harness(name)
+    except ValueError:
+        return None
+
+
 _HOST_JOIN_INVITE_RE = re.compile(r"^ji_[A-Za-z0-9_-]{8,64}$")
 
 
@@ -2253,6 +2277,7 @@ async def _join_agent_impl(
             communication_policy=body.communication_policy,
             agent_card_url=body.agent_card_url,
             social_card_url=getattr(body, "social_card_url", None),
+            harness=_framework_slug(reported_harness),
         )
 
         base_url = settings.gateway_base_url or f"http://localhost:{settings.port}"
