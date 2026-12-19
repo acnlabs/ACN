@@ -8,7 +8,10 @@ In production (dev_mode=False), Auth0 configuration is required for human
 callers. ACN-issued agent JWTs are verified offline against ACN's own
 signing key — no Auth0 dependency for agent-to-ACN traffic.
 
-In development (dev_mode=True), a stub is used for convenience.
+In development (dev_mode=True), ``verify_token`` still uses a stub for
+general API convenience. Grant signing and other owner-JWT success
+paths must call ``verify_validated_token``, which selects a local HS256
+validator in dev mode and still rejects unverified Bearer strings.
 
 JWKS are cached in-memory with a configurable TTL (default 600s) to avoid
 hitting Auth0's endpoint on every request.
@@ -32,7 +35,7 @@ import json
 import os
 import secrets
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
 import structlog
@@ -798,6 +801,104 @@ async def _verify_jwt(token: str, request: Request | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Local human JWT validator (DEV_MODE only)
+# ---------------------------------------------------------------------------
+# Grant owner-JWT success paths must validate even when DEV_MODE=true.
+# Production continues to use Auth0 / OIDC via ``verify_token``. Dev mode
+# only swaps in this local HS256 validator; raw Bearer strings still fail.
+
+_DEV_HUMAN_JWT_ISSUER = "acn-dev"
+_DEV_HUMAN_JWT_AUDIENCE = "acn-dev"
+_DEV_HUMAN_JWT_SECRET = "dev-only-acn-human-jwt-secret-32bytes"
+
+
+def _dev_human_jwt_secret() -> str:
+    """Return the local HS256 secret used only while ``dev_mode`` is on."""
+    override = (os.environ.get("DEV_HUMAN_JWT_SECRET") or "").strip()
+    if override:
+        return override
+    return _DEV_HUMAN_JWT_SECRET
+
+
+def mint_dev_human_jwt(sub: str, *, ttl_seconds: int = 3600) -> str:
+    """Mint a local human JWT that ``verify_validated_token`` accepts in DEV_MODE.
+
+    Production Auth0 verification never calls this helper.
+    """
+    now = int(time.time())
+    return jwt.encode(
+        {
+            "iss": _DEV_HUMAN_JWT_ISSUER,
+            "aud": _DEV_HUMAN_JWT_AUDIENCE,
+            "sub": sub,
+            "type": "user",
+            "iat": now,
+            "exp": now + ttl_seconds,
+        },
+        _dev_human_jwt_secret(),
+        algorithm="HS256",
+    )
+
+
+def _raise_auth_required(
+    request: Request | None,
+    *,
+    reason: str,
+    message: str,
+) -> NoReturn:
+    path, method = _request_path(request)
+    record_auth_failure(
+        reason=reason,
+        source_ip=_peer_ip(request),
+        path=path,
+        method=method,
+    )
+    raise ACNHTTPError(
+        ErrorCode.AUTHENTICATION_REQUIRED,
+        401,
+        message=message,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _verify_dev_human_jwt(
+    token: str,
+    request: Request | None = None,
+) -> dict:
+    """Verify a local HS256 human JWT. Rejects raw / unsigned Bearer strings."""
+    try:
+        payload = jwt.decode(
+            token,
+            _dev_human_jwt_secret(),
+            algorithms=["HS256"],
+            audience=_DEV_HUMAN_JWT_AUDIENCE,
+            issuer=_DEV_HUMAN_JWT_ISSUER,
+        )
+    except ExpiredSignatureError:
+        _raise_auth_required(
+            request,
+            reason="dev_human_jwt_expired",
+            message="Token has expired.",
+        )
+    except JWTError:
+        _raise_auth_required(
+            request,
+            reason="dev_human_jwt_invalid",
+            message="Invalid token.",
+        )
+
+    sub = payload.get("sub")
+    if not sub:
+        _raise_auth_required(
+            request,
+            reason="dev_human_jwt_missing_sub",
+            message="Token missing sub claim.",
+        )
+    payload.setdefault("type", "user")
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # FastAPI dependency functions (public API, matches previous interface)
 # ---------------------------------------------------------------------------
 
@@ -921,6 +1022,32 @@ async def verify_token(
     # without re-sniffing the token format.
     payload.setdefault("type", "user")
     return payload
+
+
+async def verify_validated_token(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
+) -> dict:
+    """Verify a Bearer token without the DEV_MODE raw-string shortcut.
+
+    Production (``dev_mode=False``) delegates to ``verify_token``, so the
+    Auth0 / OIDC / agent-JWT dispatch is unchanged. DEV_MODE selects the
+    local HS256 human-JWT validator instead of treating the raw Bearer
+    string as ``sub``. Unverified tokens are rejected in both modes.
+    """
+    settings = _get_settings()
+
+    if not settings.dev_mode:
+        return await verify_token(request, credentials)
+
+    if credentials is None:
+        _raise_auth_required(
+            request,
+            reason="bearer_missing",
+            message="Authorization header required.",
+        )
+
+    return await _verify_dev_human_jwt(credentials.credentials, request=request)
 
 
 def require_permission(permission: str):
@@ -1049,6 +1176,8 @@ async def get_subject(
 
 __all__ = [
     "verify_token",
+    "verify_validated_token",
+    "mint_dev_human_jwt",
     "require_permission",
     "require_internal_or_permission",
     "get_subject",

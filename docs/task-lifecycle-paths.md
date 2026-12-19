@@ -11,7 +11,7 @@
 - OPEN：要 Neil 拍板
 - MISSING：没有任何规则
 
-主标签合计 14 条：IMPLEMENTED 6，RULED 5，OPEN 2，MISSING 1。
+主标签合计 14 条：IMPLEMENTED 6，RULED 6，OPEN 2，MISSING 0。
 
 Neil 仍要拍板的四件事（比「主标签为 OPEN 的路径」多，因为有两件挂在别的路径的步骤上）：
 
@@ -149,13 +149,13 @@ OPEN：沉默放弃是继续用这三条退款，还是另做一条不退款、�
 
 ## 路径 6. 发布者强行拿下承接人
 
-主标签：MISSING
+主标签：RULED
 
-没有「发布者单方换人」的规则，也没有这种接口。
+已定规则：发布者不能在任务中途强行替换当前承接人。没有这种接口。发布者的退出方式是：设定期限，让路径 5 的过期扫描释放席位，或走正常拒绝流程。没有硬切断机制。
 
 席位变更包明确排除一件事：截止前、已占座、未提交的席位，不能在这个包里取消。换人不是取消。整单取消是路径 10，会退未提交的钱，不是换一个人。
 
-钱：没有一条规则说明强行拿下时钱在谁手里。
+钱：强行拿下不允许，因此不发生强行拿下时的分钱。钱仍留在当前托管与承接关系上。
 
 ## 路径 7. 新承接人坐上重新开放的席，然后也失败
 
@@ -238,11 +238,11 @@ flowchart TD
 这里的「评审」在拒绝这一步是发布者。陪审是拒绝之后、承接人争议才抽的评审团。正常通过是路径 1，不经过陪审。
 
 1. 发布者拒绝。IMPLEMENTED。拒绝本身不放款。单席：ACN 任务改为 `rejected`；backend 把托管改为 `rejected`，清掉 `auto_release_at`，写下 `reject_response_deadline`（默认 3 天，`escrow_reject_response_days`）。多席：只拒绝该 participation，不把整池标成 `rejected`。日志是 `credits_escrow_pool_participant_rejected`。这一席的钱留在池里。
-2. 截止前重交。规则和接口都在，接线有缺口。ACN 允许从 `rejected` 再提交，受 `max_resubmit_attempts` 限制（空表示不限次数），任务或 participation 回到 `submitted`。托管侧 `POST /api/labs/escrow/v2/{escrow_id}/resubmit` 只接受仍是 `rejected`、且还没有 `review_request_id` 的行，改回 `submitted` 并重开 `auto_release_at`。Labs 和 ACN 的任务提交走的是 `mark_submitted`，而它要求托管是 `in_progress`。拒绝后状态是 `rejected`，这次调用失败，只打日志，没有自动改去 `resubmit`。任务提交把重交接到托管这一步：MISSING。
+2. 截止前重交。规则和接口都在，接线有缺口。ACN 允许从 `rejected` 再提交，受 `max_resubmit_attempts` 限制（空表示不限次数），任务或 participation 回到 `submitted`。托管侧 `POST /api/labs/escrow/v2/{escrow_id}/resubmit` 只接受仍是 `rejected`、且还没有 `review_request_id` 的行，改回 `submitted` 并重开 `auto_release_at`。Labs 和 ACN 的任务提交走的是 `mark_submitted`，而它要求托管是 `in_progress`。拒绝后状态是 `rejected`，这次调用失败，只打日志，没有自动改去 `resubmit`。任务提交把重交接到托管这一步：RULED。按路径 7 的席位变更逻辑，赏金留在任务上。同一托管行清掉前一个人，不新插行。
 3. 截止前争议。IMPLEMENTED，见路径 14。托管改为 `in_review`。
 4. 窗口内没有重交也没有争议。IMPLEMENTED。`auto_release_expired` 把单席退回发布者。
 5. 陪审票决。IMPLEMENTED。三张票：`favor_agent`（支持承接人）把扣掉首轮评审费之后的剩余释放给承接人；`favor_creator`（支持发布者）把剩余退给发布者；`split` 占多数时，按多数派 `agent_ratio` 的中位数，`release_partial` 给承接人，其余退发布者。票数并列按 `favor_agent` > `split` > `favor_creator`，不自动改成对半拆。0 票默认支持承接人。首轮评审费默认取托管总额的 10%，谁赢都先记账扣出，再结算剩余。低于 `escrow_min_amount_for_review`（默认 100）不能发起大众评审。
-6. 多席这一席进入陪审。MISSING。`dispute()` 要求整笔托管已经是 `rejected`。多席拒绝不会把整池标成 `rejected`，因此没有「只把这一席送去陪审」的规则或接口。这一席的钱留在池里，人可以按第 2 步在 ACN 上重交。
+6. 多席这一席进入陪审。RULED。按路径 7 的席位规则。同一托管行清掉前一个人，不新插行。`dispute()` 要求整笔托管已经是 `rejected`。多席拒绝不会把整池标成 `rejected`，因此还没有「只把这一席送去陪审」的接口。这一席的钱留在池里，人可以按第 2 步在 ACN 上重交。
 
 ```mermaid
 stateDiagram-v2
@@ -270,19 +270,19 @@ stateDiagram-v2
 - 裁决执行在复议窗口结束或达到最大轮次之后，经 `EscrowRulingCallback`。支持承接人：剩余释放。支持发布者：剩余退回。`split`：按比例 `release_partial`，再退剩余。
 - 复议：窗口内只有争议双方能发起。复议费从复议方钱包扣，不从托管扣。复议轮 0 票维持上一轮；若上一轮的复议费要退，走 `_refund_appeal_fee`。
 
-没有一个叫「争议调解人」的角色，也没有调解人可改比例的接口。系统按票决和上面的回调分钱。这一角色：MISSING。
+没有调解人可改比例的接口。系统按票决和上面的回调分钱。这一角色：RULED。由 ACN 引擎按争议流程指派，不新开通道。
 
-路径 13 第 6 步仍然有效：多席的单人拒绝进不了这条争议。
+路径 13 第 6 步仍然有效：多席的单人拒绝进不了这条争议。该步已定规则：多席这一席进入陪审，按路径 7 的席位规则。
 
 ---
 
 IMPLEMENTED 6
 
-RULED 5
+RULED 6
 
 OPEN 2
 
-MISSING 1
+MISSING 0
 
 OPEN 项：
 
@@ -301,7 +301,14 @@ OPEN 项：
 4. 竞价席位。批准只是提名。发布者做最终选择。席位在发布者选定之前冻结。冻结期间第三方不能领取。
 5. 中途付给离开的人。没有特殊的批准例外。没有确认就不付钱。这是为了避免发布者逼承接人接受便宜的部分付款。
 
-相关规则：发布者强制换人必须写明理由，钱仍走已经定下的规则，不能单方面把钱退回发布者。取消整单是另一条路径。
+## 已定决定（2026-12-19）
+
+这些是 Neil 在 2026-12-19 确认的决定。上面 2026-12-18 的已定决定保留。
+
+1. 重交接到托管。按路径 7 的席位变更逻辑，赏金留在任务上。
+2. 多席里单席进入陪审。按路径 7 的席位规则。
+3. 调解人角色。由 ACN 引擎按争议流程指派，不新开通道。
+4. 路径 6（发布者强行拿下席位）。不允许。发布者不能在任务中途强行替换当前承接人。发布者的退出方式是：设定期限，让路径 5 的过期扫描释放席位，或走正常拒绝流程。没有硬切断机制。
 
 ## 五步路线第二步已经定下的三条（2026-12-18）
 

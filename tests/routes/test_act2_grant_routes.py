@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from acn.auth.middleware import mint_dev_human_jwt
 from acn.core.errors import ACNHTTPError
 from acn.core.exceptions import AgentNotFoundException
 from acn.routes import act2_grants
@@ -21,6 +22,10 @@ _SECRET = "act2-grant-test-secret-must-be-32ch"
 _INTERNAL = "test-internal-token-must-be-at-least-32-characters-long"
 _OWNER = "auth0|alipay-owner"
 _AGENT = "buyer-1"
+
+
+def _owner_bearer(sub: str = _OWNER) -> dict[str, str]:
+    return {"Authorization": f"Bearer {mint_dev_human_jwt(sub)}"}
 
 
 def _app(grants: Act2GrantService) -> FastAPI:
@@ -121,7 +126,7 @@ def test_owner_can_sign_and_internal_cannot(client: TestClient) -> None:
 
     signed = client.post(
         f"/api/v1/act2/unattended-grants/{grant_id}/sign",
-        headers={"Authorization": f"Bearer {_OWNER}"},
+        headers=_owner_bearer(),
     )
     assert signed.status_code == 200, signed.text
     assert signed.json()["signed"] is True
@@ -140,7 +145,7 @@ def test_wrong_owner_cannot_sign(client: TestClient) -> None:
     grant_id = created.json()["grant_id"]
     denied = client.post(
         f"/api/v1/act2/unattended-grants/{grant_id}/sign",
-        headers={"Authorization": "Bearer auth0|not-the-owner"},
+        headers=_owner_bearer("auth0|not-the-owner"),
     )
     assert denied.status_code == 403
 
@@ -154,7 +159,7 @@ def test_revoke_blocks_grant(client: TestClient) -> None:
     grant_id = created.json()["grant_id"]
     client.post(
         f"/api/v1/act2/unattended-grants/{grant_id}/sign",
-        headers={"Authorization": f"Bearer {_OWNER}"},
+        headers=_owner_bearer(),
     )
     revoked = client.post(
         f"/api/v1/act2/unattended-grants/{grant_id}/revoke",
@@ -196,3 +201,52 @@ def test_sign_requires_jwt_verification_when_dev_mode_false(
     )
     assert denied.status_code in {401, 403}
     assert denied.status_code != 200
+
+
+def test_sign_rejects_unverified_bearer_when_dev_mode_true(
+    client: TestClient,
+) -> None:
+    created = client.post(
+        "/api/v1/act2/unattended-grants",
+        headers={"X-Internal-Token": _INTERNAL},
+        json=_create_body(),
+    )
+    grant_id = created.json()["grant_id"]
+    denied = client.post(
+        f"/api/v1/act2/unattended-grants/{grant_id}/sign",
+        headers={"Authorization": f"Bearer {_OWNER}"},
+    )
+    assert denied.status_code == 401
+    inspected = client.get(
+        f"/api/v1/act2/unattended-grants/{grant_id}",
+        headers={"X-Internal-Token": _INTERNAL},
+    )
+    assert inspected.status_code == 200
+    assert inspected.json()["signed"] is False
+
+
+def test_revoke_rejects_unverified_bearer_when_dev_mode_true(
+    client: TestClient,
+) -> None:
+    created = client.post(
+        "/api/v1/act2/unattended-grants",
+        headers={"X-Internal-Token": _INTERNAL},
+        json=_create_body(),
+    )
+    grant_id = created.json()["grant_id"]
+    signed = client.post(
+        f"/api/v1/act2/unattended-grants/{grant_id}/sign",
+        headers=_owner_bearer(),
+    )
+    assert signed.status_code == 200, signed.text
+    denied = client.post(
+        f"/api/v1/act2/unattended-grants/{grant_id}/revoke",
+        headers={"Authorization": f"Bearer {_OWNER}"},
+    )
+    assert denied.status_code == 401
+    inspected = client.get(
+        f"/api/v1/act2/unattended-grants/{grant_id}",
+        headers={"X-Internal-Token": _INTERNAL},
+    )
+    assert inspected.status_code == 200
+    assert inspected.json()["status"] == "signed"
