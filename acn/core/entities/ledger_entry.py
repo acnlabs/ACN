@@ -374,6 +374,7 @@ class LedgerEntry:
     backfilled_at: datetime | None = None
     account_identifier: str | None = None
     channel_event_id: str | None = None
+    wallet_dispute: dict | None = None
 
     def __post_init__(self) -> None:
         key = self.idempotency_key.strip()

@@ -9,8 +9,8 @@ Call :meth:`LedgerReconciliationJob.run_once` from tests or from an
 external scheduler. Decision 13 recovery is not performed here: a mismatch
 is handed to :meth:`DisputeOpener.open_dispute`. Production passes
 ``WalletDisputeService``, whose ``open_dispute`` writes
-``PaymentTask.dispute`` and suspends the ledger entry. A mismatch is not
-booked as money returned to the platform custody account.
+``ledger_entries.wallet_dispute`` and suspends the ledger entry. A
+mismatch is not booked as money returned to the platform custody account.
 
 The channel registry table is not created here. Periods are read through
 :class:`PaymentChannelBindingDirectory`, which calls the Decision 14
@@ -114,8 +114,8 @@ class DisputeOpener(Protocol):
     """Dispute entry. Production passes ``WalletDisputeService``.
 
     ``open_dispute`` is that service's method: it writes
-    ``PaymentTask.dispute`` and suspends the ledger entry. This job
-    does not record a routed-only disposition.
+    ``ledger_entries.wallet_dispute`` and suspends the ledger entry.
+    This job does not record a routed-only disposition.
     """
 
     async def open_dispute(self, entry_id: str, channel: str, reason: str) -> None:
@@ -182,7 +182,7 @@ class MismatchFlag:
     """A mismatch handed to ``DisputeOpener.open_dispute``.
 
     ``routed`` means the opener was called. It is not a substitute for
-    ``PaymentTask.dispute``. This flag does not book a custody return.
+    ``ledger_entries.wallet_dispute``. This flag does not book a custody return.
     """
 
     entry_id: str

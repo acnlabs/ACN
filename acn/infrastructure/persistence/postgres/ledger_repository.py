@@ -85,6 +85,7 @@ def _entry_insert_values(entry: LedgerEntry) -> dict[str, object]:
         "channel_target_ref": entry.channel_target_ref,
         "account_identifier": entry.account_identifier,
         "channel_event_id": entry.channel_event_id,
+        "wallet_dispute": entry.wallet_dispute,
         "receipt_payload": (
             None if receipt_payload_is_empty(entry.receipt_payload) else entry.receipt_payload
         ),
@@ -117,6 +118,7 @@ def _model_to_entry(row: LedgerEntryModel) -> LedgerEntry:
         channel_target_ref=row.channel_target_ref,
         account_identifier=getattr(row, "account_identifier", None),
         channel_event_id=getattr(row, "channel_event_id", None),
+        wallet_dispute=getattr(row, "wallet_dispute", None),
         receipt_payload=payload,
         recovery_intent=intent,
         created_at=row.created_at,
@@ -193,6 +195,33 @@ class PostgresLedgerRepository(ILedgerRepository):
             )
             row = result.scalar_one_or_none()
             return _model_to_entry(row) if row is not None else None
+
+    async def write_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
+        incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
+        incoming_status = incoming.get("status") if incoming is not None else None
+        values = _entry_insert_values(entry)
+        values.pop("idempotency_key", None)
+        values.pop("created_at", None)
+        async with self._session_scope(session) as sess:
+            stmt = (
+                update(LedgerEntryModel)
+                .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
+                .where(
+                    or_(
+                        LedgerEntryModel.wallet_dispute.is_(None),
+                        LedgerEntryModel.wallet_dispute["status"].astext != "closed",
+                        incoming_status == "closed",
+                    )
+                )
+            )
+            result = await sess.execute(stmt.values(**values))
+            if result.rowcount != 1:
+                raise LedgerEntryNotFound(entry.idempotency_key)
 
     async def save(
         self,

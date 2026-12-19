@@ -127,3 +127,16 @@ class ILedgerRepository(ABC):
         session: AsyncSession | None = None,
     ) -> LedgerEntry | None:
         """Return the row that already consumed this channel event, if any."""
+
+    @abstractmethod
+    async def write_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
+        """Persist hang state and ``wallet_dispute`` together.
+
+        Refuse to write ``status=open`` over a stored closed dispute.
+        A close must land even when ``dispute_id`` is unchanged.
+        """

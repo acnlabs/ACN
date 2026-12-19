@@ -1,9 +1,10 @@
 """Ports for the wallet-layer dispute path (ADR-0017 Decision 16).
 
-The payment-task dispute payload stays on ``PaymentTask.dispute``.
-The wallet service does not open Redis itself: tests inject
-``PaymentTaskDisputePort``, and a live ``PaymentTaskManager`` is
-adapted onto that port.
+The dispute body lives on ``ledger_entries.wallet_dispute``.
+``PaymentTask.dispute`` keeps only a reference when a real payment
+task exists. The wallet service does not open Redis itself: tests
+inject ``PaymentTaskDisputePort``, and a live ``PaymentTaskManager``
+is adapted onto that port.
 
 ``suspend_entry`` / ``release_entry`` hang and unfreeze ledger rows.
 Suspended is neither success nor failure. These methods do not

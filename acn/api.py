@@ -173,6 +173,7 @@ from .services.stripe_receipt import FakeStripeAuthority
 from .services.wallet_dispute import (
     LedgerEntryPaymentTasks,
     LedgerRepositorySuspension,
+    WalletDisputeService,
     wallet_dispute_service_for_manager,
 )
 from .services.webhook_join_flow_event_publisher import (
@@ -294,6 +295,17 @@ async def _verify_allowlist_cap_alignment(
         logger.info(
             "allowlist_capacity_aligned",
             cap=sql_cap,
+        )
+
+
+async def _copy_existing_wallet_disputes(service: WalletDisputeService) -> None:
+    """Copy legacy dispute bodies. A failure must not stop startup."""
+    try:
+        await service.copy_existing_disputes()
+    except Exception as exc:
+        logger.error(
+            "wallet_dispute_copy_failed",
+            error=str(exc),
         )
 
 
@@ -643,10 +655,9 @@ async def lifespan(app: FastAPI):
         discovery=payment_discovery_instance,
         webhook_service=webhook_service_instance,
     )
-    # ADR-0017 Decision 16. Disputes are written onto PaymentTask.dispute
-    # through this manager. A PostgreSQL ledger hangs and unfreezes rows.
-    # Without one, the dispute record keeps the entry ids and does not
-    # call the refusing non-durable ledger.
+    # ADR-0017 Decision 16. Dispute bodies live on ledger_entries.wallet_dispute.
+    # A real payment task keeps only a reference. Without PostgreSQL, wallet
+    # disputes are refused; Redis is not the authority.
     _dispute_suspension = None
     _dispute_entry_tasks = None
     if _ledger_repository is not None:
@@ -658,6 +669,8 @@ async def lifespan(app: FastAPI):
         entry_payment_tasks=_dispute_entry_tasks,
         ledger=_ledger_repository,
     )
+    if _ledger_repository is not None:
+        await _copy_existing_wallet_disputes(app.state.wallet_dispute_service)
 
     # Initialize billing service
     billing_service_instance = BillingService(

@@ -1,21 +1,19 @@
 """Wallet-layer dispute path (ADR-0017 Decision 16).
 
-Open a dispute, hang the related ledger entries, and unfreeze them
-from the channel result. The only payment-task dispute record is
-``PaymentTask.dispute``. This path does not change ``PaymentTask.status``
-and does not replace ADR-0010 task arbitration.
+Open a dispute, hang the related ledger entry, and unfreeze it from the
+channel result. The dispute body lives on ``ledger_entries.wallet_dispute``.
+A real payment task, when one exists, keeps only a reference. This path
+does not change ``PaymentTask.status`` and does not replace ADR-0010
+task arbitration.
 
 ``LedgerEntryStatus.suspended`` is the hang. It is neither success
-nor failure, and it is not a pending-confirmation clock. The dispute
-record keeps the entry ids and the status to restore.
-``suspend_entry`` / ``release_entry`` set and clear that hang when a
-ledger repository is injected. ``open_dispute(entry_id, channel, reason)``
-is the reconciliation job's ``DisputeOpener`` port.
+nor failure, and it is not a pending-confirmation clock.
+``open_dispute(entry_id, channel, reason)`` is the reconciliation job's
+``DisputeOpener`` port.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -24,6 +22,7 @@ from uuid import uuid4
 import structlog
 from pydantic import BaseModel, Field, model_validator
 
+from ..core.entities.ledger_entry import LedgerEntry, LedgerEntryStatus, LedgerInvariantError
 from ..core.interfaces.ledger_repository import ILedgerRepository
 from ..core.interfaces.wallet_dispute import (
     EntryPaymentTaskPort,
@@ -35,6 +34,7 @@ from ..protocols.ap2.core import PaymentTaskManager
 logger = structlog.get_logger()
 
 WALLET_DISPUTE_KIND = "wallet_ledger"
+WALLET_DISPUTE_REF_KIND = "wallet_ledger_ref"
 ENTRY_SUSPENDED = "suspended"
 ENTRY_RELEASED = "released"
 LEDGER_SUCCESS_STATUS = "succeeded"
@@ -53,6 +53,8 @@ _ESCROW_RETURN_PHRASES = frozenset(
         "钱回托管实户",
     }
 )
+_TERMINAL_STATUSES = frozenset({LEDGER_SUCCESS_STATUS, LEDGER_FAILURE_STATUS})
+_SIDECAR_PREFIXES = ("by_buyer:", "by_seller:", "audit:", "store_order:")
 
 
 class WalletDisputeError(Exception):
@@ -87,11 +89,11 @@ class ChannelResultRecord(BaseModel):
 
 
 class WalletDisputeRecord(BaseModel):
-    """Dispute payload stored on ``PaymentTask.dispute``."""
+    """Dispute payload stored on ``ledger_entries.wallet_dispute``."""
 
     kind: Literal["wallet_ledger"] = WALLET_DISPUTE_KIND
     dispute_id: str
-    payment_task_id: str
+    payment_task_id: str | None = None
     status: Literal["open", "closed"]
     source: DisputeSource
     channel: WalletChannel
@@ -194,7 +196,7 @@ def _coerce_channel(channel: WalletChannel | str) -> WalletChannel:
 
 
 def dispute_host_id(entry_id: str) -> str:
-    """Payment-task id that hosts a dispute when the ledger row has none."""
+    """Historical host id. New disputes do not create this payment task."""
     return f"{LEDGER_DISPUTE_HOST_PREFIX}{entry_id}"
 
 
@@ -204,6 +206,65 @@ def real_payment_task_id(value: str | None) -> str | None:
     if not text or text.startswith(LEDGER_DISPUTE_HOST_PREFIX):
         return None
     return text
+
+
+def _entry_id_from_host(value: str | None) -> str | None:
+    text = (value or "").strip()
+    if not text.startswith(LEDGER_DISPUTE_HOST_PREFIX):
+        return None
+    entry_id = text[len(LEDGER_DISPUTE_HOST_PREFIX) :].strip()
+    return entry_id or None
+
+
+def wallet_dispute_reference(
+    *,
+    ledger_entry_ids: list[str],
+    dispute_ids: list[str],
+) -> dict[str, Any]:
+    """Payment-task payload that points at ledger disputes. No body fields."""
+    return {
+        "kind": WALLET_DISPUTE_REF_KIND,
+        "ledger_entry_ids": list(ledger_entry_ids),
+        "dispute_ids": list(dispute_ids),
+    }
+
+
+def _is_wallet_body(raw: dict[str, Any] | None) -> bool:
+    return bool(raw) and raw.get("kind") == WALLET_DISPUTE_KIND
+
+
+def _is_wallet_ref(raw: dict[str, Any] | None) -> bool:
+    return bool(raw) and raw.get("kind") == WALLET_DISPUTE_REF_KIND
+
+
+def _record_from_body(raw: dict[str, Any] | None) -> WalletDisputeRecord | None:
+    if not raw:
+        return None
+    if raw.get("kind") != WALLET_DISPUTE_KIND:
+        raise WalletDisputeError("ledger entry already has a dispute this wallet path does not own")
+    return WalletDisputeRecord.model_validate(raw)
+
+
+def _closed_at(record: WalletDisputeRecord) -> datetime | None:
+    return record.closed_at
+
+
+def _prefer_closed(
+    current: WalletDisputeRecord | None,
+    incoming: WalletDisputeRecord,
+) -> WalletDisputeRecord:
+    """Close wins. A later close replaces an earlier close."""
+    if current is None:
+        return incoming
+    if current.status == "closed" and incoming.status == "open":
+        return current
+    if current.status == "closed" and incoming.status == "closed":
+        current_closed = _closed_at(current)
+        incoming_closed = _closed_at(incoming)
+        if current_closed is not None and incoming_closed is not None:
+            return incoming if incoming_closed >= current_closed else current
+        return incoming if incoming_closed is not None else current
+    return incoming
 
 
 class PaymentTaskManagerDisputePort(PaymentTaskDisputePort):
@@ -240,7 +301,7 @@ class MappingEntryPaymentTasks(EntryPaymentTaskPort):
 
 
 class WalletDisputeService:
-    """Open, track, and close a wallet dispute on ``PaymentTask.dispute``.
+    """Open, track, and close a wallet dispute on the ledger entry.
 
     ``open_dispute(entry_id, channel, reason)`` is the reconciliation
     job's ``DisputeOpener`` port. A disputed settlement uses the same
@@ -261,6 +322,78 @@ class WalletDisputeService:
         self._entry_tasks = entry_payment_tasks
         self._payment_tasks = payment_tasks
         self._ledger = ledger
+        self._copied = False
+
+    async def copy_existing_disputes(self) -> None:
+        """Copy Redis wallet-dispute bodies onto ledger rows, then switch.
+
+        Reads stay on the old payment-task or host body until copy and
+        the spot-check succeed. After that, payment tasks keep only a
+        reference. Host tasks are not created and are not read again.
+        """
+        if self._copied:
+            return
+        ledger = self._require_ledger()
+        sources = await self._legacy_wallet_disputes()
+        expected: list[tuple[str, str]] = []
+        refs: dict[str, dict[str, list[str]]] = {}
+        for task_id, raw in sources:
+            record = WalletDisputeRecord.model_validate(raw)
+            entry_ids = [item.strip() for item in record.suspended_entry_ids if item.strip()]
+            host_entry = _entry_id_from_host(task_id)
+            if host_entry and host_entry not in entry_ids:
+                entry_ids.append(host_entry)
+            if not entry_ids:
+                raise WalletDisputeError(
+                    f"wallet dispute on {task_id} has no ledger entry to copy onto"
+                )
+            derived = len(entry_ids) > 1
+            for entry_id in entry_ids:
+                row = await ledger.get_by_idempotency_key(entry_id)
+                if row is None:
+                    raise WalletDisputeError(
+                        f"cannot copy dispute onto missing ledger entry {entry_id}"
+                    )
+                copied = self._copied_record(record, entry_id, derived=derived)
+                await self._apply_copied_body(row, copied)
+                expected.append((entry_id, copied.dispute_id))
+                real_id = real_payment_task_id(task_id)
+                if real_id:
+                    bucket = refs.setdefault(real_id, {"ledger_entry_ids": [], "dispute_ids": []})
+                    if entry_id not in bucket["ledger_entry_ids"]:
+                        bucket["ledger_entry_ids"].append(entry_id)
+                        bucket["dispute_ids"].append(copied.dispute_id)
+                stored = await ledger.get_by_idempotency_key(entry_id)
+                if (
+                    stored is not None
+                    and stored.payment_task_id
+                    and stored.payment_task_id.startswith(LEDGER_DISPUTE_HOST_PREFIX)
+                ):
+                    stored.payment_task_id = None
+                    await ledger.save(stored)
+        for entry_id, dispute_id in expected:
+            row = await ledger.get_by_idempotency_key(entry_id)
+            body = _record_from_body(row.wallet_dispute if row is not None else None)
+            if body is None or body.dispute_id != dispute_id:
+                if body is None or (
+                    body.status != "closed" and body.dispute_id != dispute_id
+                ):
+                    raise WalletDisputeError(
+                        f"spot-check failed: ledger entry {entry_id} is missing the copied dispute"
+                    )
+        for task_id, payload in refs.items():
+            await self._write_reference(
+                task_id,
+                payload["ledger_entry_ids"],
+                payload["dispute_ids"],
+                required=True,
+            )
+        self._copied = True
+        logger.info(
+            "wallet_dispute_copy_completed",
+            copied_entries=len(expected),
+            referenced_tasks=len(refs),
+        )
 
     async def open_dispute(
         self,
@@ -271,54 +404,100 @@ class WalletDisputeService:
         source: DisputeSource | str = DisputeSource.RECONCILIATION_MISMATCH,
         payment_task_id: str | None = None,
     ) -> None:
-        """Hang one ledger entry and write ``PaymentTask.dispute``.
+        """Hang one ledger entry and write ``wallet_dispute`` on that row.
 
         Positional arguments match ``DisputeOpener.open_dispute``.
         The default source is a reconciliation mismatch. Pass
         ``source="disputed_settlement"`` for a disputed settlement.
         ``payment_task_id`` overrides the entry lookup port.
         """
+        await self._ensure_copied()
+        ledger = self._require_ledger()
         entry = _require_text(entry_id, "entry_id")
         why = _require_text(reason, "reason")
         source_value = _coerce_source(source)
         channel_value = _coerce_channel(channel)
-        task_id = await self._resolve_task_id(entry, payment_task_id)
-        existing = await self._load_owned(task_id)
+        row = await ledger.get_by_idempotency_key(entry)
+        if row is None:
+            raise WalletDisputeError(f"ledger entry not found: {entry}")
+        existing = _record_from_body(row.wallet_dispute)
         if existing is not None:
-            await self._repair_split(existing)
-            await self._append_entry(existing, entry, source_value, channel_value, why)
+            if existing.status == "closed":
+                raise WalletDisputeError("closed dispute cannot be reopened")
+            await self._repair_split(existing, row)
+            logger.info(
+                "wallet_dispute_entry_already_open",
+                dispute_id=existing.dispute_id,
+                entry_id=entry,
+                reason=why,
+            )
             return
 
+        real_task = await self._real_payment_task_for_entry(entry, payment_task_id, row)
+        if real_task:
+            await self._reject_foreign_payment_dispute(real_task)
+
         dispute_id = str(uuid4())
-        ledger_applied = self._suspension is not None
+        terminal = row.status.value in _TERMINAL_STATUSES
         priors: dict[str, str] = {}
-        if ledger_applied and await self._entry_is_terminal(entry):
-            ledger_applied = False
-        if ledger_applied:
-            priors = await self._suspend_all([entry], dispute_id)
+        ledger_applied = False
+        if not terminal:
+            if row.status is LedgerEntryStatus.SUSPENDED:
+                raise WalletDisputeError(f"ledger entry is already suspended: {entry}")
+            prior = row.suspend(now=datetime.now(UTC))
+            priors[entry] = prior
+            ledger_applied = True
         record = WalletDisputeRecord(
             dispute_id=dispute_id,
-            payment_task_id=task_id,
+            payment_task_id=real_task,
             status="open",
             source=source_value,
             channel=channel_value,
             reason=why,
             suspended_entry_ids=[entry],
             suspended_from=priors,
-            entry_suspension=ENTRY_SUSPENDED,
+            entry_suspension=ENTRY_SUSPENDED if ledger_applied else ENTRY_RELEASED,
             ledger_suspension_applied=ledger_applied,
             opened_at=datetime.now(UTC),
         )
+        row.wallet_dispute = record.model_dump(mode="json")
         try:
-            stored = await self._persist(record)
+            await self._write_row(row)
         except Exception:
-            if ledger_applied:
-                await self._rollback_suspend([entry], dispute_id, priors)
             raise
+        stored = await self._load_entry_record(entry)
+        if stored is None or stored.dispute_id != dispute_id or stored.status != "open":
+            raise WalletDisputeError("dispute was not persisted on the ledger entry")
+        if real_task:
+            try:
+                await self._append_reference(
+                    real_task,
+                    entry,
+                    dispute_id,
+                    required=True,
+                )
+            except Exception as exc:
+                try:
+                    await self._rollback_failed_open(entry, stored)
+                except Exception as rollback_exc:
+                    logger.error(
+                        "wallet_dispute_open_rollback_failed",
+                        entry_id=entry,
+                        dispute_id=dispute_id,
+                        payment_task_id=real_task,
+                        error=str(rollback_exc),
+                    )
+                    raise WalletDisputeError(
+                        "failed to write dispute reference and could not "
+                        "roll back the ledger dispute"
+                    ) from rollback_exc
+                raise WalletDisputeError(
+                    f"failed to write dispute reference on payment task {real_task}"
+                ) from exc
         logger.info(
             "wallet_dispute_opened",
             dispute_id=stored.dispute_id,
-            payment_task_id=task_id,
+            payment_task_id=real_task,
             source=source_value.value,
             channel=channel_value.value,
             entry_id=entry,
@@ -331,14 +510,22 @@ class WalletDisputeService:
         *,
         entry_id: str | None = None,
     ) -> WalletDisputeRecord | None:
-        """Read the wallet dispute back from the payment task.
-
-        ``payment_task_id`` may be a real payment task, a dispute host,
-        or a ledger entry id. When the entry has no real payment task,
-        the host is ``ledger-dispute:{entry_id}``.
-        """
-        task_id = await self._resolve_lookup_id(payment_task_id, entry_id)
-        return await self._load(task_id)
+        """Read the wallet dispute from the ledger entry."""
+        await self._ensure_copied()
+        resolved = await self._resolve_entry_ids(payment_task_id, entry_id)
+        if not resolved:
+            return None
+        records = []
+        for item in resolved:
+            record = await self._load_entry_record(item)
+            if record is not None:
+                records.append(record)
+        if not records:
+            return None
+        for record in records:
+            if record.status == "open":
+                return record
+        return records[0]
 
     async def close_dispute(
         self,
@@ -348,22 +535,37 @@ class WalletDisputeService:
         funds_reversed: bool,
         entry_id: str | None = None,
     ) -> WalletDisputeRecord:
-        """Unfreeze hung entries and book the channel result.
+        """Unfreeze the hung entry and book the channel result.
 
         The channel is the one stored when the dispute was opened.
         External channels are not booked as a return to the escrow account.
-        Lookup matches ``get_dispute``: real payment task, then host.
         """
-        task_id = await self._resolve_lookup_id(payment_task_id, entry_id)
+        await self._ensure_copied()
         outcome = _require_text(reported_outcome, "reported_outcome")
-        current = await self._load(task_id)
-        if current is None or current.status != "open":
+        resolved = await self._resolve_entry_ids(payment_task_id, entry_id)
+        if not resolved:
             raise WalletDisputeError("wallet dispute is not open")
-        if current.ledger_suspension_applied and self._suspension is None:
-            raise WalletDisputeError(
-                "dispute suspended ledger entries but no suspension port is configured"
-            )
+        closed: WalletDisputeRecord | None = None
+        for item in resolved:
+            current = await self._load_entry_record(item)
+            if current is None or current.status != "open":
+                continue
+            closed = await self._close_one(item, current, outcome, funds_reversed)
+        if closed is None:
+            raise WalletDisputeError("wallet dispute is not open")
+        return closed
 
+    async def _close_one(
+        self,
+        entry_id: str,
+        current: WalletDisputeRecord,
+        outcome: str,
+        funds_reversed: bool,
+    ) -> WalletDisputeRecord:
+        ledger = self._require_ledger()
+        row = await ledger.get_by_idempotency_key(entry_id)
+        if row is None:
+            raise WalletDisputeError(f"ledger entry not found: {entry_id}")
         result = _book_channel_result(
             current.channel,
             reported_outcome=outcome,
@@ -378,24 +580,23 @@ class WalletDisputeService:
                 "channel_result": result.model_dump(),
             }
         )
-        if current.ledger_suspension_applied:
-            await self._release_all(
-                current.suspended_entry_ids,
-                current.dispute_id,
-                current.suspended_from,
-                missing_ok=True,
-            )
-        try:
-            stored = await self._persist(closed)
-        except Exception:
-            if current.ledger_suspension_applied:
-                await self._suspend_all(current.suspended_entry_ids, current.dispute_id)
-            raise
-
+        if current.ledger_suspension_applied and row.status is LedgerEntryStatus.SUSPENDED:
+            prior = current.suspended_from.get(entry_id)
+            if not prior:
+                raise WalletDisputeError(f"missing prior status for ledger entry {entry_id}")
+            row.release_suspension(prior_status=prior, now=datetime.now(UTC))
+        row.wallet_dispute = closed.model_dump(mode="json")
+        await self._write_row(row)
+        stored = await self._load_entry_record(entry_id)
+        if stored is None or stored.status != "closed":
+            raise WalletDisputeError("closed dispute was not persisted on the ledger entry")
+        real_task = real_payment_task_id(current.payment_task_id)
+        if real_task:
+            await self._append_reference(real_task, entry_id, stored.dispute_id)
         logger.info(
             "wallet_dispute_closed",
             dispute_id=stored.dispute_id,
-            payment_task_id=task_id,
+            payment_task_id=real_task,
             channel=stored.channel.value,
             disposition=result.disposition,
             returned_to_escrow_account=result.returned_to_escrow_account,
@@ -403,319 +604,265 @@ class WalletDisputeService:
         )
         return stored
 
-    async def _resolve_task_id(self, entry_id: str, explicit: str | None) -> str:
+    async def _ensure_copied(self) -> None:
+        if self._copied:
+            return
+        if self._ledger is None:
+            raise WalletDisputeError(
+                "wallet dispute requires a durable ledger; Redis is not the authority"
+            )
+        await self.copy_existing_disputes()
+
+    def _require_ledger(self) -> ILedgerRepository:
+        if self._ledger is None:
+            raise WalletDisputeError(
+                "wallet dispute requires a durable ledger; Redis is not the authority"
+            )
+        return self._ledger
+
+    async def _legacy_wallet_disputes(self) -> list[tuple[str, dict[str, Any]]]:
+        manager = self._payment_tasks
+        if manager is None:
+            return []
+        found: list[tuple[str, dict[str, Any]]] = []
+        async for raw_key in manager.redis.scan_iter(f"{manager._prefix}*"):
+            key = raw_key if isinstance(raw_key, str) else raw_key.decode()
+            suffix = key[len(manager._prefix) :]
+            if suffix.startswith(_SIDECAR_PREFIXES):
+                continue
+            task = await manager.get_task(suffix)
+            if task is None or not task.dispute:
+                continue
+            if task.dispute.get("kind") != WALLET_DISPUTE_KIND:
+                continue
+            found.append((task.task_id, dict(task.dispute)))
+        return found
+
+    def _copied_record(
+        self,
+        record: WalletDisputeRecord,
+        entry_id: str,
+        *,
+        derived: bool,
+    ) -> WalletDisputeRecord:
+        dispute_id = f"{record.dispute_id}:{entry_id}" if derived else record.dispute_id
+        prior = record.suspended_from.get(entry_id)
+        payload = record.model_dump()
+        payload.update(
+            {
+                "dispute_id": dispute_id,
+                "payment_task_id": real_payment_task_id(record.payment_task_id),
+                "suspended_entry_ids": [entry_id],
+                "suspended_from": {entry_id: prior} if prior else {},
+            }
+        )
+        return WalletDisputeRecord.model_validate(payload)
+
+    async def _apply_copied_body(self, row: LedgerEntry, incoming: WalletDisputeRecord) -> None:
+        current = None
+        if row.wallet_dispute:
+            current = _record_from_body(row.wallet_dispute)
+        chosen = _prefer_closed(current, incoming)
+        if (
+            current is not None
+            and current.status == "closed"
+            and incoming.status == "open"
+        ):
+            return
+        if (
+            current is not None
+            and current.dispute_id == chosen.dispute_id
+            and current.status == chosen.status
+            and current.status == "closed"
+        ):
+            return
+        if (
+            current is not None
+            and current.status == "open"
+            and chosen.status == "open"
+            and current.dispute_id == chosen.dispute_id
+        ):
+            return
+        row.wallet_dispute = chosen.model_dump(mode="json")
+        await self._write_row(row)
+
+    async def _write_row(self, row: LedgerEntry) -> None:
+        ledger = self._require_ledger()
+        writer = getattr(ledger, "write_wallet_dispute", None)
+        try:
+            if callable(writer):
+                await writer(row)
+            else:
+                await ledger.save(row)
+        except LedgerInvariantError as exc:
+            raise WalletDisputeError(str(exc)) from exc
+
+    async def _load_entry_record(self, entry_id: str) -> WalletDisputeRecord | None:
+        ledger = self._require_ledger()
+        row = await ledger.get_by_idempotency_key(entry_id)
+        if row is None:
+            return None
+        return _record_from_body(row.wallet_dispute)
+
+    async def _real_payment_task_for_entry(
+        self,
+        entry_id: str,
+        explicit: str | None,
+        row: LedgerEntry,
+    ) -> str | None:
         chosen = real_payment_task_id(explicit)
         if chosen:
             return chosen
-        found = await self._real_payment_task_for_entry(entry_id)
-        if found:
-            return found
-        created = await self._ensure_credits_dispute_task(entry_id)
-        if created:
-            return created
-        raise WalletDisputeError(
-            "payment task id is required to persist the dispute on PaymentTask.dispute"
-        )
-
-    async def _real_payment_task_for_entry(self, entry_id: str) -> str | None:
         if self._entry_tasks is not None:
             found = real_payment_task_id(
                 await self._entry_tasks.payment_task_id_for_entry(entry_id)
             )
             if found:
                 return found
-        if self._ledger is not None:
-            row = await self._ledger.get_by_idempotency_key(entry_id)
-            if row is not None:
-                return real_payment_task_id(row.payment_task_id)
-        return None
+        return real_payment_task_id(row.payment_task_id)
 
-    async def _payment_task_exists(self, task_id: str) -> bool:
-        if self._payment_tasks is None:
-            return False
-        return await self._payment_tasks.get_task(task_id) is not None
+    async def _reject_foreign_payment_dispute(self, payment_task_id: str) -> None:
+        try:
+            raw = await self._disputes.read_dispute(payment_task_id)
+        except WalletDisputeError:
+            return
+        if not raw:
+            return
+        if _is_wallet_body(raw) or _is_wallet_ref(raw):
+            return
+        raise WalletDisputeError(
+            "payment task already has a dispute this wallet path does not own"
+        )
 
-    async def _resolve_lookup_id(
+    async def _append_reference(
+        self,
+        payment_task_id: str,
+        entry_id: str,
+        dispute_id: str,
+        *,
+        required: bool = False,
+    ) -> None:
+        entry_ids = [entry_id]
+        dispute_ids = [dispute_id]
+        try:
+            raw = await self._disputes.read_dispute(payment_task_id)
+        except WalletDisputeError:
+            raw = None
+        if _is_wallet_ref(raw) and raw is not None:
+            entry_ids = list(raw.get("ledger_entry_ids") or [])
+            dispute_ids = list(raw.get("dispute_ids") or [])
+            if entry_id not in entry_ids:
+                entry_ids.append(entry_id)
+                dispute_ids.append(dispute_id)
+        await self._write_reference(
+            payment_task_id,
+            entry_ids,
+            dispute_ids,
+            required=required,
+        )
+
+    async def _rollback_failed_open(
+        self,
+        entry_id: str,
+        record: WalletDisputeRecord,
+    ) -> None:
+        """Clear a just-opened ledger dispute after the reference write failed."""
+        ledger = self._require_ledger()
+        row = await ledger.get_by_idempotency_key(entry_id)
+        if row is None:
+            raise WalletDisputeError(
+                f"cannot roll back dispute on missing ledger entry {entry_id}"
+            )
+        current = _record_from_body(row.wallet_dispute)
+        if current is None or current.dispute_id != record.dispute_id:
+            return
+        if record.ledger_suspension_applied and row.status is LedgerEntryStatus.SUSPENDED:
+            prior = record.suspended_from.get(entry_id)
+            if not prior:
+                raise WalletDisputeError(
+                    f"missing prior status for ledger entry {entry_id}"
+                )
+            row.release_suspension(prior_status=prior, now=datetime.now(UTC))
+        row.wallet_dispute = None
+        await self._write_row(row)
+        restored = await ledger.get_by_idempotency_key(entry_id)
+        leftover = _record_from_body(
+            restored.wallet_dispute if restored is not None else None
+        )
+        if leftover is not None and leftover.status == "open":
+            raise WalletDisputeError(
+                f"ledger dispute on {entry_id} is still open after rollback"
+            )
+
+    async def _write_reference(
+        self,
+        payment_task_id: str,
+        entry_ids: list[str],
+        dispute_ids: list[str],
+        *,
+        required: bool,
+    ) -> None:
+        payload = wallet_dispute_reference(
+            ledger_entry_ids=entry_ids,
+            dispute_ids=dispute_ids,
+        )
+        try:
+            await self._disputes.write_dispute(payment_task_id, payload)
+        except Exception as exc:
+            logger.warning(
+                "wallet_dispute_reference_write_failed",
+                payment_task_id=payment_task_id,
+                error=str(exc),
+            )
+            if required:
+                raise WalletDisputeError(
+                    f"failed to write dispute reference on payment task {payment_task_id}"
+                ) from exc
+
+    async def _resolve_entry_ids(
         self,
         payment_task_id: str | None,
         entry_id: str | None,
-    ) -> str:
-        """Find the payment task that stores the dispute.
-
-        Order: real ``payment_task_id`` on the entry, then the existing
-        host ``ledger-dispute:{entry_id}``, then create that host.
-        A ``ledger-dispute:`` value stored on the entry is ignored.
-        """
+    ) -> list[str]:
         explicit_entry = (entry_id or "").strip() or None
         explicit_task = (payment_task_id or "").strip() or None
         if explicit_entry:
-            return await self._resolve_task_id(explicit_entry, explicit_task)
+            return [explicit_entry]
         if explicit_task is None:
             raise WalletDisputeError("payment_task_id is required")
-        if await self._payment_task_exists(explicit_task):
-            return explicit_task
-        host_id = dispute_host_id(explicit_task)
-        if await self._payment_task_exists(host_id):
-            return host_id
-        if self._ledger is not None:
-            row = await self._ledger.get_by_idempotency_key(explicit_task)
-            if row is not None:
-                return await self._resolve_task_id(explicit_task, None)
+        host_entry = _entry_id_from_host(explicit_task)
+        if host_entry:
+            return [host_entry]
+        ledger = self._require_ledger()
+        row = await ledger.get_by_idempotency_key(explicit_task)
+        if row is not None:
+            return [explicit_task]
+        try:
+            raw = await self._disputes.read_dispute(explicit_task)
+        except WalletDisputeError:
+            raw = None
+        if _is_wallet_ref(raw) and raw is not None:
+            ids = [str(item).strip() for item in (raw.get("ledger_entry_ids") or []) if str(item).strip()]
+            if ids:
+                return ids
         if self._entry_tasks is not None:
-            mapped = real_payment_task_id(
-                await self._entry_tasks.payment_task_id_for_entry(explicit_task)
-            )
-            if mapped:
-                return mapped
-        return explicit_task
+            mapped_entry = explicit_task
+            found = await self._entry_tasks.payment_task_id_for_entry(mapped_entry)
+            if found:
+                return [mapped_entry]
+        return [explicit_task]
 
-    async def _load_owned(self, payment_task_id: str) -> WalletDisputeRecord | None:
-        raw = await self._disputes.read_dispute(payment_task_id)
-        if not raw:
-            return None
-        if raw.get("kind") != WALLET_DISPUTE_KIND:
-            raise WalletDisputeError(
-                "payment task already has a dispute this wallet path does not own"
-            )
-        return WalletDisputeRecord.model_validate(raw)
-
-    async def _append_entry(
-        self,
-        current: WalletDisputeRecord,
-        entry_id: str,
-        source: DisputeSource,
-        channel: WalletChannel,
-        reason: str,
-    ) -> None:
-        if current.status != "open":
-            raise WalletDisputeError("wallet dispute is already closed")
-        if current.source != source:
-            raise WalletDisputeError("open dispute source does not match")
-        if current.channel != channel:
-            raise WalletDisputeError("open dispute channel does not match")
-        if entry_id in current.suspended_entry_ids:
-            logger.info(
-                "wallet_dispute_entry_already_open",
-                dispute_id=current.dispute_id,
-                entry_id=entry_id,
-                reason=reason,
-            )
+    async def _repair_split(self, current: WalletDisputeRecord, row: LedgerEntry) -> None:
+        """Re-hang the entry when the body is open but the hang was rolled back."""
+        if current.status != "open" or not current.ledger_suspension_applied:
             return
-        added: dict[str, str] = {}
-        if current.ledger_suspension_applied:
-            if self._suspension is None:
-                raise WalletDisputeError(
-                    "dispute suspended ledger entries but no suspension port is configured"
-                )
-            added = await self._suspend_all([entry_id], current.dispute_id)
-        updated = WalletDisputeRecord.model_validate(
-            {
-                **current.model_dump(),
-                "suspended_entry_ids": [*current.suspended_entry_ids, entry_id],
-                "suspended_from": {**current.suspended_from, **added},
-                "entry_suspension": ENTRY_SUSPENDED,
-            }
-        )
-        try:
-            stored = await self._persist(updated)
-        except Exception:
-            if current.ledger_suspension_applied:
-                await self._rollback_suspend([entry_id], current.dispute_id, added)
-            raise
-        logger.info(
-            "wallet_dispute_entry_added",
-            dispute_id=stored.dispute_id,
-            payment_task_id=stored.payment_task_id,
-            entry_id=entry_id,
-            entry_suspension=stored.entry_suspension,
-        )
-
-    async def _load(self, payment_task_id: str) -> WalletDisputeRecord | None:
-        return await self._load_owned(payment_task_id)
-
-    async def _persist(self, record: WalletDisputeRecord) -> WalletDisputeRecord:
-        payload = record.model_dump(mode="json")
-        await self._disputes.write_dispute(record.payment_task_id, payload)
-        stored = await self._disputes.read_dispute(record.payment_task_id)
-        if not stored:
-            raise WalletDisputeError("dispute was not persisted on the payment task")
-        loaded = WalletDisputeRecord.model_validate(stored)
-        if loaded.dispute_id != record.dispute_id or loaded.status != record.status:
-            raise WalletDisputeError("persisted dispute does not match the write")
-        return loaded
-
-    async def _suspend_all(self, entry_ids: Sequence[str], dispute_id: str) -> dict[str, str]:
-        port = self._suspension
-        if port is None:
-            return {}
-        applied: list[str] = []
-        priors: dict[str, str] = {}
-        try:
-            for entry_id in entry_ids:
-                prior = await port.suspend_entry(entry_id, dispute_id=dispute_id)
-                applied.append(entry_id)
-                if prior:
-                    priors[entry_id] = prior
-        except Exception:
-            logger.warning(
-                "wallet_dispute_suspend_failed",
-                dispute_id=dispute_id,
-                applied_entry_ids=applied,
-            )
-            await self._rollback_suspend(applied, dispute_id, priors)
-            raise
-        return priors
-
-    async def _release_all(
-        self,
-        entry_ids: Sequence[str],
-        dispute_id: str,
-        priors: dict[str, str],
-        *,
-        missing_ok: bool = False,
-    ) -> None:
-        port = self._suspension
-        if port is None:
+        if row.status is LedgerEntryStatus.SUSPENDED:
             return
-        released: list[str] = []
-        try:
-            for entry_id in entry_ids:
-                try:
-                    await port.release_entry(
-                        entry_id,
-                        dispute_id=dispute_id,
-                        prior_status=priors.get(entry_id),
-                    )
-                except Exception:
-                    if missing_ok and self._ledger is not None:
-                        row = await self._ledger.get_by_idempotency_key(entry_id)
-                        if row is not None and row.status.value != "suspended":
-                            continue
-                    raise
-                released.append(entry_id)
-        except Exception:
-            logger.warning(
-                "wallet_dispute_release_failed",
-                dispute_id=dispute_id,
-                released_entry_ids=released,
-            )
-            await self._rollback_release(released, dispute_id)
-            raise
-
-    async def _rollback_suspend(
-        self,
-        entry_ids: Sequence[str],
-        dispute_id: str,
-        priors: dict[str, str],
-    ) -> None:
-        port = self._suspension
-        if port is None:
+        if row.status.value in _TERMINAL_STATUSES:
             return
-        for entry_id in reversed(list(entry_ids)):
-            try:
-                await port.release_entry(
-                    entry_id,
-                    dispute_id=dispute_id,
-                    prior_status=priors.get(entry_id),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "wallet_dispute_suspend_rollback_failed",
-                    dispute_id=dispute_id,
-                    entry_id=entry_id,
-                    error=str(exc),
-                )
-
-    async def _rollback_release(self, entry_ids: Sequence[str], dispute_id: str) -> None:
-        port = self._suspension
-        if port is None:
-            return
-        for entry_id in reversed(list(entry_ids)):
-            try:
-                await port.suspend_entry(entry_id, dispute_id=dispute_id)
-            except Exception as exc:
-                logger.warning(
-                    "wallet_dispute_release_rollback_failed",
-                    dispute_id=dispute_id,
-                    entry_id=entry_id,
-                    error=str(exc),
-                )
-
-
-    async def _entry_is_terminal(self, entry_id: str) -> bool:
-        if self._ledger is None:
-            return False
-        row = await self._ledger.get_by_idempotency_key(entry_id)
-        if row is None:
-            return False
-        return row.status.value in {"succeeded", "failed"}
-
-    async def _repair_split(self, current: WalletDisputeRecord) -> None:
-        """Re-hang entries when Redis says open but the ledger was rolled back."""
-        if current.status != "open" or self._suspension is None:
-            return
-        if not current.ledger_suspension_applied:
-            return
-        for entry_id in current.suspended_entry_ids:
-            if self._ledger is not None:
-                row = await self._ledger.get_by_idempotency_key(entry_id)
-                if row is None or row.status.value == "suspended":
-                    continue
-                if row.status.value in {"succeeded", "failed"}:
-                    continue
-            try:
-                await self._suspension.suspend_entry(
-                    entry_id, dispute_id=current.dispute_id
-                )
-            except Exception as exc:
-                logger.warning(
-                    "wallet_dispute_split_repair_failed",
-                    dispute_id=current.dispute_id,
-                    entry_id=entry_id,
-                    error=str(exc),
-                )
-
-    async def _ensure_credits_dispute_task(self, entry_id: str) -> str | None:
-        """Create the minimum PaymentTask needed to track a credits dispute.
-
-        ADR-0017 keeps the dispute on ``PaymentTask.dispute``. Credits
-        ledger rows have no payment task, so this path creates a host
-        keyed by the ledger entry. The host id is not written onto
-        ``payment_task_id``. It is a dispute host, not a second dispute
-        table and not a balance.
-        """
-        if self._payment_tasks is None or self._ledger is None:
-            return None
-        row = await self._ledger.get_by_idempotency_key(entry_id)
-        if row is None:
-            return None
-        host_id = dispute_host_id(entry_id)
-        existing = await self._payment_tasks.get_task(host_id)
-        if existing is not None:
-            return host_id
-        from ..protocols.ap2.core import PaymentTask, PaymentTaskStatus
-
-        task = PaymentTask(
-            task_id=host_id,
-            buyer_agent="ledger-reconciliation",
-            seller_agent="ledger-reconciliation",
-            task_description="wallet dispute host for a credits ledger entry",
-            amount=row.amount,
-            currency=row.amount_unit or "credits",
-            status=PaymentTaskStatus.CREATED,
-            task_metadata={
-                "ledger_entry_id": entry_id,
-                "channel": row.channel.value,
-                "dispute_host": True,
-            },
-        )
-        await self._payment_tasks._save_task(task)
-        logger.info(
-            "wallet_dispute_credits_host_created",
-            entry_id=entry_id,
-            payment_task_id=host_id,
-        )
-        return host_id
+        row.suspend(now=datetime.now(UTC))
+        row.wallet_dispute = current.model_dump(mode="json")
+        await self._write_row(row)
 
 
 def _require_text(value: str, name: str) -> str:
@@ -817,8 +964,10 @@ __all__ = [
     "LEDGER_DISPUTE_HOST_PREFIX",
     "LEDGER_FAILURE_STATUS",
     "LEDGER_SUCCESS_STATUS",
+    "WALLET_DISPUTE_REF_KIND",
     "dispute_host_id",
     "real_payment_task_id",
+    "wallet_dispute_reference",
     "ChannelResultRecord",
     "DisputeSource",
     "LedgerEntryPaymentTasks",
