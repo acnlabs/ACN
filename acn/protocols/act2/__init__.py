@@ -3,8 +3,9 @@
 This package is ACT 2.0. It is not AP2. AP2 symbols are not renamed
 here. ACT 2.0 uses payment tokens. The agent never touches the raw
 account. L2/L3 authorization within a still-valid grant may charge
-unattended. L1 instant pay, first bind, and charges that still need
-user confirmation stay pending.
+unattended only when a signed ACN grant and a valid Alipay-side
+authorization both match. L1 instant pay, first bind, missing
+signature, and charges that still need user confirmation stay pending.
 
 Public sources for field names (not invented as IIFAA's spec):
 

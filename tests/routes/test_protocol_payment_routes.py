@@ -1,7 +1,7 @@
-"""HTTP routes for ACP, UCP, and Machine Payments Protocol.
+"""HTTP routes for ACP, UCP, ACT 2.0, and Machine Payments Protocol.
 
 Uses the same fakes as the protocol library tests. No live Stripe,
-Google Pay, or chain calls. ACP and UCP stay human-in-the-loop.
+Alipay, Google Pay, or chain calls. ACP and UCP stay human-in-the-loop.
 """
 
 from __future__ import annotations
@@ -16,10 +16,12 @@ from fastapi.testclient import TestClient
 
 from acn.api import app
 from acn.protocols.acp import AcpProtocol
+from acn.protocols.act2 import Act2Protocol
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
 from acn.protocols.machine_payments import MachinePaymentsProtocol
 from acn.protocols.ucp import UcpProtocol
 from acn.routes.dependencies import get_agent_service, verify_agent_api_key
+from acn.services.alipay_receipt import FakeAlipayChannel
 from acn.services.google_pay_receipt import (
     STATUS_SUCCEEDED,
     FakeGooglePayChannel,
@@ -85,6 +87,25 @@ def _ucp_checkout(**overrides: object) -> dict[str, object]:
                 }
             ]
         },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _act2_l2_token(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "delegation_id": "dlg_l2_ok",
+        "delegation_mode": "SPECIFIED",
+        "authorization_level": "L2",
+        "max_total_amount": "100.00",
+        "times_limit": "3",
+        "validity_start_time": "2026-12-01T00:00:00Z",
+        "validity_end_time": "2026-12-31T23:59:59Z",
+        "currency": "CNY",
+        "status": "Active",
+        "agreement_no": "agr_fake_1",
+        "agent_id": "buyer-1",
+        "ext": {"commerce": {"max_single_amount": "50.00"}},
     }
     payload.update(overrides)
     return payload
@@ -321,6 +342,70 @@ async def test_ucp_routes_keep_google_pay_human_gate(
 
 
 @pytest.mark.asyncio
+async def test_act2_settle_keeps_grant_gate(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = await _manager()
+    l2_task = await _seed_task(manager, currency="CNY")
+    l1_task = await _seed_task(manager, currency="CNY")
+    alipay = FakeAlipayChannel()
+    ledger = LedgerService(InMemoryLedgerRepository(), alipay_authority=alipay)
+    protocol = Act2Protocol(ledger=ledger, payment_tasks=manager, alipay=alipay)
+    protocol.parse = MagicMock(wraps=protocol.parse)
+    protocol.settle = AsyncMock(wraps=protocol.settle)
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.act2_protocol = protocol
+
+    parsed = client.post(
+        "/api/v1/protocols/act2/parse",
+        headers=_AUTH,
+        json={"token_payload": _act2_l2_token()},
+    )
+    assert parsed.status_code == 200
+    assert parsed.json()["authorization_level"] == "L2"
+    assert parsed.json()["payment_success"] is False
+    protocol.parse.assert_called_once()
+
+    pending_l2 = client.post(
+        "/api/v1/protocols/act2/settle",
+        headers=_AUTH,
+        json={
+            "token_payload": _act2_l2_token(),
+            "amount": "25.00",
+            "currency": "CNY",
+            "payment_task_id": l2_task.task_id,
+            "idempotency_key": "act2-route-l2",
+        },
+    )
+    assert pending_l2.status_code == 200
+    assert pending_l2.json()["verdict"] == "pending"
+    assert pending_l2.json()["reason"] == "missing_acn_grant"
+    assert pending_l2.json()["settlement_destination"] == "alipay"
+
+    pending = client.post(
+        "/api/v1/protocols/act2/settle",
+        headers=_AUTH,
+        json={
+            "token_payload": {
+                "authorization_level": "L1",
+                "payment_proof": "proof_l1",
+                "currency": "CNY",
+            },
+            "amount": "25.00",
+            "currency": "CNY",
+            "payment_task_id": l1_task.task_id,
+            "idempotency_key": "act2-route-l1",
+        },
+    )
+    assert pending.status_code == 200
+    assert pending.json()["verdict"] == "pending"
+    assert pending.json()["reason"] == "user_confirmation_required"
+    assert protocol.settle.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_mpp_parse_and_settle_call_existing_protocol(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -400,7 +485,7 @@ def test_protocol_catalog_is_readable(client: TestClient) -> None:
     listing = client.get("/api/v1/protocols", headers=_AUTH)
     assert listing.status_code == 200
     names = {item["protocol"] for item in listing.json()["protocols"]}
-    assert names == {"ACP", "UCP", "Machine Payments Protocol"}
+    assert names == {"ACP", "UCP", "ACT 2.0", "Machine Payments Protocol"}
     acp = client.get("/api/v1/protocols/acp", headers=_AUTH)
     assert acp.status_code == 200
     assert acp.json()["human_in_the_loop"] is True

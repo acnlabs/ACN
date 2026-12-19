@@ -102,6 +102,7 @@ from .protocols.a2a import (
     create_a2a_app,
 )
 from .protocols.acp import AcpProtocol
+from .protocols.act2 import Act2Protocol
 from .protocols.ap2 import (
     PaymentDiscoveryService,
     PaymentTaskManager,
@@ -111,6 +112,7 @@ from .protocols.ap2 import (
 from .protocols.machine_payments import MachinePaymentsProtocol
 from .protocols.ucp import UcpProtocol
 from .routes import (
+    act2_grants,
     agent_subnets,
     allowlist,
     analytics,
@@ -151,6 +153,7 @@ from .services import (
     SubnetService,
     TaskService,
 )
+from .services.act2_grant_service import Act2GrantService
 from .services.activity_service import ActivityService
 from .services.alipay_receipt import FakeAlipayChannel
 from .services.blob_service import build_blob_service
@@ -790,6 +793,20 @@ async def lifespan(app: FastAPI):
         ledger=app.state.ledger_service,
         payment_tasks=payment_tasks_instance,
         google_pay=_google_pay_fake,
+    )
+    # ACT unattended stays off until an owner-signed ACN grant and a
+    # matching Alipay-side authorization are both present. The grant
+    # service stores pending records; it does not enable charge by
+    # default.
+    app.state.act2_grant_service = Act2GrantService(
+        redis_client,
+        signing_secret=(settings.internal_api_token or "").strip(),
+    )
+    app.state.act2_protocol = Act2Protocol(
+        ledger=app.state.ledger_service,
+        payment_tasks=payment_tasks_instance,
+        alipay=_alipay_fake,
+        grants=app.state.act2_grant_service,
     )
     app.state.machine_payments_protocol = MachinePaymentsProtocol(
         ledger=app.state.ledger_service,
@@ -1597,6 +1614,7 @@ app.include_router(monitoring.router)
 app.include_router(analytics.router)
 app.include_router(payments.router)
 app.include_router(protocol_payments.router)
+app.include_router(act2_grants.router)
 app.include_router(tasks.router)  # Task Pool API
 app.include_router(orgs.router)  # Org Harness Kernel (ADR-0014)
 app.include_router(workspaces.router)  # Execution Workspace (Network Core)

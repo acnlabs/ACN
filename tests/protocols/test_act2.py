@@ -20,6 +20,7 @@ from acn.protocols.act2 import (
     parse_payment_token,
 )
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
+from acn.services.act2_grant_service import Act2GrantRejected, Act2GrantService
 from acn.services.alipay_receipt import (
     STATUS_TRADE_CLOSED,
     STATUS_TRADE_SUCCESS,
@@ -32,6 +33,8 @@ from tests.services._ledger_fakes import InMemoryLedgerRepository
 _NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 _AMOUNT = "25.00"
 _CURRENCY = "CNY"
+_GRANT_SECRET = "act2-grant-test-secret-must-be-32ch"
+_OWNER = "auth0|alipay-owner"
 
 
 def _l2_token(**overrides: object) -> dict[str, object]:
@@ -81,14 +84,51 @@ async def _seed_task(manager: PaymentTaskManager) -> PaymentTask:
     return task
 
 
+def _grants() -> Act2GrantService:
+    redis = fakeredis_async.FakeRedis(decode_responses=True)
+    return Act2GrantService(redis, signing_secret=_GRANT_SECRET)
+
+
+async def _signed_grant(
+    grants: Act2GrantService,
+    *,
+    agent_id: str = "buyer-1",
+    merchant_id: str = "seller-1",
+    max_amount: str = "100.00",
+    currency: str = _CURRENCY,
+) -> str:
+    pending = await grants.create_pending(
+        agent_id=agent_id,
+        merchant_id=merchant_id,
+        max_amount=max_amount,
+        currency=currency,
+        expires_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC),
+        created_by="internal",
+        now=_NOW,
+    )
+    signed = await grants.sign(
+        pending.grant_id,
+        owner_sub=_OWNER,
+        agent_owner=_OWNER,
+        now=_NOW,
+    )
+    return signed.grant_id
+
+
 def _protocol(
     *,
     alipay: FakeAlipayChannel | None,
     manager: PaymentTaskManager,
+    grants: Act2GrantService | None = None,
 ) -> tuple[Act2Protocol, LedgerService, InMemoryLedgerRepository]:
     repo = InMemoryLedgerRepository()
     ledger = LedgerService(repo, alipay_authority=alipay)
-    protocol = Act2Protocol(ledger=ledger, payment_tasks=manager, alipay=alipay)
+    protocol = Act2Protocol(
+        ledger=ledger,
+        payment_tasks=manager,
+        alipay=alipay,
+        grants=grants,
+    )
     return protocol, ledger, repo
 
 
@@ -118,7 +158,11 @@ async def test_l2_valid_grant_accepted_after_park_and_backfill() -> None:
     manager = await _manager()
     task = await _seed_task(manager)
     alipay = FakeAlipayChannel()
-    protocol, _ledger, repo = _protocol(alipay=alipay, manager=manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
 
     parsed_only = protocol.parse(_l2_token())
     stored = await manager.get_task(task.task_id)
@@ -132,6 +176,7 @@ async def test_l2_valid_grant_accepted_after_park_and_backfill() -> None:
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-l2-1",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert result.verdict == "accepted"
@@ -148,6 +193,7 @@ async def test_l2_valid_grant_accepted_after_park_and_backfill() -> None:
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-l2-1",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert replay.verdict == "accepted"
@@ -160,13 +206,18 @@ async def test_l3_valid_grant_accepted_after_park_and_backfill() -> None:
     manager = await _manager()
     task = await _seed_task(manager)
     alipay = FakeAlipayChannel()
-    protocol, _ledger, repo = _protocol(alipay=alipay, manager=manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
     result = await protocol.settle(
         token_payload=_l3_token(),
         amount=_AMOUNT,
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-l3-1",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert result.verdict == "accepted"
@@ -234,7 +285,7 @@ async def test_expired_grant_or_over_limit_rejected_ledger_not_succeeded() -> No
         idempotency_key="act2-expired-1",
         now=_NOW,
     )
-    assert expired.verdict == "failed"
+    assert expired.verdict == "pending"
     assert expired.reason == "grant_expired"
     assert expired.ledger_entry is None
     assert await repo.get_by_idempotency_key("act2-expired-1") is None
@@ -274,13 +325,18 @@ async def test_user_confirmation_still_required_stays_pending() -> None:
     manager = await _manager()
     task = await _seed_task(manager)
     alipay = FakeAlipayChannel(default_status=STATUS_WAIT_BUYER_PAY)
-    protocol, _ledger, repo = _protocol(alipay=alipay, manager=manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
     result = await protocol.settle(
         token_payload=_l2_token(),
         amount=_AMOUNT,
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-confirm-1",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert result.verdict == "pending"
@@ -323,13 +379,18 @@ async def test_receipt_amount_or_id_mismatch_rejected() -> None:
     task = await _seed_task(manager)
     alipay = FakeAlipayChannel()
     alipay.retrieve_amount_override = "9.00"
-    protocol, _ledger, repo = _protocol(alipay=alipay, manager=manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
     amount_mismatch = await protocol.settle(
         token_payload=_l2_token(),
         amount=_AMOUNT,
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-amt-mismatch",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert amount_mismatch.verdict == "failed"
@@ -340,13 +401,18 @@ async def test_receipt_amount_or_id_mismatch_rejected() -> None:
 
     alipay_id = FakeAlipayChannel()
     alipay_id.retrieve_trade_no_override = "2026othertrade"
-    protocol_id, _ledger_id, repo_id = _protocol(alipay=alipay_id, manager=manager)
+    grants_id = _grants()
+    grant_id_2 = await _signed_grant(grants_id)
+    protocol_id, _ledger_id, repo_id = _protocol(
+        alipay=alipay_id, manager=manager, grants=grants_id
+    )
     id_mismatch = await protocol_id.settle(
         token_payload=_l2_token(delegation_id="dlg_l2_id"),
         amount=_AMOUNT,
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-id-mismatch",
+        unattended_grant_id=grant_id_2,
         now=_NOW,
     )
     assert id_mismatch.verdict == "failed"
@@ -360,7 +426,11 @@ async def test_payload_success_flag_cannot_override_alipay_authority() -> None:
     manager = await _manager()
     task = await _seed_task(manager)
     alipay = FakeAlipayChannel(default_status=STATUS_TRADE_CLOSED)
-    protocol, _ledger, _repo = _protocol(alipay=alipay, manager=manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, _repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
     result = await protocol.settle(
         token_payload=_l2_token(success=True, status="Active"),
         amount=_AMOUNT,
@@ -368,6 +438,7 @@ async def test_payload_success_flag_cannot_override_alipay_authority() -> None:
         payment_task_id=task.task_id,
         idempotency_key="act2-claim-1",
         claimed_success=True,
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert result.verdict == "failed"
@@ -408,13 +479,18 @@ async def test_failed_retry_replays_terminal_result_without_pending() -> None:
     manager = await _manager()
     task = await _seed_task(manager)
     alipay = FakeAlipayChannel(default_status=STATUS_TRADE_CLOSED)
-    protocol, _ledger, repo = _protocol(alipay=alipay, manager=manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
     first = await protocol.settle(
         token_payload=_l2_token(),
         amount=_AMOUNT,
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-fail-retry",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert first.verdict == "failed"
@@ -425,6 +501,7 @@ async def test_failed_retry_replays_terminal_result_without_pending() -> None:
         currency=_CURRENCY,
         payment_task_id=task.task_id,
         idempotency_key="act2-fail-retry",
+        unattended_grant_id=grant_id,
         now=_NOW,
     )
     assert replay.verdict == "failed"
@@ -436,3 +513,230 @@ async def test_failed_retry_replays_terminal_result_without_pending() -> None:
     row = await repo.get_by_idempotency_key("act2-fail-retry")
     assert row is not None
     assert row.status is LedgerEntryStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_unsigned_grant_cannot_unattended_deduct() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    pending = await grants.create_pending(
+        agent_id="buyer-1",
+        merchant_id="seller-1",
+        max_amount="100.00",
+        currency=_CURRENCY,
+        expires_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC),
+        created_by="internal",
+        now=_NOW,
+    )
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+    result = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-unsigned-1",
+        unattended_grant_id=pending.grant_id,
+        now=_NOW,
+    )
+    assert result.verdict == "pending"
+    assert result.reason == "unsigned_acn_grant"
+    assert result.ledger_entry is None
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_signed_grant_without_alipay_auth_stays_pending() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+    result = await protocol.settle(
+        token_payload={
+            "authorization_level": "L2",
+            "delegation_mode": "SPECIFIED",
+            "currency": "CNY",
+            "agent_id": "buyer-1",
+        },
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-no-alipay-auth",
+        unattended_grant_id=grant_id,
+        now=_NOW,
+    )
+    assert result.verdict == "pending"
+    assert result.reason == "missing_delegation_id"
+    assert result.ledger_entry is None
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_alipay_auth_without_acn_grant_stays_pending() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+    result = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-no-acn-grant",
+        now=_NOW,
+    )
+    assert result.verdict == "pending"
+    assert result.reason == "missing_acn_grant"
+    assert result.ledger_entry is None
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_default_unattended_stays_off_without_grant_service() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    protocol, _ledger, repo = _protocol(alipay=alipay, manager=manager)
+    result = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-default-off",
+        now=_NOW,
+    )
+    assert result.verdict == "pending"
+    assert result.reason == "missing_acn_grant"
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_grant_scope_amount_merchant_agent_mismatch_stays_pending() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+
+    wrong_agent = await _signed_grant(grants, agent_id="buyer-other")
+    agent_mismatch = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-agent-mismatch",
+        unattended_grant_id=wrong_agent,
+        now=_NOW,
+    )
+    assert agent_mismatch.verdict == "pending"
+    assert agent_mismatch.reason == "acn_grant_agent_mismatch"
+
+    wrong_merchant = await _signed_grant(grants, merchant_id="seller-other")
+    merchant_mismatch = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-merchant-mismatch",
+        unattended_grant_id=wrong_merchant,
+        now=_NOW,
+    )
+    assert merchant_mismatch.verdict == "pending"
+    assert merchant_mismatch.reason == "acn_grant_merchant_mismatch"
+
+    low_ceiling = await _signed_grant(grants, max_amount="10.00")
+    amount_mismatch = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-grant-amt-mismatch",
+        unattended_grant_id=low_ceiling,
+        now=_NOW,
+    )
+    assert amount_mismatch.verdict == "pending"
+    assert amount_mismatch.reason == "acn_grant_amount_mismatch"
+
+    with pytest.raises(Act2GrantRejected, match="wrong_scope"):
+        await grants.create_pending(
+            agent_id="buyer-1",
+            merchant_id="seller-1",
+            max_amount="100.00",
+            currency=_CURRENCY,
+            expires_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC),
+            created_by="internal",
+            scope="wallet.transfer",
+            now=_NOW,
+        )
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_or_revoked_acn_grant_stays_pending() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+
+    expired_pending = await grants.create_pending(
+        agent_id="buyer-1",
+        merchant_id="seller-1",
+        max_amount="100.00",
+        currency=_CURRENCY,
+        expires_at=datetime(2026, 12, 19, 12, 2, tzinfo=UTC),
+        created_by="internal",
+        now=_NOW,
+    )
+    expired_signed = await grants.sign(
+        expired_pending.grant_id,
+        owner_sub=_OWNER,
+        agent_owner=_OWNER,
+        now=_NOW,
+    )
+    expired = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-acn-expired",
+        unattended_grant_id=expired_signed.grant_id,
+        now=datetime(2026, 12, 19, 12, 3, tzinfo=UTC),
+    )
+    assert expired.verdict == "pending"
+    assert expired.reason == "acn_grant_expired"
+
+    grant_id = await _signed_grant(grants)
+    await grants.revoke(grant_id, revoked_by=_OWNER, now=_NOW)
+    revoked = await protocol.settle(
+        token_payload=_l2_token(),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-acn-revoked",
+        unattended_grant_id=grant_id,
+        now=_NOW,
+    )
+    assert revoked.verdict == "pending"
+    assert revoked.reason == "acn_grant_revoked"
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
