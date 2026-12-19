@@ -1,10 +1,11 @@
 # ADR-0017: ACN 钱包总账中枢与多通道绑定 (ACN Wallet Ledger Hub and Multi-Channel Binding)
 
-**Status:** Proposed（初稿，未提交）
+**Status:** Formal
 **Date:** 2026-12-18
+**Revised:** 2026-12-19。Neil 批准争议改挂 Ledger Entry，迁移一次切换，本 ADR 从 Proposed 推进到 Formal。
 **Deciders:** Neil
-**Supersedes:** 尚未生效。本 ADR 一旦接受，只逐条替换 ADR-0009 的 Decision 1、3、4、5，以及 ADR-0010 的 Decision 5，并只改这些被点名 Decision 的状态，不整份撤掉。仍然有效：ADR-0009 的 Decision 2（可靠性来自对账，不来自 push；丢通知只影响延迟，不影响正确性）；ADR-0010 除 Decision 5 以外的托管条款——Decision 1 托管窗口（按单，仅急性 paid→fulfilled-and-accepted）、Decision 2 普遍托管（全体卖家，无即时结算档）、Decision 3 释放条件（托管释放 / 退款触发）、Decision 4 仲裁（争议走仲裁网络）。本次只新建本文件，不改那两份原文，审计链保留。将来接受时也只改被点名的那些 Decision 的状态。
-**Related:** [ADR-0009](0009-agentplanet-commerce-layered-architecture.md)、[ADR-0010](0010-marketplace-buyer-protection-escrow.md)（原文未改，审计链保留；在本 ADR 被接受之前，它们仍保持各自文件里写下的状态。接受后只逐条替换 ADR-0009 Decision 1、3、4、5 与 ADR-0010 Decision 5，不整份撤掉；ADR-0009 Decision 2 与 ADR-0010 Decision 1–4 仍然有效）
+**Supersedes:** 本 ADR 已是 Formal。对 ADR-0009 的 Decision 1、3、4、5，以及 ADR-0010 的 Decision 5 的逐条替换仍未写入那两份原文。替换时只改这些被点名 Decision 的状态，不整份撤掉。仍然有效：ADR-0009 的 Decision 2（可靠性来自对账，不来自 push；丢通知只影响延迟，不影响正确性）；ADR-0010 除 Decision 5 以外的托管条款——Decision 1 托管窗口（按单，仅急性 paid→fulfilled-and-accepted）、Decision 2 普遍托管（全体卖家，无即时结算档）、Decision 3 释放条件（托管释放 / 退款触发）、Decision 4 仲裁（争议走仲裁网络）。本次只改本文件，不改那两份原文，审计链保留。将来写入那两份文件时，也只改被点名的那些 Decision 的状态。
+**Related:** [ADR-0009](0009-agentplanet-commerce-layered-architecture.md)、[ADR-0010](0010-marketplace-buyer-protection-escrow.md)（原文未改，审计链保留；它们仍保持各自文件里写下的状态。逐条替换 ADR-0009 Decision 1、3、4、5 与 ADR-0010 Decision 5 仍未写入那两份原文，不整份撤掉；ADR-0009 Decision 2 与 ADR-0010 Decision 1–4 仍然有效）
 
 编号取 0017：`0011-seller-staking-deposit-graduated-reputation.md`（ADR-0011: Seller Staking, Deposit & Graduated Reputation）已经占用 0011，0012–0016 也已有文件。本文件不覆盖其中任何一份。
 
@@ -18,7 +19,7 @@ ADR-0009 的金额模型是：Decision 1 把 backend store + wallet 定为唯一
 
 Neil 的定案要求 ACN 持有一本总账，按绑定通道登记发生额；这与「金额真相只在 backend」相对。本 ADR 自己的通道分工：ACN 钱包的绑定通道（backend 积分、链上、Stripe、PayPal 等）是平级的，不按人类或 Agent 分流。每个通道的用途由绑定方决定。backend 积分通道的充值换积分逻辑属于 backend 或第三方平台，不在 ACN 内。Agent 可以直接用 ACN 上绑定的 Stripe、PayPal、链上通道进行业务支付，钱不经平台。ACN 总账对所有通道一视同仁，只记发生额。ACN 只记账、发指令，不持币、不碰款。
 
-本文件记录这组定案。它还没有被接受，所以 ADR-0009 与 ADR-0010 的原文、状态和 Decision 编号都还在原处。不要把那两份文件读成已经被本 ADR 改过。逐条替换 ADR-0009 的 Decision 1、3、4、5 以及 ADR-0010 的 Decision 5，要等本 ADR 接受之后另做；那一步不在本次范围内。接受时只改这些被点名 Decision 的状态，不整份撤掉。仍然有效：ADR-0009 的 Decision 2（可靠性来自对账，不来自 push；丢通知只影响延迟，不影响正确性）；ADR-0010 的 Decision 1 托管窗口、Decision 2 普遍托管、Decision 3 释放条件、Decision 4 仲裁。两份原文本次仍不修改，审计链保留。
+本文件记录这组定案，状态为 Formal。ADR-0009 与 ADR-0010 的原文、状态和 Decision 编号仍在原处。不要把那两份文件读成已经被本 ADR 改过。逐条替换 ADR-0009 的 Decision 1、3、4、5 以及 ADR-0010 的 Decision 5，仍要另做；那一步不在本次范围内。替换时只改这些被点名 Decision 的状态，不整份撤掉。仍然有效：ADR-0009 的 Decision 2（可靠性来自对账，不来自 push；丢通知只影响延迟，不影响正确性）；ADR-0010 的 Decision 1 托管窗口、Decision 2 普遍托管、Decision 3 释放条件、Decision 4 仲裁。两份原文本次仍不修改，审计链保留。
 
 ---
 
@@ -58,13 +59,15 @@ Neil 的定案要求 ACN 持有一本总账，按绑定通道登记发生额；�
 
 15. **ACN 业务流水与各通道真账做定期核对。** 周期按通道分开写占位，具体周期还没有填。与协议模型「底层实户」一节（`docs/escrow-protocol-model.md`）的对账规则对齐：官方积分、链下子账户、链上合约各自对账，账本是对照的那一边。backend 积分通道对官方积分，Stripe 与 PayPal 对链下子账户，链上通道对链上合约；这三档的具体周期都还没有填。对齐关系只写在本 ADR。
 
-16. **钱包层补一条争议路径。** 支付任务已有 dispute 字段（AP2 PaymentTask）。路径是：发起争议、把相关分录挂起、按通道结果解冻。挂起不是成功，也不是失败。钱包层只挂起分录并等待通道结果，不新造一套仲裁去替换 ADR-0010 仍然有效的仲裁条款。任务托管的仲裁仍按 ADR-0010 中未被本 ADR 逐条替换的条款。
+16. **钱包层补一条争议路径，争议主人是 Ledger Entry。** 路径是：按分录发起争议、把该分录挂起、按通道结果解冻。争议正文记在该分录上，以分录 id 为键，落在 `ledger_entries.wallet_dispute`。不新建争议表。AP2 PaymentTask 若存在，只保留指向该分录争议的引用，不保存争议正文。没有真实支付任务的分录同样在该分录上开口，不为争议另建宿主支付任务。挂起记在分录状态上，不是成功，也不是失败。支付任务的 status 不因钱包争议变成 suspended。钱包层只挂起分录并等待通道结果，不新造一套仲裁去替换 ADR-0010 仍然有效的仲裁条款。任务托管的仲裁仍按 ADR-0010 中未被本 ADR 逐条替换的条款。ACN 仍不持币、不碰款。
+
+17. **争议改挂分录一次切换。** 迁移一次做完，不走双写，不走双读。前提是 ACN 没有正式用户，尚未上线，没有在途数据。顺序是：先加列，再复制已有争议，抽查通过后才切换读取和写入，最后清除宿主机制。支付任务当场只留引用。
 
 ---
 
 ## Consequences
 
-Decision 14、15、16：通道账户引用落登记表，每条绑定记通道类型、账户标识、agent_id，这是登记不是余额，ACN 仍不持币、不碰款。对账按通道分开占位，具体周期还没有填，与协议模型「底层实户」一节对齐：官方积分、链下子账户、链上合约各自对账，账本是对照的那一边。钱包层的争议路径只把相关分录挂起并等待通道结果，挂起不是成功也不是失败；任务托管的仲裁仍按 ADR-0010 中未被本 ADR 逐条替换的条款。
+Decision 14、15、16：通道账户引用落登记表，每条绑定记通道类型、账户标识、agent_id，这是登记不是余额，ACN 仍不持币、不碰款。对账按通道分开占位，具体周期还没有填，与协议模型「底层实户」一节对齐：官方积分、链下子账户、链上合约各自对账，账本是对照的那一边。钱包层的争议正文在分录上，支付任务只留引用，不新建争议表。争议路径只把该分录挂起并等待通道结果，挂起不是成功也不是失败；任务托管的仲裁仍按 ADR-0010 中未被本 ADR 逐条替换的条款。争议改挂分录一次切换，不走双写。
 
 ### Positive
 
@@ -75,7 +78,7 @@ Decision 14、15、16：通道账户引用落登记表，每条绑定记通道�
 
 ### Negative / costs
 
-- 接受本 ADR 之后，只改被点名 Decision 的状态：ADR-0009 的 Decision 1、3、4、5，以及 ADR-0010 的 Decision 5。不整份撤掉。仍然有效：ADR-0009 Decision 2（可靠性来自对账，不来自 push；丢通知只影响延迟，不影响正确性）；ADR-0010 Decision 1 托管窗口（按单，仅急性 paid→fulfilled-and-accepted）、Decision 2 普遍托管（全体卖家，无即时结算档）、Decision 3 释放条件（托管释放 / 退款触发）、Decision 4 仲裁（争议走仲裁网络）。这一步还没做。两份原文本次仍不修改，审计链保留。将来接受时也只改被点名的那些 Decision 的状态。
+- 接受本 ADR 之后，只改被点名 Decision 的状态：ADR-0009 的 Decision 1、3、4、5，以及 ADR-0010 的 Decision 5。不整份撤掉。仍然有效：ADR-0009 Decision 2（可靠性来自对账，不来自 push；丢通知只影响延迟，不影响正确性）；ADR-0010 Decision 1 托管窗口（按单，仅急性 paid→fulfilled-and-accepted）、Decision 2 普遍托管（全体卖家，无即时结算档）、Decision 3 释放条件（托管释放 / 退款触发）、Decision 4 仲裁（争议走仲裁网络）。这一步还没做。两份原文本次仍不修改，审计链保留。将来写入那两份文件时，也只改被点名的那些 Decision 的状态。
 - 要在设置了 `DATABASE_URL` 的 PostgreSQL 上新增总账表（例如 `ledger_entries`）。新建 SQLAlchemy repository；若要和任务结算写在同一事务里，再接入现有 Unit of Work。
 - Agent 入网时要自动开通并绑定默认的 backend 积分通道，再按该通道的调用结果回写发生额。充值换积分逻辑属于 backend 或第三方平台，不在 ACN 内。
 
@@ -83,6 +86,6 @@ Decision 14、15、16：通道账户引用落登记表，每条绑定记通道�
 
 本次明确不做：
 
-- 不改 ADR-0009、ADR-0010 或任何已有文件的原文。那两份留作审计链。将来接受时也只改被点名的那些 Decision 的状态，不整份撤掉。
+- 不改 ADR-0009、ADR-0010 的原文。那两份留作审计链。将来写入那两份文件时，也只改被点名的那些 Decision 的状态，不整份撤掉。
 - 不提交（无 git commit），也不把本文件加入暂存区（无 git add）。
 - 不实现代码：不建表、不改 `wallet_client`、不改 escrow HTTP 客户端、不改入网流程。
