@@ -144,21 +144,24 @@ class MachinePaymentsProtocol:
         challenge = next(
             item for item in challenges if item.challenge_id == credential.challenge_id
         )
+        if not (challenge.expires or "").strip():
+            raise MachinePaymentRejected("missing_expires")
         if challenge_is_expired(challenge, now=moment):
             raise MachinePaymentRejected("challenge_expired")
         echoed_expires = str(credential.echoed_challenge.get("expires") or "").strip()
-        if echoed_expires:
-            echoed_challenge = MachinePaymentChallenge(
-                challenge_id=challenge.challenge_id,
-                realm=challenge.realm,
-                method=challenge.method,
-                intent=challenge.intent,
-                request_b64=challenge.request_b64,
-                request=challenge.request,
-                expires=echoed_expires,
-            )
-            if challenge_is_expired(echoed_challenge, now=moment):
-                raise MachinePaymentRejected("challenge_expired")
+        if not echoed_expires:
+            raise MachinePaymentRejected("missing_expires")
+        echoed_challenge = MachinePaymentChallenge(
+            challenge_id=challenge.challenge_id,
+            realm=challenge.realm,
+            method=challenge.method,
+            intent=challenge.intent,
+            request_b64=challenge.request_b64,
+            request=challenge.request,
+            expires=echoed_expires,
+        )
+        if challenge_is_expired(echoed_challenge, now=moment):
+            raise MachinePaymentRejected("challenge_expired")
         key = (idempotency_key or challenge.challenge_id).strip()
         if not key:
             raise MachinePaymentRejected("missing_idempotency_key")

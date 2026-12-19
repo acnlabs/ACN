@@ -80,12 +80,23 @@ def require_task_write_auth():
     ) -> dict:
         s = settings
 
-        # Dev mode: accept anything — but if the bearer is an actual agent
-        # API key, still resolve it to the agent's identity. Otherwise
-        # downstream ACLs that key on agent UUID (subnet membership, task
-        # ownership, ...) will trivially fail with "Bearer acn_…" being
-        # treated as the agent id.
+        # Dev mode: resolve ``acn_*`` API keys, otherwise require a
+        # validated local human JWT. Raw Bearer strings are not ``sub``.
         if s.dev_mode:
+            if (
+                x_internal_token
+                and s.internal_api_token
+                and secrets.compare_digest(x_internal_token, s.internal_api_token)
+            ):
+                creator_id = request.headers.get("x-creator-id")
+                request.state.rate_limit_key = (
+                    f"internal:{creator_id}" if creator_id else "internal:backend"
+                )
+                return {
+                    "sub": "backend@internal",
+                    "type": "internal",
+                    "permissions": ["acn:read", "acn:write", "acn:admin"],
+                }
             if credentials and credentials.credentials.startswith("acn_"):
                 agent = await agent_service.get_agent_by_api_key(credentials.credentials)
                 if agent:
@@ -96,9 +107,14 @@ def require_task_write_auth():
                         "agent_name": agent.name,
                         "permissions": ["acn:read", "acn:write", "acn:admin"],
                     }
-            sub = credentials.credentials if credentials else "dev@clients"
-            request.state.rate_limit_key = f"dev:{sub}"
-            return {"sub": sub, "type": "dev", "permissions": ["acn:read", "acn:write", "acn:admin"]}
+                raise ACNHTTPError(
+                    ErrorCode.AUTHENTICATION_REQUIRED,
+                    401,
+                    details={"reason": "invalid_agent_api_key"},
+                )
+            payload = await verify_token(request, credentials)
+            request.state.rate_limit_key = f"jwt:{payload.get('sub', 'unknown')}"
+            return {**payload, "type": payload.get("type", "user")}
 
         # 1. Internal token: trusted backend service call. Use constant-time
         # comparison to avoid timing-side-channel leaks of token contents.

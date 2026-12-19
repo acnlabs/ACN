@@ -231,6 +231,22 @@ def _mismatch_reason(
     return None
 
 
+class UnavailableGooglePayChannel:
+    """Fail-closed Google Pay port used when no live channel authority is wired.
+
+    A caller-supplied payment id cannot mint a success receipt. Tests
+    inject ``FakeGooglePayChannel`` locally; the running app must not.
+    """
+
+    async def retrieve_receipt(self, payment_id: str) -> GooglePayReceipt | None:
+        del payment_id
+        return None
+
+    async def retrieve_refund(self, refund_id: str) -> GooglePayReceipt | None:
+        del refund_id
+        return None
+
+
 class FakeGooglePayChannel:
     """In-memory Google Pay receipts. Does not call Google Pay."""
 

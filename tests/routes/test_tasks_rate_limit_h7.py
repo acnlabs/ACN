@@ -168,10 +168,12 @@ class TestRateLimitKeyAssignment:
         return svc
 
     @pytest.mark.asyncio
-    async def test_dev_mode_sets_dev_prefixed_key(self, stub_request) -> None:
+    async def test_dev_mode_sets_jwt_prefixed_key(self, stub_request) -> None:
+        from acn.auth.middleware import mint_dev_human_jwt
         from acn.routes import tasks as tasks_module
 
-        creds = SimpleNamespace(scheme="Bearer", credentials="anything")
+        token = mint_dev_human_jwt("dev-writer")
+        creds = SimpleNamespace(scheme="Bearer", credentials=token)
         with patch.object(tasks_module.settings, "dev_mode", True):
             req = stub_request()
             checker = require_task_write_auth()
@@ -182,8 +184,9 @@ class TestRateLimitKeyAssignment:
                 x_internal_token=None,
                 agent_service=MagicMock(),
             )
-        assert payload["type"] == "dev"
-        assert req.state.rate_limit_key == "dev:anything"
+        assert payload["type"] == "user"
+        assert payload["sub"] == "dev-writer"
+        assert req.state.rate_limit_key == "jwt:dev-writer"
 
     @pytest.mark.asyncio
     async def test_internal_token_buckets_by_creator(

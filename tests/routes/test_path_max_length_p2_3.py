@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from acn.auth.middleware import mint_dev_human_jwt
 from acn.routes import registry as registry_routes
 from acn.routes import subnets as subnets_routes
 from acn.routes import tasks as tasks_routes
@@ -122,7 +123,11 @@ def test_agent_id_oversize_on_subnet_internal_route_is_422(client: TestClient):
     """Internal subnet membership routes also enforce the cap."""
     slug = "valid"
     oversize_agent = "a" * (MAX_AGENT_ID_LEN + 1)
-    resp = client.post(f"/api/v1/subnets/{slug}/members/{oversize_agent}")
+    token = mint_dev_human_jwt("path-admin")
+    resp = client.post(
+        f"/api/v1/subnets/{slug}/members/{oversize_agent}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
     assert resp.status_code == 422
 
 
@@ -148,8 +153,10 @@ def test_participation_id_oversize_is_422(client: TestClient):
     must still 422 — both segments are independently validated."""
     valid_task = "t" * MAX_TASK_ID_LEN
     oversize_pid = "p" * (MAX_PARTICIPATION_ID_LEN + 1)
+    token = mint_dev_human_jwt("path-writer")
     resp = client.post(
-        f"/api/v1/tasks/{valid_task}/participations/{oversize_pid}/cancel"
+        f"/api/v1/tasks/{valid_task}/participations/{oversize_pid}/cancel",
+        headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 422
 

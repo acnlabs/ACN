@@ -31,6 +31,7 @@ from acn.services.stripe_receipt import FakeStripeAuthority
 from tests.services._ledger_fakes import InMemoryLedgerRepository
 
 _NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+_EXPIRES = "2026-12-19T13:00:00Z"
 _TX = "0xfakehashok"
 _RECIPIENT = "0xrecipienttest"
 _SPT = "spt_agent_token"
@@ -67,7 +68,7 @@ def _challenge_header(
     challenge_id: str,
     method: str,
     request: dict[str, object],
-    expires: str | None = None,
+    expires: str | None = _EXPIRES,
     opaque: str | None = None,
     digest: str | None = None,
 ) -> str:
@@ -92,7 +93,7 @@ def _credential_header(
     payload: dict[str, object],
     realm: str = "merchant.test",
     intent: str = "charge",
-    expires: str | None = None,
+    expires: str | None = _EXPIRES,
     opaque: str | None = None,
     digest: str | None = None,
     request_b64: str | None = None,
@@ -178,6 +179,20 @@ def test_402_challenge_parsed_and_non_402_rejected() -> None:
         parse_http_402_challenge(status_code=200, headers=headers)
     with pytest.raises(MachinePaymentRejected, match="not_http_402"):
         parse_http_402_challenge(status_code=401, headers=headers)
+
+
+def test_402_without_expires_is_rejected() -> None:
+    request = _stripe_request()
+    headers = {
+        "WWW-Authenticate": _challenge_header(
+            challenge_id="ch_no_expires",
+            method="stripe",
+            request=request,
+            expires=None,
+        )
+    }
+    with pytest.raises(MachinePaymentRejected, match="missing_expires"):
+        parse_http_402_challenge(status_code=402, headers=headers)
 
 
 def test_unknown_scheme_and_unusable_method_fail_closed() -> None:
@@ -634,6 +649,44 @@ async def test_expired_challenge_cannot_settle() -> None:
     assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
     assert stripe.charge_count == 0
     assert await repo.get_by_idempotency_key("mpp-expired-1") is None
+
+
+@pytest.mark.asyncio
+async def test_missing_expires_cannot_settle() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    protocol, _ledger, repo = _protocol(stripe=stripe, manager=manager)
+    request = _stripe_request()
+    with pytest.raises(MachinePaymentRejected, match="missing_expires"):
+        await protocol.settle(
+            status_code=402,
+            challenge_headers={
+                "WWW-Authenticate": _challenge_header(
+                    challenge_id="ch_spt_no_expires",
+                    method="stripe",
+                    request=request,
+                    expires=None,
+                )
+            },
+            credential_headers={
+                "Authorization": _credential_header(
+                    challenge_id="ch_spt_no_expires",
+                    method="stripe",
+                    request=request,
+                    payload={"spt": _SPT},
+                    expires=None,
+                )
+            },
+            payment_task_id=task.task_id,
+            idempotency_key="mpp-no-expires-1",
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stripe.charge_count == 0
+    assert await repo.get_by_idempotency_key("mpp-no-expires-1") is None
 
 
 def test_credential_must_echo_challenge_parameters() -> None:
