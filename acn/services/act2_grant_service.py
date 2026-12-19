@@ -24,6 +24,7 @@ from uuid import uuid4
 
 import redis.asyncio as redis  # type: ignore[import-untyped]
 import structlog
+from redis.exceptions import WatchError
 
 from acn.core.entities.ledger_entry import normalize_amount
 
@@ -402,19 +403,40 @@ class Act2GrantService:
         token = delegation_id.strip()
         if not token:
             return
-        spent, count = await self.delegation_usage(token)
         try:
             added = Decimal(normalize_amount(amount))
-            total = Decimal(normalize_amount(spent)) + added
-            new_spent = normalize_amount(format(total, "f"))
         except (InvalidOperation, ValueError):
             return
         key = _usage_key(token)
-        await self._redis.hset(
-            key, mapping={"spent": new_spent, "count": str(count + 1)}
-        )
         ttl = MAX_TTL_SECONDS + int(_INSPECT_GRACE.total_seconds())
-        await self._redis.expire(key, ttl)
+        while True:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.hgetall(key)
+                    spent_raw = raw.get("spent") if isinstance(raw, dict) else None
+                    count_raw = raw.get("count") if isinstance(raw, dict) else None
+                    try:
+                        spent = Decimal(normalize_amount(str(spent_raw or "0")))
+                    except ValueError:
+                        spent = Decimal("0")
+                    try:
+                        count = int(str(count_raw or "0"))
+                    except (TypeError, ValueError):
+                        count = 0
+                    if count < 0:
+                        count = 0
+                    new_spent = normalize_amount(format(spent + added, "f"))
+                    pipe.multi()
+                    pipe.hset(
+                        key,
+                        mapping={"spent": new_spent, "count": str(count + 1)},
+                    )
+                    pipe.expire(key, ttl)
+                    await pipe.execute()
+                    return
+                except WatchError:
+                    continue
 
     def _hmac(self, payload: str) -> str:
         return hmac.new(self._secret, payload.encode(), hashlib.sha256).hexdigest()

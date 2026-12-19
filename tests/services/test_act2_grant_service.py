@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -257,3 +258,15 @@ def test_grant_hmac_secret_does_not_reuse_internal_token() -> None:
     )
     assert local != "valid-token-that-is-32-chars-long-or-more"
     assert len(local) >= 32
+
+
+@pytest.mark.asyncio
+async def test_concurrent_delegation_usage_increments_are_not_lost(
+    grants: Act2GrantService,
+) -> None:
+    await asyncio.gather(
+        *[grants.record_delegation_usage("dlg-concurrent", "1.00") for _ in range(20)]
+    )
+    spent, count = await grants.delegation_usage("dlg-concurrent")
+    assert count == 20
+    assert spent == "20.00"
