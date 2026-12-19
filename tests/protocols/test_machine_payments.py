@@ -24,6 +24,7 @@ from acn.protocols.machine_payments import (
     MachinePaymentsProtocol,
     parse_http_402_challenge,
 )
+from acn.protocols.machine_payments.handshake import parse_payment_credential
 from acn.services.ledger_service import LedgerService
 from acn.services.on_chain_receipt import FakeOnChainNode, OnChainReceipt
 from acn.services.stripe_receipt import FakeStripeAuthority
@@ -66,11 +67,21 @@ def _challenge_header(
     challenge_id: str,
     method: str,
     request: dict[str, object],
+    expires: str | None = None,
+    opaque: str | None = None,
+    digest: str | None = None,
 ) -> str:
-    return (
+    header = (
         f'Payment id="{challenge_id}", realm="merchant.test", '
         f'method="{method}", intent="charge", request="{_b64url(request)}"'
     )
+    if expires:
+        header += f', expires="{expires}"'
+    if opaque:
+        header += f', opaque="{opaque}"'
+    if digest:
+        header += f', digest="{digest}"'
+    return header
 
 
 def _credential_header(
@@ -79,15 +90,28 @@ def _credential_header(
     method: str,
     request: dict[str, object],
     payload: dict[str, object],
+    realm: str = "merchant.test",
+    intent: str = "charge",
+    expires: str | None = None,
+    opaque: str | None = None,
+    digest: str | None = None,
+    request_b64: str | None = None,
 ) -> str:
+    challenge: dict[str, object] = {
+        "id": challenge_id,
+        "realm": realm,
+        "method": method,
+        "intent": intent,
+        "request": request_b64 or _b64url(request),
+    }
+    if expires:
+        challenge["expires"] = expires
+    if opaque:
+        challenge["opaque"] = opaque
+    if digest:
+        challenge["digest"] = digest
     body = {
-        "challenge": {
-            "id": challenge_id,
-            "realm": "merchant.test",
-            "method": method,
-            "intent": "charge",
-            "request": _b64url(request),
-        },
+        "challenge": challenge,
         "payload": payload,
         "source": "did:pkh:eip155:1:0xabc",
     }
@@ -571,3 +595,149 @@ async def test_challenge_amount_must_match_the_payment_task() -> None:
     assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
     assert stripe.charge_count == 0
     assert await repo.get_by_idempotency_key("mpp-eur-1") is None
+
+
+@pytest.mark.asyncio
+async def test_expired_challenge_cannot_settle() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    protocol, _ledger, repo = _protocol(stripe=stripe, manager=manager)
+    request = _stripe_request()
+    expires = "2026-12-19T11:00:00Z"
+    with pytest.raises(MachinePaymentRejected, match="challenge_expired"):
+        await protocol.settle(
+            status_code=402,
+            challenge_headers={
+                "WWW-Authenticate": _challenge_header(
+                    challenge_id="ch_spt_expired",
+                    method="stripe",
+                    request=request,
+                    expires=expires,
+                )
+            },
+            credential_headers={
+                "Authorization": _credential_header(
+                    challenge_id="ch_spt_expired",
+                    method="stripe",
+                    request=request,
+                    payload={"spt": _SPT},
+                    expires=expires,
+                )
+            },
+            payment_task_id=task.task_id,
+            idempotency_key="mpp-expired-1",
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stripe.charge_count == 0
+    assert await repo.get_by_idempotency_key("mpp-expired-1") is None
+
+
+def test_credential_must_echo_challenge_parameters() -> None:
+    request = _stripe_request()
+    headers = {
+        "WWW-Authenticate": _challenge_header(
+            challenge_id="ch_bind",
+            method="stripe",
+            request=request,
+            expires="2026-12-19T13:00:00Z",
+            opaque="b3BhcXVl",
+            digest="sha-256=:abc:",
+        )
+    }
+    challenges = parse_http_402_challenge(status_code=402, headers=headers)
+    with pytest.raises(MachinePaymentRejected, match="request_mismatch"):
+        parse_payment_credential(
+            headers={
+                "Authorization": _credential_header(
+                    challenge_id="ch_bind",
+                    method="stripe",
+                    request=request,
+                    payload={"spt": _SPT},
+                    expires="2026-12-19T13:00:00Z",
+                    opaque="b3BhcXVl",
+                    digest="sha-256=:abc:",
+                    request_b64=_b64url({"amount": "1", "currency": "usd"}),
+                )
+            },
+            challenges=challenges,
+        )
+    with pytest.raises(MachinePaymentRejected, match="realm_mismatch"):
+        parse_payment_credential(
+            headers={
+                "Authorization": _credential_header(
+                    challenge_id="ch_bind",
+                    method="stripe",
+                    request=request,
+                    payload={"spt": _SPT},
+                    realm="other.test",
+                    expires="2026-12-19T13:00:00Z",
+                    opaque="b3BhcXVl",
+                    digest="sha-256=:abc:",
+                )
+            },
+            challenges=challenges,
+        )
+    with pytest.raises(MachinePaymentRejected, match="intent_mismatch"):
+        parse_payment_credential(
+            headers={
+                "Authorization": _credential_header(
+                    challenge_id="ch_bind",
+                    method="stripe",
+                    request=request,
+                    payload={"spt": _SPT},
+                    intent="session",
+                    expires="2026-12-19T13:00:00Z",
+                    opaque="b3BhcXVl",
+                    digest="sha-256=:abc:",
+                )
+            },
+            challenges=challenges,
+        )
+
+
+@pytest.mark.asyncio
+async def test_unavailable_stripe_cannot_record_spt_success() -> None:
+    from acn.services.stripe_receipt import UnavailableStripeAuthority
+
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = UnavailableStripeAuthority()
+    repo = InMemoryLedgerRepository()
+    ledger = LedgerService(repo, stripe_authority=stripe)
+    protocol = MachinePaymentsProtocol(
+        ledger=ledger,
+        payment_tasks=manager,
+        stripe_authority=stripe,
+    )
+    request = _stripe_request()
+    with pytest.raises(MachinePaymentRejected, match="stripe_authority_unavailable"):
+        await protocol.settle(
+            status_code=402,
+            challenge_headers={
+                "WWW-Authenticate": _challenge_header(
+                    challenge_id="ch_spt_closed",
+                    method="stripe",
+                    request=request,
+                )
+            },
+            credential_headers={
+                "Authorization": _credential_header(
+                    challenge_id="ch_spt_closed",
+                    method="stripe",
+                    request=request,
+                    payload={"spt": _SPT, "status": "success"},
+                )
+            },
+            payment_task_id=task.task_id,
+            idempotency_key="mpp-closed-1",
+            claimed_success=True,
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert await repo.get_by_idempotency_key("mpp-closed-1") is None

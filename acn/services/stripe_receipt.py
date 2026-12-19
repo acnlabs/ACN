@@ -220,6 +220,30 @@ def _mismatch_reason(
     return None
 
 
+class UnavailableStripeAuthority:
+    """Fail-closed Stripe port used when no live channel authority is wired.
+
+    Any ``spt_`` token is not treated as money success. Tests inject
+    ``FakeStripeAuthority`` locally; the running app must not.
+    """
+
+    async def retrieve_receipt(self, payment_ref: str) -> StripeReceipt | None:
+        del payment_ref
+        return None
+
+    async def charge_off_session(
+        self,
+        *,
+        amount: str,
+        currency: str,
+        idempotency_key: str,
+        payment_method_id: str | None = None,
+        shared_payment_token: str | None = None,
+    ) -> StripeReceipt:
+        del amount, currency, idempotency_key, payment_method_id, shared_payment_token
+        raise StripeReceiptRejected("stripe_authority_unavailable")
+
+
 class FakeStripeAuthority:
     """In-memory Stripe receipts. Honors idempotency keys. Does not call Stripe."""
 

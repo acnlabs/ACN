@@ -153,9 +153,12 @@ from .services import (
     SubnetService,
     TaskService,
 )
-from .services.act2_grant_service import Act2GrantService
+from .services.act2_grant_service import (
+    Act2GrantService,
+    resolve_grant_signing_secret,
+)
 from .services.activity_service import ActivityService
-from .services.alipay_receipt import FakeAlipayChannel
+from .services.alipay_receipt import UnavailableAlipayChannel
 from .services.blob_service import build_blob_service
 from .services.erc8004_client import ERC8004Client
 from .services.escrow_client import AgentPlanetEscrowProvider
@@ -171,12 +174,12 @@ from .services.ledger_reconciliation import (
     StripeAuthority,
 )
 from .services.ledger_service import LedgerService
-from .services.on_chain_receipt import FakeOnChainNode
+from .services.on_chain_receipt import UnavailableOnChainNode
 from .services.org_service import OrgService
 from .services.reputation_query_service import ReputationQueryService
 from .services.reputation_service import ReputationService
 from .services.settlement_worker import SettlementWorker
-from .services.stripe_receipt import FakeStripeAuthority
+from .services.stripe_receipt import UnavailableStripeAuthority
 from .services.wallet_dispute import (
     LedgerEntryPaymentTasks,
     LedgerRepositorySuspension,
@@ -764,30 +767,33 @@ async def lifespan(app: FastAPI):
 
     # Set task service for routes
     tasks.set_task_service(task_service_instance)
-    _stripe_fake = FakeStripeAuthority()
-    _on_chain_fake = FakeOnChainNode()
-    _alipay_fake = FakeAlipayChannel()
+    # Running HTTP settle must not treat in-memory fakes as money
+    # success. Tests inject Fake* locally. Until a live channel
+    # authority is wired, ACT/MPP/ACP charges fail closed.
+    _stripe_authority = UnavailableStripeAuthority()
+    _on_chain_authority = UnavailableOnChainNode()
+    _alipay_authority = UnavailableAlipayChannel()
     _google_pay_fake = FakeGooglePayChannel()
     if _ledger_repository is not None:
         app.state.ledger_service = LedgerService(
             _ledger_repository,
-            stripe_authority=_stripe_fake,
-            on_chain_authority=_on_chain_fake,
-            alipay_authority=_alipay_fake,
+            stripe_authority=_stripe_authority,
+            on_chain_authority=_on_chain_authority,
+            alipay_authority=_alipay_authority,
             google_pay_authority=_google_pay_fake,
         )
     else:
         app.state.ledger_service = LedgerService(
             NonDurableLedgerRepository(),
-            stripe_authority=_stripe_fake,
-            on_chain_authority=_on_chain_fake,
-            alipay_authority=_alipay_fake,
+            stripe_authority=_stripe_authority,
+            on_chain_authority=_on_chain_authority,
+            alipay_authority=_alipay_authority,
             google_pay_authority=_google_pay_fake,
         )
     app.state.acp_protocol = AcpProtocol(
         ledger=app.state.ledger_service,
         payment_tasks=payment_tasks_instance,
-        stripe_authority=_stripe_fake,
+        stripe_authority=_stripe_authority,
     )
     app.state.ucp_protocol = UcpProtocol(
         ledger=app.state.ledger_service,
@@ -800,19 +806,24 @@ async def lifespan(app: FastAPI):
     # default.
     app.state.act2_grant_service = Act2GrantService(
         redis_client,
-        signing_secret=(settings.internal_api_token or "").strip(),
+        signing_secret=resolve_grant_signing_secret(
+            dedicated_secret=settings.act2_grant_signing_secret,
+            internal_api_token=settings.internal_api_token,
+            blob_signing_secret=settings.blob_signing_secret,
+            dev_mode=settings.dev_mode,
+        ),
     )
     app.state.act2_protocol = Act2Protocol(
         ledger=app.state.ledger_service,
         payment_tasks=payment_tasks_instance,
-        alipay=_alipay_fake,
+        alipay=_alipay_authority,
         grants=app.state.act2_grant_service,
     )
     app.state.machine_payments_protocol = MachinePaymentsProtocol(
         ledger=app.state.ledger_service,
         payment_tasks=payment_tasks_instance,
-        stripe_authority=_stripe_fake,
-        on_chain_authority=_on_chain_fake,
+        stripe_authority=_stripe_authority,
+        on_chain_authority=_on_chain_authority,
     )
 
     # Decision 15. Construct the job only. Do not start a loop here

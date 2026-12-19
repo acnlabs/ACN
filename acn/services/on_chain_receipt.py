@@ -206,6 +206,14 @@ def _mismatch_reason(
     return None
 
 
+class UnavailableOnChainNode:
+    """Fail-closed chain-node port used when no live authority is wired."""
+
+    async def retrieve_receipt(self, tx_hash: str) -> OnChainReceipt | None:
+        del tx_hash
+        return None
+
+
 class FakeOnChainNode:
     """In-memory chain-node receipts. Does not call a live RPC."""
 

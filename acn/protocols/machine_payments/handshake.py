@@ -27,6 +27,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 # Payment scheme token from the IETF Payment Auth Scheme draft and mpp.dev.
@@ -150,8 +151,9 @@ def parse_payment_credential(
     challenge = by_id.get(challenge_id)
     if challenge is None:
         raise MachinePaymentRejected("challenge_mismatch")
+    bind_credential_to_challenge(challenge, echoed)
 
-    method = str(echoed.get("method") or challenge.method).strip().lower()
+    method = str(echoed.get("method") or "").strip().lower()
     if method != challenge.method:
         raise MachinePaymentRejected("method_mismatch")
 
@@ -187,6 +189,79 @@ def challenge_offers_usable_credential(
 ) -> bool:
     """True when the 402 offered Stripe SPT and/or Tempo stablecoin."""
     return any(item.method in _SUPPORTED_METHODS for item in challenges)
+
+
+def bind_credential_to_challenge(
+    challenge: MachinePaymentChallenge,
+    echoed: Mapping[str, Any],
+) -> None:
+    """Reject a credential whose echoed challenge does not match the 402."""
+    _require_echo(echoed, "id", challenge.challenge_id, "challenge_mismatch")
+    _require_echo(echoed, "realm", challenge.realm, "realm_mismatch")
+    echoed_method = str(echoed.get("method") or "").strip().lower()
+    if echoed_method != challenge.method:
+        raise MachinePaymentRejected("method_mismatch")
+    echoed_intent = str(echoed.get("intent") or "").strip().lower()
+    if echoed_intent != challenge.intent:
+        raise MachinePaymentRejected("intent_mismatch")
+    _require_echo(echoed, "request", challenge.request_b64, "request_mismatch")
+    _require_optional_echo(echoed, "expires", challenge.expires, "expires_mismatch")
+    _require_optional_echo(echoed, "opaque", challenge.opaque, "opaque_mismatch")
+    _require_optional_echo(echoed, "digest", challenge.digest, "digest_mismatch")
+    if challenge.header:
+        _require_echo(echoed, "header", challenge.header, "header_mismatch")
+    elif str(echoed.get("header") or "").strip():
+        raise MachinePaymentRejected("header_mismatch")
+
+
+def challenge_is_expired(
+    challenge: MachinePaymentChallenge,
+    *,
+    now: datetime,
+) -> bool:
+    """True when ``expires`` is present and ``now`` is at or past that instant."""
+    raw = (challenge.expires or "").strip()
+    if not raw:
+        return False
+    expiry = _parse_expires(raw)
+    moment = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    return moment >= expiry
+
+
+def _require_echo(
+    echoed: Mapping[str, Any],
+    name: str,
+    expected: str,
+    reason: str,
+) -> None:
+    actual = str(echoed.get(name) or "").strip()
+    if actual != expected.strip():
+        raise MachinePaymentRejected(reason)
+
+
+def _require_optional_echo(
+    echoed: Mapping[str, Any],
+    name: str,
+    expected: str | None,
+    reason: str,
+) -> None:
+    actual = str(echoed.get(name) or "").strip()
+    wanted = (expected or "").strip()
+    if actual != wanted:
+        raise MachinePaymentRejected(reason)
+
+
+def _parse_expires(raw: str) -> datetime:
+    candidate = raw.strip()
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError as exc:
+        raise MachinePaymentRejected("expires_unreadable") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _header_values(

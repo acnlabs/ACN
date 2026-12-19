@@ -457,6 +457,7 @@ class TestJwtAndPermissionBranches:
             auth0_audience="https://api.example.com",
             internal_api_token="x" * 32,
             blob_signing_secret="blob-signing-secret-must-be-32-chars-min",
+            act2_grant_signing_secret="act2-grant-signing-secret-must-be-32ch",
             redis_url="redis://localhost:6379/0",
             cors_origins=["https://app.example.com"],
         )

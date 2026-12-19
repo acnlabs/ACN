@@ -47,6 +47,7 @@ from acn.services.payment_order_binding import (
 )
 from acn.services.stripe_receipt import (
     StripeReceiptAuthority,
+    StripeReceiptRejected,
     StripeRequiresAction,
     channel_receipt_from_stripe,
 )
@@ -55,6 +56,7 @@ from .handshake import (
     MachinePaymentChallenge,
     MachinePaymentCredential,
     MachinePaymentRejected,
+    challenge_is_expired,
     parse_http_402_challenge,
     parse_payment_credential,
 )
@@ -142,6 +144,21 @@ class MachinePaymentsProtocol:
         challenge = next(
             item for item in challenges if item.challenge_id == credential.challenge_id
         )
+        if challenge_is_expired(challenge, now=moment):
+            raise MachinePaymentRejected("challenge_expired")
+        echoed_expires = str(credential.echoed_challenge.get("expires") or "").strip()
+        if echoed_expires:
+            echoed_challenge = MachinePaymentChallenge(
+                challenge_id=challenge.challenge_id,
+                realm=challenge.realm,
+                method=challenge.method,
+                intent=challenge.intent,
+                request_b64=challenge.request_b64,
+                request=challenge.request,
+                expires=echoed_expires,
+            )
+            if challenge_is_expired(echoed_challenge, now=moment):
+                raise MachinePaymentRejected("challenge_expired")
         key = (idempotency_key or challenge.challenge_id).strip()
         if not key:
             raise MachinePaymentRejected("missing_idempotency_key")
@@ -225,12 +242,15 @@ class MachinePaymentsProtocol:
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
         amount, currency = task.amount, task.currency
-        charged = await self._stripe_authority.charge_off_session(
-            amount=amount,
-            currency=currency,
-            idempotency_key=idempotency_key,
-            shared_payment_token=token,
-        )
+        try:
+            charged = await self._stripe_authority.charge_off_session(
+                amount=amount,
+                currency=currency,
+                idempotency_key=idempotency_key,
+                shared_payment_token=token,
+            )
+        except StripeReceiptRejected as exc:
+            raise MachinePaymentRejected(str(exc) or "stripe_charge_rejected") from exc
         try:
             bind_authority_receipt(
                 task,

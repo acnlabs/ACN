@@ -85,6 +85,7 @@ _PENDING_REASONS = frozenset(
         "acn_grant_amount_mismatch",
         "acn_grant_currency_mismatch",
         "missing_alipay_authorization",
+        "missing_alipay_agent_id",
     }
 )
 
@@ -142,9 +143,12 @@ class Act2Protocol:
         ``claimed_success`` is ignored. A payload cannot override the
         Alipay authority. Unattended L2/L3 charge stays pending unless
         a signed ACN grant and a valid Alipay-side authorization both
-        match this request.
+        match this request. Caller-supplied ``spent_amount`` and
+        ``used_count`` are ignored; limits use server-side counters.
         """
         del claimed_success
+        del spent_amount
+        del used_count
         moment = now or datetime.now(UTC)
         key = idempotency_key.strip()
         if not key:
@@ -198,13 +202,14 @@ class Act2Protocol:
             verdict="parsed",
         )
 
+        server_spent, server_count = await self._server_usage(grant.delegation_id)
         gate = unattended_charge_allowed(
             grant,
             amount=amount,
             currency=currency,
             now=moment,
-            spent_amount=spent_amount,
-            used_count=used_count,
+            spent_amount=server_spent,
+            used_count=server_count,
         )
         if gate is not None:
             return await self._gate_outcome(
@@ -307,6 +312,8 @@ class Act2Protocol:
         """Cross-check the signed ACN grant against this unattended request."""
         if self._grants is None:
             return "missing_acn_grant"
+        if not (grant.agent_id or "").strip():
+            return "missing_alipay_agent_id"
         return await self._grants.unattended_block_reason(
             grant_id,
             agent_id=task.buyer_agent,
@@ -440,6 +447,11 @@ class Act2Protocol:
             task_status = PaymentTaskStatus.PAYMENT_CONFIRMED
             verdict: SettlementVerdict = "accepted"
             reason = "authority_accepted"
+            if self._grants is not None and grant.delegation_id:
+                await self._grants.record_delegation_usage(
+                    grant.delegation_id,
+                    filled.amount,
+                )
         elif filled.status is LedgerEntryStatus.FAILED:
             task_status = PaymentTaskStatus.PAYMENT_FAILED
             verdict = "failed"
@@ -473,6 +485,11 @@ class Act2Protocol:
             settlement_destination=SETTLEMENT_DESTINATION,
             reason=reason,
         )
+
+    async def _server_usage(self, delegation_id: str | None) -> tuple[str, int]:
+        if self._grants is None:
+            return "0", 0
+        return await self._grants.delegation_usage(delegation_id or "")
 
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)
