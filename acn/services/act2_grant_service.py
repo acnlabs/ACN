@@ -37,6 +37,7 @@ STATUS_REVOKED = "revoked"
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 30 * 24 * 60 * 60
 _INSPECT_GRACE = timedelta(days=7)
+_DEV_GRANT_SIGNING_SECRET = "dev-only-act2-grant-hmac-secret-32b"
 
 
 class Act2GrantRejected(ValueError):
@@ -77,6 +78,34 @@ def _grant_key(grant_id: str) -> str:
     return f"acn:act2:unattended_grant:{grant_id}"
 
 
+def _usage_key(delegation_id: str) -> str:
+    return f"acn:act2:delegation_usage:{delegation_id}"
+
+
+def resolve_grant_signing_secret(
+    *,
+    dedicated_secret: str | None,
+    internal_api_token: str | None,
+    blob_signing_secret: str | None = None,
+    dev_mode: bool,
+) -> str:
+    """Return the dedicated grant HMAC key. Never reuse INTERNAL_API_TOKEN."""
+    secret = (dedicated_secret or "").strip()
+    token = (internal_api_token or "").strip()
+    blob = (blob_signing_secret or "").strip()
+    if secret:
+        if len(secret) < 32:
+            raise Act2GrantRejected("signing_secret_too_short")
+        if token and secret == token:
+            raise Act2GrantRejected("signing_secret_reuses_internal_token")
+        if blob and secret == blob:
+            raise Act2GrantRejected("signing_secret_reuses_blob_secret")
+        return secret
+    if dev_mode:
+        return _DEV_GRANT_SIGNING_SECRET
+    raise Act2GrantRejected("signing_secret_required")
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -89,6 +118,7 @@ def _as_utc(moment: datetime) -> datetime:
 
 def _canonical(grant: Act2UnattendedGrant) -> str:
     signed_at = grant.signed_at.isoformat() if grant.signed_at is not None else ""
+    revoked_at = grant.revoked_at.isoformat() if grant.revoked_at is not None else ""
     return "|".join(
         (
             grant.grant_id,
@@ -100,6 +130,9 @@ def _canonical(grant: Act2UnattendedGrant) -> str:
             grant.expires_at.isoformat(),
             grant.signed_by or "",
             signed_at,
+            grant.status,
+            revoked_at,
+            grant.revoked_by or "",
         )
     )
 
@@ -262,10 +295,29 @@ class Act2GrantService:
             created_by=grant.created_by,
             signed_by=grant.signed_by,
             signed_at=grant.signed_at,
-            signature=grant.signature,
+            signature=None,
             revoked_at=moment,
             revoked_by=revoked_by.strip() or "unknown",
         )
+        if revoked.signed_by and revoked.signed_at is not None:
+            signature = self._hmac(_canonical(revoked))
+            revoked = Act2UnattendedGrant(
+                grant_id=revoked.grant_id,
+                scope=revoked.scope,
+                agent_id=revoked.agent_id,
+                merchant_id=revoked.merchant_id,
+                max_amount=revoked.max_amount,
+                currency=revoked.currency,
+                expires_at=revoked.expires_at,
+                status=revoked.status,
+                created_at=revoked.created_at,
+                created_by=revoked.created_by,
+                signed_by=revoked.signed_by,
+                signed_at=revoked.signed_at,
+                signature=signature,
+                revoked_at=revoked.revoked_at,
+                revoked_by=revoked.revoked_by,
+            )
         await self._save(revoked, now=moment)
         logger.info("act2_grant_revoked", grant_id=grant.grant_id)
         return revoked
@@ -305,7 +357,10 @@ class Act2GrantService:
             return "unsigned_acn_grant"
         if grant.agent_id != agent_id.strip():
             return "acn_grant_agent_mismatch"
-        if alipay_agent_id and alipay_agent_id.strip() != grant.agent_id:
+        token_agent = (alipay_agent_id or "").strip()
+        if not token_agent:
+            return "missing_alipay_agent_id"
+        if token_agent != grant.agent_id:
             return "acn_grant_agent_mismatch"
         if grant.merchant_id != merchant_id.strip():
             return "acn_grant_merchant_mismatch"
@@ -319,6 +374,47 @@ class Act2GrantService:
         if charge <= 0 or charge > ceiling:
             return "acn_grant_amount_mismatch"
         return None
+
+    async def delegation_usage(self, delegation_id: str) -> tuple[str, int]:
+        """Return server-side spent amount and charge count for a delegation."""
+        token = delegation_id.strip()
+        if not token:
+            return "0", 0
+        raw = await self._redis.hgetall(_usage_key(token))
+        if not raw:
+            return "0", 0
+        spent_raw = raw.get("spent") if isinstance(raw, dict) else None
+        count_raw = raw.get("count") if isinstance(raw, dict) else None
+        try:
+            spent = normalize_amount(str(spent_raw or "0"))
+        except ValueError:
+            spent = "0"
+        try:
+            count = int(str(count_raw or "0"))
+        except (TypeError, ValueError):
+            count = 0
+        if count < 0:
+            count = 0
+        return spent, count
+
+    async def record_delegation_usage(self, delegation_id: str, amount: str) -> None:
+        """Increment server-side usage after a succeeded delegated charge."""
+        token = delegation_id.strip()
+        if not token:
+            return
+        spent, count = await self.delegation_usage(token)
+        try:
+            added = Decimal(normalize_amount(amount))
+            total = Decimal(normalize_amount(spent)) + added
+            new_spent = normalize_amount(format(total, "f"))
+        except (InvalidOperation, ValueError):
+            return
+        key = _usage_key(token)
+        await self._redis.hset(
+            key, mapping={"spent": new_spent, "count": str(count + 1)}
+        )
+        ttl = MAX_TTL_SECONDS + int(_INSPECT_GRACE.total_seconds())
+        await self._redis.expire(key, ttl)
 
     def _hmac(self, payload: str) -> str:
         return hmac.new(self._secret, payload.encode(), hashlib.sha256).hexdigest()

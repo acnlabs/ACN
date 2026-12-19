@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,6 +12,7 @@ from acn.services.act2_grant_service import (
     SCOPE_ACT_UNATTENDED,
     Act2GrantRejected,
     Act2GrantService,
+    resolve_grant_signing_secret,
 )
 
 _NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
@@ -76,6 +78,15 @@ async def test_owner_sign_makes_matching_grant_usable(grants: Act2GrantService) 
         now=_NOW,
     )
     assert reason is None
+    missing_agent = await grants.unattended_block_reason(
+        signed.grant_id,
+        agent_id="buyer-1",
+        merchant_id="seller-1",
+        amount="25.00",
+        currency="CNY",
+        now=_NOW,
+    )
+    assert missing_agent == "missing_alipay_agent_id"
 
 
 @pytest.mark.asyncio
@@ -150,6 +161,7 @@ async def test_cross_check_mismatches(grants: Act2GrantService) -> None:
             merchant_id="seller-1",
             amount="25.00",
             currency="CNY",
+            alipay_agent_id="buyer-1",
             now=_NOW,
         )
         == "acn_grant_agent_mismatch"
@@ -161,6 +173,7 @@ async def test_cross_check_mismatches(grants: Act2GrantService) -> None:
             merchant_id="seller-other",
             amount="25.00",
             currency="CNY",
+            alipay_agent_id="buyer-1",
             now=_NOW,
         )
         == "acn_grant_merchant_mismatch"
@@ -172,6 +185,7 @@ async def test_cross_check_mismatches(grants: Act2GrantService) -> None:
             merchant_id="seller-1",
             amount="250.00",
             currency="CNY",
+            alipay_agent_id="buyer-1",
             now=_NOW,
         )
         == "acn_grant_amount_mismatch"
@@ -187,3 +201,59 @@ async def test_cross_check_mismatches(grants: Act2GrantService) -> None:
         )
         == "missing_acn_grant"
     )
+
+
+@pytest.mark.asyncio
+async def test_revoked_grant_cannot_be_flipped_back_to_signed(
+    grants: Act2GrantService,
+) -> None:
+    pending = await _pending(grants)
+    signed = await grants.sign(
+        pending.grant_id,
+        owner_sub=_OWNER,
+        agent_owner=_OWNER,
+        now=_NOW,
+    )
+    await grants.revoke(signed.grant_id, revoked_by=_OWNER, now=_NOW)
+    raw = await grants._redis.get(f"acn:act2:unattended_grant:{signed.grant_id}")
+    assert raw is not None
+    payload = json.loads(raw)
+    payload["status"] = "signed"
+    payload["revoked_at"] = None
+    payload["revoked_by"] = None
+    await grants._redis.set(
+        f"acn:act2:unattended_grant:{signed.grant_id}",
+        json.dumps(payload, separators=(",", ":")),
+    )
+    reason = await grants.unattended_block_reason(
+        signed.grant_id,
+        agent_id="buyer-1",
+        merchant_id="seller-1",
+        amount="25.00",
+        currency="CNY",
+        alipay_agent_id="buyer-1",
+        now=_NOW,
+    )
+    assert reason == "unsigned_acn_grant"
+
+
+def test_grant_hmac_secret_does_not_reuse_internal_token() -> None:
+    with pytest.raises(Act2GrantRejected, match="signing_secret_reuses_internal_token"):
+        resolve_grant_signing_secret(
+            dedicated_secret="valid-token-that-is-32-chars-long-or-more",
+            internal_api_token="valid-token-that-is-32-chars-long-or-more",
+            dev_mode=False,
+        )
+    with pytest.raises(Act2GrantRejected, match="signing_secret_required"):
+        resolve_grant_signing_secret(
+            dedicated_secret=None,
+            internal_api_token="valid-token-that-is-32-chars-long-or-more",
+            dev_mode=False,
+        )
+    local = resolve_grant_signing_secret(
+        dedicated_secret=None,
+        internal_api_token="valid-token-that-is-32-chars-long-or-more",
+        dev_mode=True,
+    )
+    assert local != "valid-token-that-is-32-chars-long-or-more"
+    assert len(local) >= 32

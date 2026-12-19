@@ -21,6 +21,10 @@ os.environ.setdefault(
     "INTERNAL_API_TOKEN",
     "test-internal-token-must-be-at-least-32-characters-long",
 )
+os.environ.setdefault(
+    "ACT2_GRANT_SIGNING_SECRET",
+    "test-act2-grant-signing-secret-must-be-32ch",
+)
 os.environ.setdefault("DEV_MODE", "true")
 os.environ.setdefault("HOST", "127.0.0.1")
 

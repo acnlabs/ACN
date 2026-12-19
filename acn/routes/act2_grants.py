@@ -10,7 +10,7 @@ and the settle path cross-checks Alipay-side authorization.
 from __future__ import annotations
 
 import secrets
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog  # type: ignore[import-untyped]
@@ -59,6 +59,20 @@ class Act2GrantCreateRequest(BaseModel):
     scope: str = Field(default=SCOPE_ACT_UNATTENDED, max_length=64)
 
 
+def _grant_unattended_enabled(grant: Act2UnattendedGrant) -> bool:
+    """Report whether this grant is signed and currently usable.
+
+    Creating or signing a grant does not turn unattended ACT on by
+    default. Settle still requires a matching Alipay-side authorization.
+    """
+    if not grant.signed or grant.revoked_at is not None:
+        return False
+    expiry = grant.expires_at
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=UTC)
+    return datetime.now(UTC) < expiry.astimezone(UTC)
+
+
 def _public_grant(grant: Act2UnattendedGrant) -> dict[str, Any]:
     return {
         "grant_id": grant.grant_id,
@@ -74,7 +88,7 @@ def _public_grant(grant: Act2UnattendedGrant) -> dict[str, Any]:
         "signed_at": grant.signed_at.isoformat() if grant.signed_at else None,
         "created_at": grant.created_at.isoformat(),
         "revoked_at": grant.revoked_at.isoformat() if grant.revoked_at else None,
-        "unattended_enabled": False,
+        "unattended_enabled": _grant_unattended_enabled(grant),
     }
 
 

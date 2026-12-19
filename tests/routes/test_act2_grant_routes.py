@@ -126,7 +126,9 @@ def test_owner_can_sign_and_internal_cannot(client: TestClient) -> None:
     assert signed.status_code == 200, signed.text
     assert signed.json()["signed"] is True
     assert signed.json()["signed_by"] == _OWNER
-    assert signed.json()["unattended_enabled"] is False
+    # The grant itself is signed and currently usable. Unattended ACT
+    # still stays off until settle also sees Alipay-side authorization.
+    assert signed.json()["unattended_enabled"] is True
 
 
 def test_wrong_owner_cannot_sign(client: TestClient) -> None:
@@ -160,3 +162,37 @@ def test_revoke_blocks_grant(client: TestClient) -> None:
     )
     assert revoked.status_code == 200
     assert revoked.json()["status"] == "revoked"
+    assert revoked.json()["unattended_enabled"] is False
+
+
+def test_sign_requires_jwt_verification_when_dev_mode_false(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = client.post(
+        "/api/v1/act2/unattended-grants",
+        headers={"X-Internal-Token": _INTERNAL},
+        json=_create_body(),
+    )
+    grant_id = created.json()["grant_id"]
+
+    class _ProdSettings:
+        dev_mode = False
+        auth0_domain = "https://example.auth0.com"
+        auth0_audience = "https://api.example.com"
+        human_oidc_providers_json = None
+        agent_jwt_issuer = None
+        gateway_base_url = "https://api.example.com"
+        internal_api_token = _INTERNAL
+
+    async def _no_jwks(_domain: str) -> dict[str, list]:
+        return {"keys": []}
+
+    monkeypatch.setattr("acn.auth.middleware._get_settings", lambda: _ProdSettings())
+    monkeypatch.setattr("acn.auth.middleware._get_jwks", _no_jwks)
+    denied = client.post(
+        f"/api/v1/act2/unattended-grants/{grant_id}/sign",
+        headers={"Authorization": f"Bearer {_OWNER}"},
+    )
+    assert denied.status_code in {401, 403}
+    assert denied.status_code != 200

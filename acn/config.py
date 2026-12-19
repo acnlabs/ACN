@@ -291,6 +291,10 @@ class Settings(BaseSettings):
     blob_credits_per_gib_day: float = 1.0
     blob_signing_secret: str | None = None
 
+    # HMAC key for owner-signed ACT unattended grants. Must not reuse
+    # INTERNAL_API_TOKEN. Required when DEV_MODE=false.
+    act2_grant_signing_secret: str | None = None
+
     # Anti-spam / join controls
     # Max registrations from one IP per day (endpoint-less agents are cheaper to spam)
     join_daily_limit_no_endpoint: int = 5  # IP/day — agents without an A2A endpoint
@@ -595,6 +599,26 @@ class Settings(BaseSettings):
             elif blob_secret == token:
                 errors.append(
                     "BLOB_SIGNING_SECRET must be distinct from INTERNAL_API_TOKEN."
+                )
+
+            grant_secret = (self.act2_grant_signing_secret or "").strip()
+            if not grant_secret:
+                errors.append(
+                    "ACT2_GRANT_SIGNING_SECRET must be set when DEV_MODE=false. "
+                    "Grant HMAC must not share INTERNAL_API_TOKEN."
+                )
+            elif len(grant_secret) < 32:
+                errors.append(
+                    "ACT2_GRANT_SIGNING_SECRET must be at least 32 characters "
+                    f"(current length: {len(grant_secret)})."
+                )
+            elif grant_secret == token:
+                errors.append(
+                    "ACT2_GRANT_SIGNING_SECRET must be distinct from INTERNAL_API_TOKEN."
+                )
+            elif blob_secret and grant_secret == blob_secret:
+                errors.append(
+                    "ACT2_GRANT_SIGNING_SECRET must be distinct from BLOB_SIGNING_SECRET."
                 )
 
         kind = (self.blob_store_backend or "filesystem").strip().lower()

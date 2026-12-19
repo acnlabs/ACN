@@ -235,6 +235,44 @@ def _mismatch_reason(
     return None
 
 
+class UnavailableAlipayChannel:
+    """Fail-closed Alipay port used when no live channel authority is wired.
+
+    Self-reported delegation fields cannot mint a success receipt. Tests
+    inject ``FakeAlipayChannel`` locally; the running app must not.
+    """
+
+    async def retrieve_receipt(self, trade_no: str) -> AlipayReceipt | None:
+        del trade_no
+        return None
+
+    async def charge_delegated(
+        self,
+        *,
+        amount: str,
+        currency: str,
+        idempotency_key: str,
+        delegation_id: str,
+        agreement_no: str | None = None,
+        payment_proof: str | None = None,
+        out_trade_no: str | None = None,
+        times_limit: int | None = None,
+        max_total_amount: str | None = None,
+    ) -> AlipayReceipt:
+        del (
+            amount,
+            currency,
+            idempotency_key,
+            delegation_id,
+            agreement_no,
+            payment_proof,
+            out_trade_no,
+            times_limit,
+            max_total_amount,
+        )
+        raise AlipayChargeRejected("alipay_channel_unavailable")
+
+
 class FakeAlipayChannel:
     """In-memory Alipay receipts. Honors idempotency keys. Does not call Alipay."""
 

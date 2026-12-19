@@ -25,7 +25,9 @@ from acn.services.alipay_receipt import (
     STATUS_TRADE_CLOSED,
     STATUS_TRADE_SUCCESS,
     STATUS_WAIT_BUYER_PAY,
+    AlipayChannelPort,
     FakeAlipayChannel,
+    UnavailableAlipayChannel,
 )
 from acn.services.ledger_service import LedgerService
 from tests.services._ledger_fakes import InMemoryLedgerRepository
@@ -117,7 +119,7 @@ async def _signed_grant(
 
 def _protocol(
     *,
-    alipay: FakeAlipayChannel | None,
+    alipay: AlipayChannelPort | None,
     manager: PaymentTaskManager,
     grants: Act2GrantService | None = None,
 ) -> tuple[Act2Protocol, LedgerService, InMemoryLedgerRepository]:
@@ -596,6 +598,8 @@ async def test_alipay_auth_without_acn_grant_stays_pending() -> None:
         payment_task_id=task.task_id,
         idempotency_key="act2-no-acn-grant",
         now=_NOW,
+        spent_amount="0",
+        used_count=0,
     )
     assert result.verdict == "pending"
     assert result.reason == "missing_acn_grant"
@@ -740,3 +744,104 @@ async def test_expired_or_revoked_acn_grant_stays_pending() -> None:
     assert revoked.reason == "acn_grant_revoked"
     assert alipay.charge_count == 0
     assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_alipay_agent_id_stays_pending() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+    token = _l2_token()
+    del token["agent_id"]
+    result = await protocol.settle(
+        token_payload=token,
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-missing-agent",
+        unattended_grant_id=grant_id,
+        now=_NOW,
+    )
+    assert result.verdict == "pending"
+    assert result.reason == "missing_alipay_agent_id"
+    assert result.ledger_entry is None
+    assert alipay.charge_count == 0
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_caller_spent_and_count_cannot_bypass_server_limits() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    alipay = FakeAlipayChannel()
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=alipay, manager=manager, grants=grants
+    )
+    first = await protocol.settle(
+        token_payload=_l2_token(times_limit="1", max_total_amount="25.00"),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-usage-1",
+        unattended_grant_id=grant_id,
+        now=_NOW,
+        spent_amount="0",
+        used_count=0,
+    )
+    assert first.verdict == "accepted"
+    second_task = await _seed_task(manager)
+    second = await protocol.settle(
+        token_payload=_l2_token(times_limit="1", max_total_amount="25.00"),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=second_task.task_id,
+        idempotency_key="act2-usage-2",
+        unattended_grant_id=grant_id,
+        now=_NOW,
+        spent_amount="0",
+        used_count=0,
+    )
+    assert second.verdict == "failed"
+    assert second.reason in {"count_over_limit", "amount_over_limit"}
+    assert second.ledger_entry is None
+    assert alipay.charge_count == 1
+    assert repo.stored_count() == 1
+
+
+@pytest.mark.asyncio
+async def test_unavailable_alipay_cannot_record_self_reported_success() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    grants = _grants()
+    grant_id = await _signed_grant(grants)
+    protocol, _ledger, repo = _protocol(
+        alipay=UnavailableAlipayChannel(),
+        manager=manager,
+        grants=grants,
+    )
+    result = await protocol.settle(
+        token_payload=_l2_token(success=True, trade_no="2026selfreported"),
+        amount=_AMOUNT,
+        currency=_CURRENCY,
+        payment_task_id=task.task_id,
+        idempotency_key="act2-unavailable-1",
+        claimed_success=True,
+        unattended_grant_id=grant_id,
+        now=_NOW,
+    )
+    assert result.verdict != "accepted"
+    assert result.ledger_entry is None or (
+        result.ledger_entry.status is not LedgerEntryStatus.SUCCEEDED
+    )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+    parked = await repo.get_by_idempotency_key("act2-unavailable-1")
+    assert parked is None or parked.status is not LedgerEntryStatus.SUCCEEDED

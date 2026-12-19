@@ -21,7 +21,8 @@ from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskS
 from acn.protocols.machine_payments import MachinePaymentsProtocol
 from acn.protocols.ucp import UcpProtocol
 from acn.routes.dependencies import get_agent_service, verify_agent_api_key
-from acn.services.alipay_receipt import FakeAlipayChannel
+from acn.services.act2_grant_service import Act2GrantService
+from acn.services.alipay_receipt import FakeAlipayChannel, UnavailableAlipayChannel
 from acn.services.google_pay_receipt import (
     STATUS_SUCCEEDED,
     FakeGooglePayChannel,
@@ -351,12 +352,22 @@ async def test_act2_settle_keeps_grant_gate(
     l1_task = await _seed_task(manager, currency="CNY")
     alipay = FakeAlipayChannel()
     ledger = LedgerService(InMemoryLedgerRepository(), alipay_authority=alipay)
-    protocol = Act2Protocol(ledger=ledger, payment_tasks=manager, alipay=alipay)
+    grants = Act2GrantService(
+        fakeredis_async.FakeRedis(decode_responses=True),
+        signing_secret="act2-grant-test-secret-must-be-32ch",
+    )
+    protocol = Act2Protocol(
+        ledger=ledger,
+        payment_tasks=manager,
+        alipay=alipay,
+        grants=grants,
+    )
     protocol.parse = MagicMock(wraps=protocol.parse)
     protocol.settle = AsyncMock(wraps=protocol.settle)
     _wire_auth()
     _wire_runtime(monkeypatch, manager)
     app.state.act2_protocol = protocol
+    app.state.act2_grant_service = grants
 
     parsed = client.post(
         "/api/v1/protocols/act2/parse",
@@ -406,6 +417,126 @@ async def test_act2_settle_keeps_grant_gate(
 
 
 @pytest.mark.asyncio
+async def test_act2_http_dual_grant_can_settle_with_local_fake(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    manager = await _manager()
+    task = await _seed_task(manager, currency="CNY")
+    alipay = FakeAlipayChannel()
+    grants = Act2GrantService(
+        fakeredis_async.FakeRedis(decode_responses=True),
+        signing_secret="act2-grant-test-secret-must-be-32ch",
+    )
+    pending = await grants.create_pending(
+        agent_id="buyer-1",
+        merchant_id="seller-1",
+        max_amount="100.00",
+        currency="CNY",
+        expires_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC),
+        created_by="internal",
+        now=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+    )
+    signed = await grants.sign(
+        pending.grant_id,
+        owner_sub="auth0|alipay-owner",
+        agent_owner="auth0|alipay-owner",
+        now=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+    )
+    ledger = LedgerService(InMemoryLedgerRepository(), alipay_authority=alipay)
+    protocol = Act2Protocol(
+        ledger=ledger,
+        payment_tasks=manager,
+        alipay=alipay,
+        grants=grants,
+    )
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.act2_protocol = protocol
+
+    accepted = client.post(
+        "/api/v1/protocols/act2/settle",
+        headers=_AUTH,
+        json={
+            "token_payload": _act2_l2_token(),
+            "amount": "25.00",
+            "currency": "CNY",
+            "payment_task_id": task.task_id,
+            "idempotency_key": "act2-route-dual-grant",
+            "acn_grant_id": signed.grant_id,
+            "spent_amount": "0",
+            "used_count": 0,
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["verdict"] == "accepted"
+    assert accepted.json()["ledger_entry_status"] == "succeeded"
+    assert alipay.charge_count == 1
+
+
+@pytest.mark.asyncio
+async def test_act2_http_self_report_cannot_succeed_without_channel_authority(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    manager = await _manager()
+    task = await _seed_task(manager, currency="CNY")
+    closed = UnavailableAlipayChannel()
+    grants = Act2GrantService(
+        fakeredis_async.FakeRedis(decode_responses=True),
+        signing_secret="act2-grant-test-secret-must-be-32ch",
+    )
+    pending = await grants.create_pending(
+        agent_id="buyer-1",
+        merchant_id="seller-1",
+        max_amount="100.00",
+        currency="CNY",
+        expires_at=datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC),
+        created_by="internal",
+        now=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+    )
+    signed = await grants.sign(
+        pending.grant_id,
+        owner_sub="auth0|alipay-owner",
+        agent_owner="auth0|alipay-owner",
+        now=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+    )
+    ledger = LedgerService(InMemoryLedgerRepository(), alipay_authority=closed)
+    protocol = Act2Protocol(
+        ledger=ledger,
+        payment_tasks=manager,
+        alipay=closed,
+        grants=grants,
+    )
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.act2_protocol = protocol
+
+    refused = client.post(
+        "/api/v1/protocols/act2/settle",
+        headers=_AUTH,
+        json={
+            "token_payload": _act2_l2_token(success=True, trade_no="2026claimed"),
+            "amount": "25.00",
+            "currency": "CNY",
+            "payment_task_id": task.task_id,
+            "idempotency_key": "act2-route-self-report",
+            "acn_grant_id": signed.grant_id,
+        },
+    )
+    assert refused.status_code == 200, refused.text
+    assert refused.json()["verdict"] != "accepted"
+    assert refused.json()["ledger_entry_status"] != "succeeded"
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+
+
+@pytest.mark.asyncio
 async def test_mpp_parse_and_settle_call_existing_protocol(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -419,6 +550,8 @@ async def test_mpp_parse_and_settle_call_existing_protocol(
         payment_tasks=manager,
         stripe_authority=stripe,
     )
+    # Local fake is injected only in this test. The running app uses a
+    # fail-closed authority and must not treat spt_ as money success.
     protocol.parse_challenge = MagicMock(wraps=protocol.parse_challenge)
     protocol.settle = AsyncMock(wraps=protocol.settle)
     _wire_auth()
@@ -493,3 +626,17 @@ def test_protocol_catalog_is_readable(client: TestClient) -> None:
     assert ucp.json()["human_in_the_loop"] is True
     mpp = client.get("/api/v1/protocols/mpp", headers=_AUTH)
     assert "Merchant Payment Processor" in mpp.json()["ap2_role_distinction"]
+
+
+def test_running_app_does_not_wire_fake_payment_authorities() -> None:
+    import inspect
+
+    from acn import api as api_module
+
+    source = inspect.getsource(api_module.lifespan)
+    assert "FakeAlipayChannel" not in source
+    assert "FakeStripeAuthority" not in source
+    assert "FakeOnChainNode" not in source
+    assert "UnavailableAlipayChannel" in source
+    assert "UnavailableStripeAuthority" in source
+    assert "UnavailableOnChainNode" in source
