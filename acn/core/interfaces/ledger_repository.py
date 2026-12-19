@@ -63,6 +63,10 @@ class ILedgerRepository(ABC):
         When ``expected_status`` is set, the write applies only if the
         stored status still matches. A stale snapshot must not overwrite
         a later hang or terminal state.
+
+        A stored closed ``wallet_dispute`` must not be reopened or
+        replaced by different content. Rewriting the same closed body
+        is allowed so other columns can still be saved.
         """
 
     @abstractmethod
@@ -139,4 +143,18 @@ class ILedgerRepository(ABC):
 
         Refuse to write ``status=open`` over a stored closed dispute.
         A close must land even when ``dispute_id`` is unchanged.
+        """
+
+    @abstractmethod
+    async def cas_open_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        """Open a dispute only while ``wallet_dispute`` is still empty.
+
+        Return True when this call wrote the hang and the open body.
+        Return False when another writer already stored a dispute.
+        Last-write-wins is not allowed on the open path.
         """

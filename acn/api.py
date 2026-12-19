@@ -135,6 +135,7 @@ from .routes import (
     subnet_admission,
     subnets,
     tasks,
+    wallet_disputes,
     websocket,
     workspaces,
 )
@@ -1625,6 +1626,7 @@ app.include_router(monitoring.router)
 app.include_router(analytics.router)
 app.include_router(payments.router)
 app.include_router(protocol_payments.router)
+app.include_router(wallet_disputes.router)
 app.include_router(act2_grants.router)
 app.include_router(tasks.router)  # Task Pool API
 app.include_router(orgs.router)  # Org Harness Kernel (ADR-0014)
