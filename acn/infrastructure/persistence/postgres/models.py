@@ -980,6 +980,9 @@ class LedgerEntryModel(Base):
     )
     account_identifier: Mapped[str | None] = mapped_column(String, nullable=True)
     channel_event_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    wallet_dispute: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )

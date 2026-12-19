@@ -1,0 +1,516 @@
+"""HTTP routes for ACP and UCP.
+
+Handlers stay thin. Parse and settle call the existing protocol
+libraries. ACP and UCP remain human-in-the-loop: settle does not
+charge until the caller passes the existing human confirmation
+flags. ACN books and issues instructions; it does not hold coins.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+import structlog  # type: ignore[import-untyped]
+from fastapi import APIRouter, Request
+from pydantic import BaseModel, Field, field_validator
+
+from ..core.errors import ACN_DEFAULT_RESPONSES, ACNHTTPError, ErrorCode
+from ..core.validators import check_dict_size_64k
+from ..protocols.acp import (
+    PROTOCOL_DISPLAY_NAME as ACP_DISPLAY_NAME,
+)
+from ..protocols.acp import (
+    SETTLEMENT_DESTINATION as ACP_SETTLEMENT_DESTINATION,
+)
+from ..protocols.acp import AcpProtocol, AcpRejected, AcpSettlement
+from ..protocols.ap2.core import PaymentTask
+from ..protocols.ucp import (
+    PROTOCOL_DISPLAY_NAME as UCP_DISPLAY_NAME,
+)
+from ..protocols.ucp import (
+    SETTLEMENT_DESTINATION as UCP_SETTLEMENT_DESTINATION,
+)
+from ..protocols.ucp import (
+    UcpAfterSales,
+    UcpCheckout,
+    UcpDiscovery,
+    UcpProtocol,
+    UcpRejected,
+    UcpSettlement,
+    parse_after_sales,
+)
+from .dependencies import AgentApiKeyDep, get_payment_tasks, limiter
+
+router = APIRouter(
+    prefix="/api/v1/protocols",
+    tags=["protocols"],
+    responses=ACN_DEFAULT_RESPONSES,
+)
+logger = structlog.get_logger()
+
+_PROTOCOL_REJECTED = (
+    AcpRejected,
+    UcpRejected,
+)
+
+
+def get_acp_protocol(request: Request) -> AcpProtocol:
+    """Return the lifespan-wired ACP protocol instance."""
+    return _require_state(request, "acp_protocol", AcpProtocol)
+
+
+def get_ucp_protocol(request: Request) -> UcpProtocol:
+    """Return the lifespan-wired UCP protocol instance."""
+    return _require_state(request, "ucp_protocol", UcpProtocol)
+
+
+def _require_state(request: Request, name: str, expected: type) -> Any:
+    value = getattr(request.app.state, name, None)
+    if not isinstance(value, expected):
+        raise RuntimeError(f"{name} not initialized")
+    return value
+
+
+class AcpParseRequest(BaseModel):
+    checkout_payload: dict[str, Any]
+
+    @field_validator("checkout_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("checkout_payload", v)
+
+
+class AcpSettleRequest(BaseModel):
+    checkout_payload: dict[str, Any]
+    payment_task_id: str = Field(..., max_length=128)
+    idempotency_key: str = Field(..., max_length=128)
+    human_confirmed: bool = False
+    payment_intent_id: str | None = Field(default=None, max_length=128)
+    charge_id: str | None = Field(default=None, max_length=128)
+    payment_method_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("checkout_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("checkout_payload", v)
+
+
+class UcpDiscoveryRequest(BaseModel):
+    discovery_payload: dict[str, Any]
+    payment_task_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("discovery_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("discovery_payload", v)
+
+
+class UcpCheckoutParseRequest(BaseModel):
+    checkout_payload: dict[str, Any]
+
+    @field_validator("checkout_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("checkout_payload", v)
+
+
+class UcpSettleRequest(BaseModel):
+    checkout_payload: dict[str, Any]
+    payment_task_id: str = Field(..., max_length=128)
+    idempotency_key: str = Field(..., max_length=128)
+    payment_id: str = Field(..., max_length=128)
+    human_completed: bool = False
+
+    @field_validator("checkout_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("checkout_payload", v)
+
+
+class UcpAfterSalesParseRequest(BaseModel):
+    order_payload: dict[str, Any]
+
+    @field_validator("order_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("order_payload", v)
+
+
+class UcpAfterSalesRequest(BaseModel):
+    order_payload: dict[str, Any]
+    payment_task_id: str = Field(..., max_length=128)
+    idempotency_key: str = Field(..., max_length=128)
+    refund_id: str = Field(..., max_length=128)
+
+    @field_validator("order_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("order_payload", v)
+
+
+@router.get("")
+@limiter.limit("60/minute")
+async def list_protocols(
+    request: Request,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """List the mounted commerce protocols and their HTTP entry points."""
+    del request
+    return {
+        "protocols": [
+            _acp_descriptor(),
+            _ucp_descriptor(),
+        ]
+    }
+
+
+@router.get("/acp")
+@limiter.limit("60/minute")
+async def get_acp_protocol_info(
+    request: Request,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Read ACP protocol metadata. Parsing a token is not payment."""
+    del request
+    return _acp_descriptor()
+
+
+@router.post("/acp/parse")
+@limiter.limit("60/minute")
+async def parse_acp_checkout(
+    request: Request,
+    body: AcpParseRequest,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Parse an ACP checkout token. The parse itself is not payment."""
+    protocol = get_acp_protocol(request)
+    try:
+        checkout = protocol.parse(body.checkout_payload)
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return {
+        "protocol": ACP_DISPLAY_NAME,
+        "checkout_session_id": checkout.checkout_session_id,
+        "status": checkout.status,
+        "currency": checkout.currency,
+        "amount": checkout.amount,
+        "provider": checkout.provider,
+        "credential_type": checkout.credential_type,
+        "fulfillment_confirmed": checkout.fulfillment_confirmed,
+        "order_id": checkout.order_id,
+        "payment_success": False,
+    }
+
+
+@router.post("/acp/settle")
+@limiter.limit("30/minute")
+async def settle_acp_checkout(
+    request: Request,
+    body: AcpSettleRequest,
+    agent_info: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Settle ACP through ``AcpProtocol.settle``. Human confirmation stays required."""
+    protocol = get_acp_protocol(request)
+    await _require_buyer_task(get_payment_tasks(), body.payment_task_id, agent_info)
+    try:
+        result = await protocol.settle(
+            checkout_payload=body.checkout_payload,
+            payment_task_id=body.payment_task_id,
+            idempotency_key=body.idempotency_key,
+            human_confirmed=body.human_confirmed,
+            payment_intent_id=body.payment_intent_id,
+            charge_id=body.charge_id,
+            payment_method_id=body.payment_method_id,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _acp_settlement(result)
+
+
+@router.get("/ucp")
+@limiter.limit("60/minute")
+async def get_ucp_protocol_info(
+    request: Request,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Read UCP protocol metadata. Discovery is not payment."""
+    del request
+    return _ucp_descriptor()
+
+
+@router.post("/ucp/parse-discovery")
+@limiter.limit("60/minute")
+async def parse_ucp_discovery(
+    request: Request,
+    body: UcpDiscoveryRequest,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Parse UCP catalog discovery. Discovery is not payment success."""
+    protocol = get_ucp_protocol(request)
+    try:
+        discovery = protocol.parse_offer(body.discovery_payload)
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _ucp_discovery(discovery)
+
+
+@router.post("/ucp/parse-checkout")
+@limiter.limit("60/minute")
+async def parse_ucp_checkout(
+    request: Request,
+    body: UcpCheckoutParseRequest,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Parse a UCP checkout intent. Starting checkout is not payment."""
+    protocol = get_ucp_protocol(request)
+    try:
+        checkout = protocol.parse(body.checkout_payload)
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _ucp_checkout(checkout)
+
+
+@router.post("/ucp/parse-after-sales")
+@limiter.limit("60/minute")
+async def parse_ucp_after_sales(
+    request: Request,
+    body: UcpAfterSalesParseRequest,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Parse a UCP refund or return. After-sales is not original payment."""
+    del request
+    try:
+        after_sales = parse_after_sales(body.order_payload)
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _ucp_after_sales(after_sales)
+
+
+@router.post("/ucp/discovery")
+@limiter.limit("30/minute")
+async def settle_ucp_discovery(
+    request: Request,
+    body: UcpDiscoveryRequest,
+    agent_info: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Record UCP discovery on the PaymentTask. Discovery is not payment."""
+    protocol = get_ucp_protocol(request)
+    payment_tasks = get_payment_tasks()
+    if not body.payment_task_id:
+        raise ACNHTTPError(
+            ErrorCode.INVALID_REQUEST,
+            status_code=400,
+            details={"reason": "missing_payment_task_id"},
+        )
+    await _require_buyer_task(payment_tasks, body.payment_task_id, agent_info)
+    try:
+        result = await protocol.settle_discovery(
+            discovery_payload=body.discovery_payload,
+            payment_task_id=body.payment_task_id,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _ucp_settlement(result)
+
+
+@router.post("/ucp/settle")
+@limiter.limit("30/minute")
+async def settle_ucp_checkout(
+    request: Request,
+    body: UcpSettleRequest,
+    agent_info: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Settle UCP through ``UcpProtocol.settle``. Human Google Pay stays required."""
+    protocol = get_ucp_protocol(request)
+    await _require_buyer_task(get_payment_tasks(), body.payment_task_id, agent_info)
+    try:
+        result = await protocol.settle(
+            checkout_payload=body.checkout_payload,
+            payment_task_id=body.payment_task_id,
+            idempotency_key=body.idempotency_key,
+            payment_id=body.payment_id,
+            human_completed=body.human_completed,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _ucp_settlement(result)
+
+
+@router.post("/ucp/after-sales")
+@limiter.limit("30/minute")
+async def settle_ucp_after_sales(
+    request: Request,
+    body: UcpAfterSalesRequest,
+    agent_info: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Settle UCP after-sales. Does not mark the original payment succeeded."""
+    protocol = get_ucp_protocol(request)
+    await _require_buyer_task(get_payment_tasks(), body.payment_task_id, agent_info)
+    try:
+        result = await protocol.settle_after_sales(
+            order_payload=body.order_payload,
+            payment_task_id=body.payment_task_id,
+            idempotency_key=body.idempotency_key,
+            refund_id=body.refund_id,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _ucp_settlement(result)
+
+
+async def _require_buyer_task(
+    payment_tasks: Any,
+    payment_task_id: str,
+    agent_info: Mapping[str, Any],
+) -> PaymentTask:
+    task = await payment_tasks.get_task(payment_task_id)
+    if task is None:
+        raise ACNHTTPError(
+            ErrorCode.PAYMENT_TASK_NOT_FOUND,
+            status_code=404,
+            details={"task_id": payment_task_id},
+        )
+    if agent_info["agent_id"] != task.buyer_agent:
+        raise ACNHTTPError(
+            ErrorCode.FROM_AGENT_MISMATCH,
+            status_code=403,
+            details={
+                "authenticated_as": agent_info["agent_id"],
+                "from_agent": task.buyer_agent,
+            },
+        )
+    return task
+
+
+def _rejected(exc: ValueError) -> ACNHTTPError:
+    reason = str(exc) or "invalid_protocol_payload"
+    if reason == "payment_task_not_found":
+        return ACNHTTPError(
+            ErrorCode.PAYMENT_TASK_NOT_FOUND,
+            status_code=404,
+            details={"reason": reason},
+        )
+    logger.info("protocol_route_rejected", reason=reason)
+    return ACNHTTPError(
+        ErrorCode.INVALID_REQUEST,
+        status_code=400,
+        details={"reason": reason},
+    )
+
+
+def _task_fields(task: PaymentTask | None) -> dict[str, Any]:
+    if task is None:
+        return {"payment_task_id": None, "payment_task_status": None}
+    return {
+        "payment_task_id": task.task_id,
+        "payment_task_status": task.status.value,
+    }
+
+
+def _ledger_fields(entry: Any) -> dict[str, Any]:
+    if entry is None:
+        return {
+            "ledger_entry_status": None,
+            "ledger_idempotency_key": None,
+        }
+    return {
+        "ledger_entry_status": entry.status.value,
+        "ledger_idempotency_key": entry.idempotency_key,
+    }
+
+
+def _acp_settlement(result: AcpSettlement) -> dict[str, Any]:
+    payload = {
+        "protocol": ACP_DISPLAY_NAME,
+        "verdict": result.verdict,
+        "reason": result.reason,
+        "settlement_destination": result.settlement_destination,
+        "channel": result.channel.value if result.channel else None,
+        "human_in_the_loop": True,
+    }
+    payload.update(_task_fields(result.payment_task))
+    payload.update(_ledger_fields(result.ledger_entry))
+    return payload
+
+
+def _ucp_settlement(result: UcpSettlement) -> dict[str, Any]:
+    payload = {
+        "protocol": UCP_DISPLAY_NAME,
+        "verdict": result.verdict,
+        "reason": result.reason,
+        "settlement_destination": result.settlement_destination,
+        "channel": result.channel.value if result.channel else None,
+        "human_in_the_loop": True,
+    }
+    payload.update(_task_fields(result.payment_task))
+    payload.update(_ledger_fields(result.ledger_entry))
+    return payload
+
+
+def _ucp_discovery(discovery: UcpDiscovery) -> dict[str, Any]:
+    return {
+        "protocol": UCP_DISPLAY_NAME,
+        "query": discovery.query,
+        "product_ids": list(discovery.product_ids),
+        "variant_ids": list(discovery.variant_ids),
+        "payment_success": False,
+    }
+
+
+def _ucp_checkout(checkout: UcpCheckout) -> dict[str, Any]:
+    return {
+        "protocol": UCP_DISPLAY_NAME,
+        "checkout_id": checkout.checkout_id,
+        "status": checkout.status,
+        "currency": checkout.currency,
+        "amount": checkout.amount,
+        "handler_id": checkout.handler_id,
+        "continue_url": checkout.continue_url,
+        "order_id": checkout.order_id,
+        "payment_success": False,
+    }
+
+
+def _ucp_after_sales(after_sales: UcpAfterSales) -> dict[str, Any]:
+    return {
+        "protocol": UCP_DISPLAY_NAME,
+        "order_id": after_sales.order_id,
+        "checkout_id": after_sales.checkout_id,
+        "adjustment_id": after_sales.adjustment_id,
+        "adjustment_type": after_sales.adjustment_type,
+        "status": after_sales.status,
+        "amount": after_sales.amount,
+        "currency": after_sales.currency,
+        "payment_success": False,
+    }
+
+
+def _acp_descriptor() -> dict[str, Any]:
+    return {
+        "protocol": ACP_DISPLAY_NAME,
+        "module": "acn.protocols.acp",
+        "human_in_the_loop": True,
+        "settlement_destination": ACP_SETTLEMENT_DESTINATION,
+        "entry_points": {
+            "parse": "POST /api/v1/protocols/acp/parse",
+            "settle": "POST /api/v1/protocols/acp/settle",
+        },
+    }
+
+
+def _ucp_descriptor() -> dict[str, Any]:
+    return {
+        "protocol": UCP_DISPLAY_NAME,
+        "module": "acn.protocols.ucp",
+        "human_in_the_loop": True,
+        "settlement_destination": UCP_SETTLEMENT_DESTINATION,
+        "entry_points": {
+            "parse_discovery": "POST /api/v1/protocols/ucp/parse-discovery",
+            "parse_checkout": "POST /api/v1/protocols/ucp/parse-checkout",
+            "parse_after_sales": "POST /api/v1/protocols/ucp/parse-after-sales",
+            "discovery": "POST /api/v1/protocols/ucp/discovery",
+            "settle": "POST /api/v1/protocols/ucp/settle",
+            "after_sales": "POST /api/v1/protocols/ucp/after-sales",
+        },
+    }

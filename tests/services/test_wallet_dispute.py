@@ -1,8 +1,9 @@
-"""ADR-0017 Decision 16: wallet disputes on PaymentTask.dispute.
+"""ADR-0017 Decision 16: wallet disputes on ledger_entries.wallet_dispute.
 
 The reconciliation job calls ``open_dispute(entry_id, channel, reason)``.
 A disputed settlement uses that same method. Hang state is ``suspended``,
 which is neither success nor failure, until close unfreezes the entries.
+Payment tasks keep only a reference. Host tasks are not created.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from acn.core.entities.ledger_entry import (
     LedgerDirection,
     LedgerEntry,
     LedgerEntryStatus,
+    LedgerInvariantError,
     LedgerNotBackfillable,
 )
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
@@ -34,16 +36,19 @@ from acn.services.ledger_reconciliation import (
 from acn.services.ledger_reconciliation import (
     LedgerEntry as ReconciliationLedgerEntry,
 )
+from acn.services.ledger_service import LedgerService
 from acn.services.wallet_dispute import (
     ENTRY_RELEASED,
     ENTRY_SUSPENDED,
     ESCROW_ACCOUNT_RETURN,
     LEDGER_FAILURE_STATUS,
     LEDGER_SUCCESS_STATUS,
+    WALLET_DISPUTE_REF_KIND,
     DisputeSource,
     LedgerEntryPaymentTasks,
     LedgerRepositorySuspension,
-    MappingEntryPaymentTasks,
+    WalletDisputeError,
+    WalletDisputeRecord,
     dispute_host_id,
     wallet_dispute_service_for_manager,
 )
@@ -53,30 +58,6 @@ _NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 _SUCCESS_OR_FAILURE = frozenset(
     {LEDGER_SUCCESS_STATUS, LEDGER_FAILURE_STATUS, "success", "failure"}
 )
-
-
-class RecordingLedger:
-    """Ledger double. Suspended is stored as its own state."""
-
-    def __init__(self) -> None:
-        self.status: dict[str, str] = {}
-
-    async def suspend_entry(self, entry_id: str, *, dispute_id: str) -> str | None:
-        del dispute_id
-        self.status[entry_id] = ENTRY_SUSPENDED
-        return None
-
-    async def release_entry(
-        self,
-        entry_id: str,
-        *,
-        dispute_id: str,
-        prior_status: str | None = None,
-    ) -> None:
-        del dispute_id, prior_status
-        if self.status.get(entry_id) != ENTRY_SUSPENDED:
-            raise RuntimeError(f"{entry_id} is not suspended")
-        self.status[entry_id] = ENTRY_RELEASED
 
 
 async def _manager() -> PaymentTaskManager:
@@ -101,24 +82,104 @@ async def _seed(
     return task
 
 
+async def _ledger_row(
+    repo: InMemoryLedgerRepository,
+    entry_id: str,
+    *,
+    channel: LedgerChannel = LedgerChannel.STRIPE,
+    payment_task_id: str | None = None,
+    status: LedgerEntryStatus = LedgerEntryStatus.AWAITING_RECEIPT,
+    direction: LedgerDirection = LedgerDirection.DEBIT,
+    amount_unit: str | None = None,
+) -> LedgerEntry:
+    row = LedgerEntry(
+        idempotency_key=entry_id,
+        channel=channel,
+        direction=direction,
+        amount="10",
+        status=status,
+        payment_task_id=payment_task_id,
+        amount_unit=amount_unit,
+    )
+    await repo.insert(row)
+    return row
+
+
+def _service(
+    manager: PaymentTaskManager,
+    repo: InMemoryLedgerRepository,
+):
+    return wallet_dispute_service_for_manager(
+        manager,
+        suspension=LedgerRepositorySuspension(repo),
+        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
+        ledger=repo,
+    )
+
+
 def _assert_hang_is_open(state: str) -> None:
     assert state == ENTRY_SUSPENDED
     assert state not in _SUCCESS_OR_FAILURE
 
 
-async def test_reconciliation_mismatch_writes_payment_task_dispute() -> None:
+def _assert_reference_only(dispute: dict | None, entry_id: str) -> None:
+    assert dispute is not None
+    assert dispute["kind"] == WALLET_DISPUTE_REF_KIND
+    assert entry_id in dispute["ledger_entry_ids"]
+    assert "reason" not in dispute
+    assert "channel_result" not in dispute
+    assert "suspended_from" not in dispute
+
+
+def _legacy_body(
+    *,
+    dispute_id: str,
+    payment_task_id: str,
+    entry_ids: list[str],
+    status: str = "open",
+    channel: str = "stripe",
+) -> dict:
+    record = WalletDisputeRecord(
+        dispute_id=dispute_id,
+        payment_task_id=payment_task_id,
+        status=status,  # type: ignore[arg-type]
+        source=DisputeSource.RECONCILIATION_MISMATCH,
+        channel=channel,  # type: ignore[arg-type]
+        reason="amount_mismatch",
+        suspended_entry_ids=entry_ids,
+        suspended_from=dict.fromkeys(entry_ids, LedgerEntryStatus.AWAITING_RECEIPT.value),
+        entry_suspension=ENTRY_SUSPENDED if status == "open" else ENTRY_RELEASED,
+        ledger_suspension_applied=status == "open",
+        opened_at=_NOW,
+        closed_at=_NOW if status == "closed" else None,
+    )
+    return record.model_dump(mode="json")
+
+
+def _receipt(
+    entry_id: str,
+    *,
+    channel: LedgerChannel = LedgerChannel.STRIPE,
+) -> ChannelReceipt:
+    return ChannelReceipt(
+        idempotency_key=entry_id,
+        channel=channel,
+        direction=LedgerDirection.DEBIT,
+        amount="10",
+        channel_succeeded=True,
+    )
+
+
+async def test_reconciliation_mismatch_writes_ledger_dispute() -> None:
     manager = await _manager()
     task = await _seed(
         manager,
         description="reconcile me",
         status=PaymentTaskStatus.PAYMENT_CONFIRMED,
     )
-    ledger = RecordingLedger()
-    service = wallet_dispute_service_for_manager(
-        manager,
-        suspension=ledger,
-        entry_payment_tasks=MappingEntryPaymentTasks({"le-9": task.task_id}),
-    )
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-9", payment_task_id=task.task_id)
+    service = _service(manager, repo)
     job = LedgerReconciliationJob(
         ledger=InMemoryLedgerEntryView(
             [
@@ -153,7 +214,11 @@ async def test_reconciliation_mismatch_writes_payment_task_dispute() -> None:
     assert saved is not None
     assert saved.status == PaymentTaskStatus.PAYMENT_CONFIRMED
     assert saved.task_description == "reconcile me"
-    dispute = saved.dispute
+    _assert_reference_only(saved.dispute, "le-9")
+    stored = await repo.get_by_idempotency_key("le-9")
+    assert stored is not None
+    assert stored.status is LedgerEntryStatus.SUSPENDED
+    dispute = stored.wallet_dispute
     assert dispute is not None
     assert dispute["kind"] == "wallet_ledger"
     assert dispute["source"] == DisputeSource.RECONCILIATION_MISMATCH.value
@@ -163,9 +228,8 @@ async def test_reconciliation_mismatch_writes_payment_task_dispute() -> None:
     assert dispute["suspended_entry_ids"] == ["le-9"]
     _assert_hang_is_open(dispute["entry_suspension"])
     assert dispute["status"] not in _SUCCESS_OR_FAILURE
-    _assert_hang_is_open(ledger.status["le-9"])
 
-    other = wallet_dispute_service_for_manager(manager)
+    other = _service(manager, repo)
     tracked = await other.get_dispute(task.task_id)
     assert tracked is not None
     assert tracked.dispute_id == dispute["dispute_id"]
@@ -173,15 +237,21 @@ async def test_reconciliation_mismatch_writes_payment_task_dispute() -> None:
     _assert_hang_is_open(tracked.entry_suspension)
 
 
-async def test_disputed_settlement_writes_payment_task_dispute() -> None:
+async def test_disputed_settlement_writes_ledger_dispute() -> None:
     manager = await _manager()
     task = await _seed(
         manager,
         description="settled work",
         status=PaymentTaskStatus.PAYMENT_RELEASED,
     )
-    ledger = RecordingLedger()
-    service = wallet_dispute_service_for_manager(manager, suspension=ledger)
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(
+        repo,
+        "le-settle",
+        channel=LedgerChannel.PAYPAL,
+        payment_task_id=task.task_id,
+    )
+    service = _service(manager, repo)
 
     await service.open_dispute(
         "le-settle",
@@ -194,14 +264,16 @@ async def test_disputed_settlement_writes_payment_task_dispute() -> None:
     saved = await manager.get_task(task.task_id)
     assert saved is not None
     assert saved.status == PaymentTaskStatus.PAYMENT_RELEASED
-    dispute = saved.dispute
-    assert dispute is not None
-    assert dispute["source"] == DisputeSource.DISPUTED_SETTLEMENT.value
-    assert dispute["channel"] == "paypal"
-    assert dispute["suspended_entry_ids"] == ["le-settle"]
-    assert dispute["status"] == "open"
-    _assert_hang_is_open(dispute["entry_suspension"])
-    _assert_hang_is_open(ledger.status["le-settle"])
+    _assert_reference_only(saved.dispute, "le-settle")
+    stored = await repo.get_by_idempotency_key("le-settle")
+    assert stored is not None
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["source"] == DisputeSource.DISPUTED_SETTLEMENT.value
+    assert stored.wallet_dispute["channel"] == "paypal"
+    assert stored.wallet_dispute["suspended_entry_ids"] == ["le-settle"]
+    assert stored.wallet_dispute["status"] == "open"
+    _assert_hang_is_open(stored.wallet_dispute["entry_suspension"])
+    assert stored.status is LedgerEntryStatus.SUSPENDED
 
 
 @pytest.mark.parametrize(
@@ -224,8 +296,15 @@ async def test_external_close_unfreezes_without_escrow_return(
         description=f"{channel} settlement",
         status=PaymentTaskStatus.PAYMENT_RELEASED,
     )
-    ledger = RecordingLedger()
-    service = wallet_dispute_service_for_manager(manager, suspension=ledger)
+    repo = InMemoryLedgerRepository()
+    ledger_channel = LedgerChannel(channel)
+    await _ledger_row(
+        repo,
+        "le-ext",
+        channel=ledger_channel,
+        payment_task_id=task.task_id,
+    )
+    service = _service(manager, repo)
     await service.open_dispute(
         "le-ext",
         channel,
@@ -233,7 +312,9 @@ async def test_external_close_unfreezes_without_escrow_return(
         source=DisputeSource.DISPUTED_SETTLEMENT,
         payment_task_id=task.task_id,
     )
-    _assert_hang_is_open(ledger.status["le-ext"])
+    hung = await repo.get_by_idempotency_key("le-ext")
+    assert hung is not None
+    assert hung.status is LedgerEntryStatus.SUSPENDED
 
     closed = await service.close_dispute(
         task.task_id,
@@ -248,13 +329,15 @@ async def test_external_close_unfreezes_without_escrow_return(
     assert closed.channel_result.disposition == expected_disposition
     assert closed.channel_result.disposition != ESCROW_ACCOUNT_RETURN
     assert "钱回托管实户" not in closed.channel_result.disposition
-    assert ledger.status["le-ext"] == ENTRY_RELEASED
+    restored = await repo.get_by_idempotency_key("le-ext")
+    assert restored is not None
+    assert restored.status is LedgerEntryStatus.AWAITING_RECEIPT
+    assert restored.wallet_dispute is not None
+    assert restored.wallet_dispute["status"] == "closed"
     saved = await manager.get_task(task.task_id)
     assert saved is not None
     assert saved.status == PaymentTaskStatus.PAYMENT_RELEASED
-    assert saved.dispute is not None
-    assert saved.dispute["channel_result"]["returned_to_escrow_account"] is False
-    assert saved.dispute["entry_suspension"] == ENTRY_RELEASED
+    _assert_reference_only(saved.dispute, "le-ext")
 
 
 async def test_backend_credits_close_can_return_to_escrow_account() -> None:
@@ -264,8 +347,16 @@ async def test_backend_credits_close_can_return_to_escrow_account() -> None:
         description="credits settlement",
         status=PaymentTaskStatus.PAYMENT_RELEASED,
     )
-    ledger = RecordingLedger()
-    service = wallet_dispute_service_for_manager(manager, suspension=ledger)
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(
+        repo,
+        "le-credits",
+        channel=LedgerChannel.BACKEND_CREDITS,
+        payment_task_id=task.task_id,
+        direction=LedgerDirection.CREDIT,
+        amount_unit="credits",
+    )
+    service = _service(manager, repo)
     await service.open_dispute(
         "le-credits",
         "backend_credits",
@@ -284,10 +375,12 @@ async def test_backend_credits_close_can_return_to_escrow_account() -> None:
     assert closed.channel_result.disposition == ESCROW_ACCOUNT_RETURN
     assert closed.channel_result.returned_to_escrow_account is True
     assert closed.entry_suspension == ENTRY_RELEASED
-    assert ledger.status["le-credits"] == ENTRY_RELEASED
+    restored = await repo.get_by_idempotency_key("le-credits")
+    assert restored is not None
+    assert restored.status is LedgerEntryStatus.AWAITING_RECEIPT
 
 
-async def test_without_ledger_port_records_entry_ids_then_releases_them() -> None:
+async def test_without_ledger_refuses_and_does_not_write_redis_body() -> None:
     manager = await _manager()
     task = await _seed(
         manager,
@@ -296,59 +389,26 @@ async def test_without_ledger_port_records_entry_ids_then_releases_them() -> Non
     )
     service = wallet_dispute_service_for_manager(manager)
 
-    await service.open_dispute(
-        "le-note",
-        "stripe",
-        "amount_mismatch",
-        payment_task_id=task.task_id,
-    )
+    with pytest.raises(WalletDisputeError, match="durable ledger"):
+        await service.open_dispute(
+            "le-note",
+            "stripe",
+            "amount_mismatch",
+            payment_task_id=task.task_id,
+        )
 
-    opened = await service.get_dispute(task.task_id)
-    assert opened is not None
-    assert opened.suspended_entry_ids == ["le-note"]
-    assert opened.ledger_suspension_applied is False
-    _assert_hang_is_open(opened.entry_suspension)
-
-    closed = await service.close_dispute(
-        task.task_id,
-        reported_outcome="refunded",
-        funds_reversed=True,
-    )
-    assert closed.entry_suspension == ENTRY_RELEASED
-    assert closed.suspended_entry_ids == ["le-note"]
-    assert closed.channel_result is not None
-    assert closed.channel_result.disposition == "channel_refund"
-    assert closed.channel_result.returned_to_escrow_account is False
-
-
-class _MemoryLedger:
-    """Rows addressed by idempotency key. Not a second dispute store."""
-
-    def __init__(self, entries: list[LedgerEntry]) -> None:
-        self.rows = {entry.idempotency_key: entry for entry in entries}
-
-    async def get_by_idempotency_key(
-        self,
-        idempotency_key: str,
-        *,
-        session: object | None = None,
-    ) -> LedgerEntry | None:
-        del session
-        return self.rows.get(idempotency_key)
-
-    async def save(self, entry: LedgerEntry, *, session: object | None = None) -> None:
-        del session
-        self.rows[entry.idempotency_key] = entry
-
-
-def _receipt(entry_id: str) -> ChannelReceipt:
-    return ChannelReceipt(
-        idempotency_key=entry_id,
-        channel=LedgerChannel.STRIPE,
-        direction=LedgerDirection.DEBIT,
-        amount="10",
-        channel_succeeded=True,
-    )
+    saved = await manager.get_task(task.task_id)
+    assert saved is not None
+    assert saved.dispute is None
+    assert await manager.get_task(dispute_host_id("le-note")) is None
+    with pytest.raises(WalletDisputeError, match="durable ledger"):
+        await service.get_dispute(task.task_id)
+    with pytest.raises(WalletDisputeError, match="durable ledger"):
+        await service.close_dispute(
+            task.task_id,
+            reported_outcome="refunded",
+            funds_reversed=True,
+        )
 
 
 async def test_ledger_status_suspends_then_restores_pending() -> None:
@@ -358,24 +418,14 @@ async def test_ledger_status_suspends_then_restores_pending() -> None:
         description="ledger row",
         status=PaymentTaskStatus.PAYMENT_CONFIRMED,
     )
-    row = LedgerEntry(
-        idempotency_key="le-ledger",
-        channel=LedgerChannel.STRIPE,
-        direction=LedgerDirection.DEBIT,
-        amount="10",
-        status=LedgerEntryStatus.AWAITING_RECEIPT,
-        payment_task_id=task.task_id,
-    )
-    repo = _MemoryLedger([row])
-    service = wallet_dispute_service_for_manager(
-        manager,
-        suspension=LedgerRepositorySuspension(repo),  # type: ignore[arg-type]
-        entry_payment_tasks=LedgerEntryPaymentTasks(repo),  # type: ignore[arg-type]
-    )
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-ledger", payment_task_id=task.task_id)
+    service = _service(manager, repo)
 
     await service.open_dispute("le-ledger", "stripe", "amount_mismatch")
 
-    hung = repo.rows["le-ledger"]
+    hung = await repo.get_by_idempotency_key("le-ledger")
+    assert hung is not None
     assert hung.status is LedgerEntryStatus.SUSPENDED
     assert hung.status is not LedgerEntryStatus.SUCCEEDED
     assert hung.status is not LedgerEntryStatus.FAILED
@@ -389,8 +439,7 @@ async def test_ledger_status_suspends_then_restores_pending() -> None:
     _assert_hang_is_open(opened.entry_suspension)
     saved = await manager.get_task(task.task_id)
     assert saved is not None
-    assert saved.dispute is not None
-    assert saved.dispute["source"] == "reconciliation_mismatch"
+    _assert_reference_only(saved.dispute, "le-ledger")
     assert saved.status == PaymentTaskStatus.PAYMENT_CONFIRMED
 
     closed = await service.close_dispute(
@@ -398,7 +447,8 @@ async def test_ledger_status_suspends_then_restores_pending() -> None:
         reported_outcome="钱回托管实户",
         funds_reversed=True,
     )
-    restored = repo.rows["le-ledger"]
+    restored = await repo.get_by_idempotency_key("le-ledger")
+    assert restored is not None
     assert restored.status is LedgerEntryStatus.AWAITING_RECEIPT
     assert restored.status is not LedgerEntryStatus.SUCCEEDED
     assert restored.status is not LedgerEntryStatus.FAILED
@@ -439,7 +489,7 @@ def test_park_receipt_still_fills_pending_and_leaves_a_hang() -> None:
     assert hung.status is LedgerEntryStatus.SUCCEEDED
 
 
-async def test_credits_mismatch_opens_host_without_writing_payment_task_id() -> None:
+async def test_credits_mismatch_opens_on_the_entry_without_a_host() -> None:
     manager = await _manager()
     repo = InMemoryLedgerRepository()
     await repo.insert(
@@ -452,30 +502,23 @@ async def test_credits_mismatch_opens_host_without_writing_payment_task_id() -> 
             amount_unit="credits",
         )
     )
-    service = wallet_dispute_service_for_manager(
-        manager,
-        suspension=LedgerRepositorySuspension(repo),
-        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
-        ledger=repo,
-    )
+    service = _service(manager, repo)
 
     await service.open_dispute("credits-host", "backend_credits", "amount_mismatch")
 
     host_id = dispute_host_id("credits-host")
-    host = await manager.get_task(host_id)
-    assert host is not None
-    assert host.status == PaymentTaskStatus.CREATED
-    assert host.dispute is not None
-    assert host.dispute["status"] == "open"
-    assert host.dispute["suspended_entry_ids"] == ["credits-host"]
+    assert await manager.get_task(host_id) is None
     stored = await repo.get_by_idempotency_key("credits-host")
     assert stored is not None
     assert stored.payment_task_id is None
     assert stored.status is LedgerEntryStatus.SUSPENDED
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["status"] == "open"
+    assert stored.wallet_dispute["suspended_entry_ids"] == ["credits-host"]
 
     opened = await service.get_dispute("credits-host")
     assert opened is not None
-    assert opened.payment_task_id == host_id
+    assert opened.payment_task_id is None
     by_entry = await service.get_dispute(entry_id="credits-host")
     assert by_entry is not None
     assert by_entry.dispute_id == opened.dispute_id
@@ -490,9 +533,7 @@ async def test_credits_mismatch_opens_host_without_writing_payment_task_id() -> 
     assert restored is not None
     assert restored.payment_task_id is None
     assert restored.status is LedgerEntryStatus.AWAITING_RECEIPT
-    host_after = await manager.get_task(host_id)
-    assert host_after is not None
-    assert host_after.status == PaymentTaskStatus.CREATED
+    assert await manager.get_task(host_id) is None
 
 
 async def test_real_payment_task_id_is_used_instead_of_a_host() -> None:
@@ -514,23 +555,19 @@ async def test_real_payment_task_id_is_used_instead_of_a_host() -> None:
             amount_unit="credits",
         )
     )
-    service = wallet_dispute_service_for_manager(
-        manager,
-        suspension=LedgerRepositorySuspension(repo),
-        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
-        ledger=repo,
-    )
+    service = _service(manager, repo)
 
     await service.open_dispute("credits-real", "backend_credits", "amount_mismatch")
 
     saved = await manager.get_task(task.task_id)
     assert saved is not None
-    assert saved.dispute is not None
-    assert saved.dispute["status"] == "open"
+    _assert_reference_only(saved.dispute, "credits-real")
     assert await manager.get_task(dispute_host_id("credits-real")) is None
     stored = await repo.get_by_idempotency_key("credits-real")
     assert stored is not None
     assert stored.payment_task_id == task.task_id
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["status"] == "open"
 
     opened = await service.get_dispute(entry_id="credits-real")
     assert opened is not None
@@ -560,21 +597,321 @@ async def test_stored_host_prefix_is_not_treated_as_payment_identity() -> None:
             amount_unit="credits",
         )
     )
-    service = wallet_dispute_service_for_manager(
-        manager,
-        suspension=LedgerRepositorySuspension(repo),
-        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
-        ledger=repo,
-    )
+    service = _service(manager, repo)
 
     await service.open_dispute("credits-legacy", "backend_credits", "amount_mismatch")
 
-    host = await manager.get_task(dispute_host_id("credits-legacy"))
-    assert host is not None
-    assert host.dispute is not None
+    assert await manager.get_task(dispute_host_id("credits-legacy")) is None
     stored = await repo.get_by_idempotency_key("credits-legacy")
     assert stored is not None
-    assert stored.payment_task_id == dispute_host_id("credits-legacy")
+    assert stored.wallet_dispute is not None
     opened = await service.get_dispute("credits-legacy")
     assert opened is not None
-    assert opened.payment_task_id == dispute_host_id("credits-legacy")
+    assert opened.payment_task_id is None
+    assert opened.dispute_id == stored.wallet_dispute["dispute_id"]
+
+
+async def test_closed_dispute_cannot_be_reopened() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-close")
+    service = _service(manager, repo)
+    await service.open_dispute("le-close", "stripe", "amount_mismatch")
+    closed = await service.close_dispute(
+        entry_id="le-close",
+        reported_outcome="refunded",
+        funds_reversed=True,
+    )
+    row = await repo.get_by_idempotency_key("le-close")
+    assert row is not None
+    row.wallet_dispute = {
+        **(row.wallet_dispute or {}),
+        "status": "open",
+        "closed_at": None,
+        "channel_result": None,
+        "entry_suspension": ENTRY_SUSPENDED,
+    }
+    with pytest.raises(LedgerInvariantError, match="cannot be reopened"):
+        await repo.write_wallet_dispute(row)
+    kept = await repo.get_by_idempotency_key("le-close")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "closed"
+    assert kept.wallet_dispute["dispute_id"] == closed.dispute_id
+
+
+async def test_copy_moves_payment_task_and_host_bodies_onto_entries() -> None:
+    manager = await _manager()
+    task = await _seed(
+        manager,
+        description="legacy body",
+        status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+    )
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-copy", payment_task_id=task.task_id)
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="credits-copy",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            amount_unit="credits",
+        )
+    )
+    task.dispute = _legacy_body(
+        dispute_id="disp-real",
+        payment_task_id=task.task_id,
+        entry_ids=["le-copy"],
+    )
+    await manager._save_task(task)
+    host_id = dispute_host_id("credits-copy")
+    host = PaymentTask(
+        task_id=host_id,
+        buyer_agent="ledger-reconciliation",
+        seller_agent="ledger-reconciliation",
+        task_description="legacy host",
+        amount="10",
+        status=PaymentTaskStatus.CREATED,
+        dispute=_legacy_body(
+            dispute_id="disp-host",
+            payment_task_id=host_id,
+            entry_ids=["credits-copy"],
+            channel="backend_credits",
+        ),
+    )
+    await manager._save_task(host)
+
+    service = _service(manager, repo)
+    await service.copy_existing_disputes()
+
+    real_row = await repo.get_by_idempotency_key("le-copy")
+    host_row = await repo.get_by_idempotency_key("credits-copy")
+    assert real_row is not None and real_row.wallet_dispute is not None
+    assert real_row.wallet_dispute["dispute_id"] == "disp-real"
+    assert host_row is not None and host_row.wallet_dispute is not None
+    assert host_row.wallet_dispute["dispute_id"] == "disp-host"
+    assert host_row.payment_task_id is None
+    saved = await manager.get_task(task.task_id)
+    assert saved is not None
+    _assert_reference_only(saved.dispute, "le-copy")
+    opened = await service.get_dispute(entry_id="credits-copy")
+    assert opened is not None
+    assert opened.dispute_id == "disp-host"
+
+
+async def test_copy_close_wins_over_an_open_source() -> None:
+    manager = await _manager()
+    task = await _seed(
+        manager,
+        description="close wins",
+        status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+    )
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-win", payment_task_id=task.task_id)
+    row = await repo.get_by_idempotency_key("le-win")
+    assert row is not None
+    row.wallet_dispute = _legacy_body(
+        dispute_id="disp-win",
+        payment_task_id=task.task_id,
+        entry_ids=["le-win"],
+        status="closed",
+    )
+    await repo.save(row)
+    task.dispute = _legacy_body(
+        dispute_id="disp-win",
+        payment_task_id=task.task_id,
+        entry_ids=["le-win"],
+        status="open",
+    )
+    await manager._save_task(task)
+
+    service = _service(manager, repo)
+    await service.copy_existing_disputes()
+
+    stored = await repo.get_by_idempotency_key("le-win")
+    assert stored is not None
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["status"] == "closed"
+
+
+async def test_copy_keeps_terminal_status_and_writes_the_body() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="credits-done",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            amount_unit="credits",
+        )
+    )
+    done = await repo.get_by_idempotency_key("credits-done")
+    assert done is not None
+    done.status = LedgerEntryStatus.SUCCEEDED
+    await repo.save(done)
+    host_id = dispute_host_id("credits-done")
+    host = PaymentTask(
+        task_id=host_id,
+        buyer_agent="ledger-reconciliation",
+        seller_agent="ledger-reconciliation",
+        task_description="terminal host",
+        amount="10",
+        status=PaymentTaskStatus.CREATED,
+        dispute=_legacy_body(
+            dispute_id="disp-done",
+            payment_task_id=host_id,
+            entry_ids=["credits-done"],
+            channel="backend_credits",
+        ),
+    )
+    await manager._save_task(host)
+    service = _service(manager, repo)
+    await service.copy_existing_disputes()
+
+    stored = await repo.get_by_idempotency_key("credits-done")
+    assert stored is not None
+    assert stored.status is LedgerEntryStatus.SUCCEEDED
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["dispute_id"] == "disp-done"
+
+
+async def test_copy_splits_a_multi_entry_dispute() -> None:
+    manager = await _manager()
+    task = await _seed(
+        manager,
+        description="two entries",
+        status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+    )
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-a", payment_task_id=task.task_id)
+    await _ledger_row(repo, "le-b", payment_task_id=task.task_id)
+    task.dispute = _legacy_body(
+        dispute_id="disp-multi",
+        payment_task_id=task.task_id,
+        entry_ids=["le-a", "le-b"],
+    )
+    await manager._save_task(task)
+    service = _service(manager, repo)
+    await service.copy_existing_disputes()
+
+    first = await repo.get_by_idempotency_key("le-a")
+    second = await repo.get_by_idempotency_key("le-b")
+    assert first is not None and first.wallet_dispute is not None
+    assert second is not None and second.wallet_dispute is not None
+    assert first.wallet_dispute["dispute_id"] == "disp-multi:le-a"
+    assert second.wallet_dispute["dispute_id"] == "disp-multi:le-b"
+    saved = await manager.get_task(task.task_id)
+    assert saved is not None
+    assert saved.dispute is not None
+    assert saved.dispute["kind"] == WALLET_DISPUTE_REF_KIND
+    assert saved.dispute["ledger_entry_ids"] == ["le-a", "le-b"]
+    assert saved.dispute["dispute_ids"] == ["disp-multi:le-a", "disp-multi:le-b"]
+
+
+async def test_reference_write_failure_fails_open_and_rolls_back() -> None:
+    manager = await _manager()
+    task = await _seed(
+        manager,
+        description="ref fail",
+        status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+    )
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-ref", payment_task_id=task.task_id)
+    service = _service(manager, repo)
+
+    async def _boom(payment_task_id: str, dispute: dict) -> None:
+        del payment_task_id, dispute
+        raise RuntimeError("redis unavailable")
+
+    service._disputes.write_dispute = _boom  # type: ignore[method-assign]
+    with pytest.raises(WalletDisputeError, match="dispute reference"):
+        await service.open_dispute(
+            "le-ref",
+            "stripe",
+            "amount_mismatch",
+            payment_task_id=task.task_id,
+        )
+    stored = await repo.get_by_idempotency_key("le-ref")
+    assert stored is not None
+    assert stored.wallet_dispute is None
+    assert stored.status is LedgerEntryStatus.AWAITING_RECEIPT
+    saved = await manager.get_task(task.task_id)
+    assert saved is not None
+    assert saved.dispute is None
+    assert await service.get_dispute(task.task_id) is None
+    assert await service.get_dispute(entry_id="le-ref") is None
+
+
+async def test_park_and_backfill_keep_wallet_dispute() -> None:
+    repo = InMemoryLedgerRepository()
+    body = _legacy_body(
+        dispute_id="disp-keep",
+        payment_task_id="pay-keep",
+        entry_ids=["le-keep"],
+        status="closed",
+    )
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="le-keep",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            amount_unit="credits",
+            wallet_dispute=body,
+        )
+    )
+    service = LedgerService(repo)
+    receipt = ChannelReceipt(
+        idempotency_key="le-keep",
+        channel=LedgerChannel.BACKEND_CREDITS,
+        direction=LedgerDirection.CREDIT,
+        amount="10",
+        channel_succeeded=True,
+        amount_unit="credits",
+    )
+    await service.note_receipt_arrived(receipt, now=_NOW)
+    parked = await repo.get_by_idempotency_key("le-keep")
+    assert parked is not None
+    assert parked.wallet_dispute is not None
+    assert parked.wallet_dispute["dispute_id"] == "disp-keep"
+    await service.backfill_from_receipt(receipt, now=_NOW)
+    filled = await repo.get_by_idempotency_key("le-keep")
+    assert filled is not None
+    assert filled.status is LedgerEntryStatus.SUCCEEDED
+    assert filled.wallet_dispute is not None
+    assert filled.wallet_dispute["dispute_id"] == "disp-keep"
+
+    expire_body = _legacy_body(
+        dispute_id="disp-expire",
+        payment_task_id="pay-expire",
+        entry_ids=["le-expire"],
+        status="closed",
+        channel="backend_credits",
+    )
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="le-expire",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            amount_unit="credits",
+            created_at=_NOW,
+            updated_at=_NOW,
+            wallet_dispute=expire_body,
+        )
+    )
+    expired = await service.expire_pending(
+        now=_NOW,
+        deadline=_NOW,
+    )
+    assert any(row.idempotency_key == "le-expire" for row in expired)
+    timed_out = await repo.get_by_idempotency_key("le-expire")
+    assert timed_out is not None
+    assert timed_out.status is LedgerEntryStatus.FAILED
+    assert timed_out.wallet_dispute is not None
+    assert timed_out.wallet_dispute["dispute_id"] == "disp-expire"

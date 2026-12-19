@@ -766,18 +766,18 @@ async def test_credits_mismatch_does_not_abort_the_batch() -> None:
     result = await job.run_once(_NOW)
     assert result.flagged
     host = await manager.get_task("ledger-dispute:credits-miss")
-    assert host is not None
-    assert host.dispute is not None
-    assert host.dispute["status"] == "open"
+    assert host is None
     matched_ids = {row.entry_id for row in result.matched}
     assert "stripe-miss" in matched_ids
     credits_after = await ledger_repo.get_by_idempotency_key("credits-miss")
     assert credits_after is not None
     assert credits_after.status is LedgerEntryStatus.SUCCEEDED
     assert credits_after.payment_task_id is None
+    assert credits_after.wallet_dispute is not None
+    assert credits_after.wallet_dispute["status"] == "open"
     opened = await disputes.get_dispute("credits-miss")
     assert opened is not None
-    assert opened.payment_task_id == "ledger-dispute:credits-miss"
+    assert opened.payment_task_id is None
     closed = await disputes.close_dispute(
         "credits-miss",
         reported_outcome="credits restored",

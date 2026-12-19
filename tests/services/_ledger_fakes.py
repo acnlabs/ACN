@@ -17,6 +17,7 @@ from acn.core.entities.ledger_entry import (
     LedgerEntry,
     LedgerEntryNotFound,
     LedgerEntryStatus,
+    LedgerInvariantError,
     RecoveryIntent,
     ensure_insertable,
     receipt_payload_is_empty,
@@ -84,6 +85,27 @@ class InMemoryLedgerRepository(ILedgerRepository):
                     raise LedgerChannelEventConflict(
                         "channel event already booked to another order"
                     )
+        self._rows[entry.idempotency_key] = deepcopy(entry)
+
+    async def write_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: object = None,
+    ) -> None:
+        del session
+        stored = self._rows.get(entry.idempotency_key)
+        if stored is None:
+            raise LedgerEntryNotFound(entry.idempotency_key)
+        current = stored.wallet_dispute if isinstance(stored.wallet_dispute, dict) else None
+        incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
+        if (
+            current is not None
+            and current.get("status") == "closed"
+            and incoming is not None
+            and incoming.get("status") == "open"
+        ):
+            raise LedgerInvariantError("closed wallet dispute cannot be reopened")
         self._rows[entry.idempotency_key] = deepcopy(entry)
 
     async def list_pending_due(

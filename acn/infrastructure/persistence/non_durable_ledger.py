@@ -107,3 +107,12 @@ class NonDurableLedgerRepository(ILedgerRepository):
     ) -> LedgerEntry | None:
         del channel_event_id, session
         self._refuse()
+
+    async def write_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
+        del entry, session
+        self._refuse()

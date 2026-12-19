@@ -121,6 +121,7 @@ async def _suspending_disputes(
         manager,
         suspension=LedgerRepositorySuspension(repo),  # type: ignore[arg-type]
         entry_payment_tasks=LedgerEntryPaymentTasks(repo),  # type: ignore[arg-type]
+        ledger=repo,  # type: ignore[arg-type]
     )
     return service, manager, task, repo
 
@@ -270,13 +271,18 @@ async def test_mismatch_opens_dispute_without_creating_a_dispute_table() -> None
     assert saved.status == PaymentTaskStatus.PAYMENT_CONFIRMED
     dispute = saved.dispute
     assert dispute is not None
-    assert dispute["kind"] == "wallet_ledger"
-    assert dispute["source"] == "reconciliation_mismatch"
-    assert dispute["status"] == "open"
-    assert dispute["channel"] == "stripe"
-    assert dispute["reason"] == "amount_mismatch"
-    assert dispute["suspended_entry_ids"] == ["le-9"]
-    assert dispute["entry_suspension"] == "suspended"
+    assert dispute["kind"] == "wallet_ledger_ref"
+    assert dispute["ledger_entry_ids"] == ["le-9"]
+    assert "reason" not in dispute
+    body = repo.rows["le-9"].wallet_dispute
+    assert body is not None
+    assert body["kind"] == "wallet_ledger"
+    assert body["source"] == "reconciliation_mismatch"
+    assert body["status"] == "open"
+    assert body["channel"] == "stripe"
+    assert body["reason"] == "amount_mismatch"
+    assert body["suspended_entry_ids"] == ["le-9"]
+    assert body["entry_suspension"] == "suspended"
     assert repo.rows["le-9"].status is LedgerEntryStatus.SUSPENDED
     text = _module_source()
     assert "RoutedDisputeOpener" not in text
@@ -435,10 +441,14 @@ async def test_external_mismatch_is_not_a_return_to_custody(channel_type: str) -
     assert saved.status == PaymentTaskStatus.PAYMENT_CONFIRMED
     dispute = saved.dispute
     assert dispute is not None
-    assert dispute["channel"] == channel_type
-    assert dispute["status"] == "open"
-    assert dispute["channel_result"] is None
-    assert "return_to_escrow_account" not in dispute["reason"]
+    assert dispute["kind"] == "wallet_ledger_ref"
+    assert dispute["ledger_entry_ids"] == ["le-ext"]
+    body = repo.rows["le-ext"].wallet_dispute
+    assert body is not None
+    assert body["channel"] == channel_type
+    assert body["status"] == "open"
+    assert body["channel_result"] is None
+    assert "return_to_escrow_account" not in body["reason"]
     assert repo.rows["le-ext"].status is LedgerEntryStatus.SUSPENDED
     assert "returned_to_custody_account" not in ReconciliationEntry.__dataclass_fields__
 
@@ -779,8 +789,12 @@ async def test_unmatched_unscoped_row_opens_one_formal_dispute() -> None:
     assert saved is not None
     assert saved.status == PaymentTaskStatus.PAYMENT_CONFIRMED
     assert saved.dispute is not None
-    assert saved.dispute["suspended_entry_ids"] == ["idem-miss"]
-    assert saved.dispute["reason"] == "missing_on_channel"
+    assert saved.dispute["kind"] == "wallet_ledger_ref"
+    assert saved.dispute["ledger_entry_ids"] == ["idem-miss"]
+    body = repo.rows["idem-miss"].wallet_dispute
+    assert body is not None
+    assert body["suspended_entry_ids"] == ["idem-miss"]
+    assert body["reason"] == "missing_on_channel"
 
 
 async def test_repository_view_leaves_account_identifier_empty() -> None:
