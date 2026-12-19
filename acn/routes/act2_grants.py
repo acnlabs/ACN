@@ -18,7 +18,7 @@ from fastapi import APIRouter, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
-from ..auth.middleware import verify_token
+from ..auth.middleware import verify_validated_token
 from ..core.errors import ACN_DEFAULT_RESPONSES, ACNHTTPError, ErrorCode
 from ..core.exceptions import AgentNotFoundException
 from ..services.act2_grant_service import (
@@ -123,7 +123,7 @@ async def _human_payload(
             scheme="Bearer",
             credentials=authorization[7:],
         )
-    payload = await verify_token(request, credentials)
+    payload = await verify_validated_token(request, credentials)
     token_type = str(payload.get("type") or "")
     if token_type == "agent":
         raise ACNHTTPError(
