@@ -31,6 +31,11 @@ from .session_service import SessionEntry, SessionService
 from .subnet_service import SubnetService
 from .task_service import TaskNotFoundException, TaskService, TaskStatusConflict
 from .wallet_client import OrgWalletSummary, WalletClient
+from .wallet_dispute import (
+    WalletDisputeError,
+    WalletDisputeService,
+    wallet_dispute_service_for_manager,
+)
 
 __all__ = [
     "AgentService",
@@ -62,4 +67,7 @@ __all__ = [
     "TaskStatusConflict",
     "OrgWalletSummary",
     "WalletClient",
+    "WalletDisputeError",
+    "WalletDisputeService",
+    "wallet_dispute_service_for_manager",
 ]

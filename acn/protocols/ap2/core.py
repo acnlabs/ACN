@@ -822,6 +822,28 @@ class PaymentTaskManager:
 
         return task
 
+    async def set_dispute(self, task_id: str, dispute: dict | None) -> PaymentTask:
+        """Persist ``PaymentTask.dispute`` through the existing task write.
+
+        Wallet-layer disputes call this so they do not touch Redis
+        themselves. ``status`` is left unchanged: this is not an
+        ADR-0010 arbitration transition, and it does not rewrite the
+        meaning of the dispute field.
+        """
+        task = await self.get_task(task_id)
+        if not task:
+            raise ValueError(f"Task not found: {task_id}")
+
+        task.dispute = dispute
+        await self._save_task(task)
+        dispute_status = dispute.get("status") if dispute else None
+        await self._audit_log(
+            task_id=task_id,
+            event="dispute_updated",
+            data={"dispute_status": dispute_status},
+        )
+        return task
+
     # ------------------------------------------------------------------ #
     # Store settlement bridge (ADR-0009 P1-A)
     # ------------------------------------------------------------------ #

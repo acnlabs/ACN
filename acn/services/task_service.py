@@ -22,6 +22,7 @@ from ..core.exceptions import SubnetNotFoundException
 from ..core.interfaces import (
     IAgentRepository,
     IEscrowProvider,
+    ILedgerRepository,
     ISettlementOutboxRepository,
     ISubnetRepository,
     ITaskRepository,
@@ -32,6 +33,7 @@ from ..infrastructure.task_pool import TaskPool
 from ..protocols.ap2 import PaymentTaskManager, WebhookEventType, WebhookService
 from ..protocols.ap2.core import PLATFORM_CURRENCIES
 from .activity_service import ActivityService
+from .ledger_service import entry_for_settlement_event
 from .subnet_service import SubnetService
 
 if TYPE_CHECKING:
@@ -278,6 +280,7 @@ class TaskService:
         settlement_outbox: ISettlementOutboxRepository | None = None,
         unit_of_work: IUnitOfWork | None = None,
         outbox_enqueue_required: bool = True,
+        ledger_repository: ILedgerRepository | None = None,
     ):
         """
         Initialize Task Service
@@ -318,6 +321,11 @@ class TaskService:
                 the two dependencies above. Production should always
                 run True; the flag exists so an on-call operator can
                 disarm the new write path without a redeploy.
+            ledger_repository: PostgreSQL ledger. When set, a settlement
+                win inserts one awaiting-receipt entry in the same
+                transaction as the outbox row, using the outbox event id
+                as the idempotency key. None means no ledger write.
+                Redis is not a substitute.
         """
         self.repository = repository
         self.task_pool = task_pool or TaskPool(repository)
@@ -337,6 +345,7 @@ class TaskService:
         self.settlement_outbox = settlement_outbox
         self.unit_of_work = unit_of_work
         self.outbox_enqueue_required = outbox_enqueue_required
+        self.ledger_repository = ledger_repository
 
     async def _refresh_agent_performance(self, agent_id: str | None) -> None:
         """Best-effort denorm of ``metadata.performance`` after settle.
@@ -2063,6 +2072,8 @@ class TaskService:
             assert self.settlement_outbox is not None  # noqa: S101 — narrows for type checker
             assert self.unit_of_work is not None  # noqa: S101 — narrows for type checker
             event = self._build_review_pass_event(task, approver_id, notes)
+            ledger_entry = None
+            ledger_inserted = False
             try:
                 async with self.unit_of_work.transaction() as session:
                     won = await self.repository.compare_and_save(
@@ -2072,13 +2083,20 @@ class TaskService:
                     )
                     if won:
                         await self.settlement_outbox.enqueue(event, session=session)
+                        if self.ledger_repository is not None:
+                            ledger_entry = entry_for_settlement_event(event)
+                            if ledger_entry is not None:
+                                ledger_inserted = await self.ledger_repository.insert(
+                                    ledger_entry,
+                                    session=session,
+                                )
                     # Lost-race branch falls through: tx exits with no
                     # dirty changes; the empty commit is harmless and
                     # cheaper than threading rollback through the UoW.
             except Exception as exc:
                 # The saga's atomicity guarantee: if we reach here,
-                # neither the CAS nor the enqueue committed. The
-                # caller sees 500 and we expect a retry.
+                # neither the CAS, the enqueue, nor the ledger insert
+                # committed. The caller sees 500 and we expect a retry.
                 logger.error(
                     "complete_task_saga_failed",
                     task_id=task_id,
@@ -2100,6 +2118,15 @@ class TaskService:
                     event_id=event.event_id,
                     step_status=event.step_status,
                 )
+                if ledger_entry is not None:
+                    logger.info(
+                        "ledger_entry_with_settlement",
+                        task_id=task_id,
+                        event_id=event.event_id,
+                        idempotency_key=ledger_entry.idempotency_key,
+                        inserted=ledger_inserted,
+                        status=ledger_entry.status.value,
+                    )
         else:
             # Legacy path — repository opens / commits its own
             # transaction; no outbox row.

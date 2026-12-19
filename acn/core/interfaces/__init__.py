@@ -19,8 +19,13 @@ from .join_flow_event_publisher import (
     JoinFlowEventType,
     JoinFlowEventVia,
 )
+from .ledger_repository import ILedgerRepository
 from .org_knowledge import IOrgKnowledge
 from .org_repository import IOrgRepository
+from .payment_channel_binding_repository import (
+    IPaymentChannelBindingRepository,
+    PaymentChannelBinding,
+)
 from .settlement_outbox_repository import (
     ISettlementOutboxRepository,
     SettlementEvent,
@@ -40,6 +45,11 @@ from .task_provider import (
 )
 from .task_repository import ITaskRepository
 from .unit_of_work import IUnitOfWork
+from .wallet_dispute import (
+    EntryPaymentTaskPort,
+    LedgerEntrySuspensionPort,
+    PaymentTaskDisputePort,
+)
 from .work_pattern import IWorkPattern
 from .workspace_repository import IWorkspaceRepository
 
@@ -51,11 +61,14 @@ __all__ = [
     "AllowlistEntry",
     "IFollowRepository",
     "IJoinFlowEventPublisher",
+    "ILedgerRepository",
     "JoinFlowEventTrigger",
     "JoinFlowEventType",
     "JoinFlowEventVia",
     "IOrgKnowledge",
     "IOrgRepository",
+    "IPaymentChannelBindingRepository",
+    "PaymentChannelBinding",
     "ISettlementOutboxRepository",
     "SettlementEvent",
     "ISubnetAllowlistRepository",
@@ -71,6 +84,9 @@ __all__ = [
     "TaskSubmission",
     "TaskView",
     "IUnitOfWork",
+    "EntryPaymentTaskPort",
+    "LedgerEntrySuspensionPort",
+    "PaymentTaskDisputePort",
     "IWorkPattern",
     "IWorkspaceRepository",
     "IEscrowProvider",
