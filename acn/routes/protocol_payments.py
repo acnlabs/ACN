@@ -1,11 +1,12 @@
-"""HTTP routes for ACP, UCP, and Machine Payments Protocol.
+"""HTTP routes for ACP, UCP, ACT 2.0, and Machine Payments Protocol.
 
 Handlers stay thin. Parse and settle call the existing protocol
 libraries. ACP and UCP remain human-in-the-loop: settle does not
 charge until the caller passes the existing human confirmation
-flags. MPP here is Machine Payments Protocol, not AP2's Merchant
-Payment Processor. ACN books and issues instructions; it does not
-hold coins.
+flags. ACT 2.0 L2/L3 unattended charge stays grant-gated inside
+``Act2Protocol``. MPP here is Machine Payments Protocol, not AP2's
+Merchant Payment Processor. ACN books and issues instructions; it
+does not hold coins.
 """
 
 from __future__ import annotations
@@ -26,6 +27,13 @@ from ..protocols.acp import (
     SETTLEMENT_DESTINATION as ACP_SETTLEMENT_DESTINATION,
 )
 from ..protocols.acp import AcpProtocol, AcpRejected, AcpSettlement
+from ..protocols.act2 import (
+    PROTOCOL_DISPLAY_NAME as ACT2_DISPLAY_NAME,
+)
+from ..protocols.act2 import (
+    SETTLEMENT_DESTINATION as ACT2_SETTLEMENT_DESTINATION,
+)
+from ..protocols.act2 import Act2Protocol, Act2Rejected, Act2Settlement
 from ..protocols.ap2.core import PaymentTask
 from ..protocols.machine_payments import (
     AP2_MERCHANT_PAYMENT_PROCESSOR_NOTE,
@@ -64,6 +72,7 @@ logger = structlog.get_logger()
 _PROTOCOL_REJECTED = (
     AcpRejected,
     UcpRejected,
+    Act2Rejected,
     MachinePaymentRejected,
 )
 
@@ -76,6 +85,11 @@ def get_acp_protocol(request: Request) -> AcpProtocol:
 def get_ucp_protocol(request: Request) -> UcpProtocol:
     """Return the lifespan-wired UCP protocol instance."""
     return _require_state(request, "ucp_protocol", UcpProtocol)
+
+
+def get_act2_protocol(request: Request) -> Act2Protocol:
+    """Return the lifespan-wired ACT 2.0 protocol instance."""
+    return _require_state(request, "act2_protocol", Act2Protocol)
 
 
 def get_machine_payments_protocol(request: Request) -> MachinePaymentsProtocol:
@@ -167,6 +181,32 @@ class UcpAfterSalesRequest(BaseModel):
         return check_dict_size_64k("order_payload", v)
 
 
+class Act2ParseRequest(BaseModel):
+    token_payload: dict[str, Any]
+
+    @field_validator("token_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("token_payload", v)
+
+
+class Act2SettleRequest(BaseModel):
+    token_payload: dict[str, Any]
+    amount: str = Field(..., max_length=64)
+    currency: str = Field(..., max_length=16)
+    payment_task_id: str = Field(..., max_length=128)
+    idempotency_key: str = Field(..., max_length=128)
+    out_trade_no: str | None = Field(default=None, max_length=128)
+    spent_amount: str = Field(default="0", max_length=64)
+    used_count: int = Field(default=0, ge=0)
+    acn_grant_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("token_payload")
+    @classmethod
+    def _payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return check_dict_size_64k("token_payload", v)
+
+
 class MppChallengeParseRequest(BaseModel):
     status_code: int = Field(default=402, ge=100, le=599)
     challenge_headers: dict[str, str]
@@ -196,12 +236,13 @@ async def list_protocols(
     request: Request,
     _caller: AgentApiKeyDep,
 ) -> dict[str, Any]:
-    """List the mounted commerce protocols and their HTTP entry points."""
+    """List the four mounted commerce protocols and their HTTP entry points."""
     del request
     return {
         "protocols": [
             _acp_descriptor(),
             _ucp_descriptor(),
+            _act2_descriptor(),
             _mpp_descriptor(),
         ]
     }
@@ -401,6 +442,69 @@ async def settle_ucp_after_sales(
     return _ucp_settlement(result)
 
 
+@router.get("/act2")
+@limiter.limit("60/minute")
+async def get_act2_protocol_info(
+    request: Request,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Read ACT 2.0 protocol metadata. A parsed token is not payment."""
+    del request
+    return _act2_descriptor()
+
+
+@router.post("/act2/parse")
+@limiter.limit("60/minute")
+async def parse_act2_token(
+    request: Request,
+    body: Act2ParseRequest,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Parse an ACT 2.0 payment token. The parse itself is not payment."""
+    protocol = get_act2_protocol(request)
+    try:
+        grant = protocol.parse(body.token_payload)
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return {
+        "protocol": ACT2_DISPLAY_NAME,
+        "delegation_id": grant.delegation_id,
+        "authorization_level": grant.authorization_level,
+        "delegation_mode": grant.delegation_mode,
+        "currency": grant.currency,
+        "status": grant.status,
+        "instrument_bound": grant.instrument_bound,
+        "payment_success": False,
+    }
+
+
+@router.post("/act2/settle")
+@limiter.limit("30/minute")
+async def settle_act2_authorization(
+    request: Request,
+    body: Act2SettleRequest,
+    agent_info: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Settle ACT 2.0 through ``Act2Protocol.settle``. Grant gate stays in the library."""
+    protocol = get_act2_protocol(request)
+    await _require_buyer_task(get_payment_tasks(), body.payment_task_id, agent_info)
+    try:
+        result = await protocol.settle(
+            token_payload=body.token_payload,
+            amount=body.amount,
+            currency=body.currency,
+            payment_task_id=body.payment_task_id,
+            idempotency_key=body.idempotency_key,
+            out_trade_no=body.out_trade_no,
+            spent_amount=body.spent_amount,
+            used_count=body.used_count,
+            unattended_grant_id=body.acn_grant_id,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _act2_settlement(result)
+
+
 @router.get("/mpp")
 @limiter.limit("60/minute")
 async def get_mpp_protocol_info(
@@ -547,6 +651,22 @@ def _ucp_settlement(result: UcpSettlement) -> dict[str, Any]:
     return payload
 
 
+def _act2_settlement(result: Act2Settlement) -> dict[str, Any]:
+    payload = {
+        "protocol": ACT2_DISPLAY_NAME,
+        "verdict": result.verdict,
+        "reason": result.reason,
+        "settlement_destination": result.settlement_destination,
+        "channel": result.channel.value if result.channel else None,
+        "authorization_level": (
+            result.authorization.authorization_level if result.authorization is not None else None
+        ),
+    }
+    payload.update(_task_fields(result.payment_task))
+    payload.update(_ledger_fields(result.ledger_entry))
+    return payload
+
+
 def _mpp_settlement(result: MachinePaymentSettlement) -> dict[str, Any]:
     payload = {
         "protocol": MPP_DISPLAY_NAME,
@@ -638,6 +758,20 @@ def _ucp_descriptor() -> dict[str, Any]:
             "discovery": "POST /api/v1/protocols/ucp/discovery",
             "settle": "POST /api/v1/protocols/ucp/settle",
             "after_sales": "POST /api/v1/protocols/ucp/after-sales",
+        },
+    }
+
+
+def _act2_descriptor() -> dict[str, Any]:
+    return {
+        "protocol": ACT2_DISPLAY_NAME,
+        "module": "acn.protocols.act2",
+        "human_in_the_loop": False,
+        "unattended_requires_grant": True,
+        "settlement_destination": ACT2_SETTLEMENT_DESTINATION,
+        "entry_points": {
+            "parse": "POST /api/v1/protocols/act2/parse",
+            "settle": "POST /api/v1/protocols/act2/settle",
         },
     }
 

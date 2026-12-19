@@ -327,6 +327,7 @@ class ErrorCode(StrEnum):
     # ``details`` shape per the cross-module schema contract.
     STORE_SETTLEMENT_SELLER_NOT_PAYABLE = "store_settlement_seller_not_payable"
     STORE_SETTLEMENT_NOT_FOUND = "store_settlement_not_found"
+    ACT2_GRANT_NOT_FOUND = "act2_grant_not_found"
 
     # ===== Cross-module auth/permission/validation (sprint row #2b) =====
     # Shared by ``registry``, ``subnets``, and ``tasks`` routes.
@@ -486,6 +487,9 @@ _DEFAULT_MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.STORE_SETTLEMENT_SELLER_NOT_PAYABLE: (
         "The seller agent does not accept platform-credit payments, so the "
         "store order cannot be mirrored as a payment task."
+    ),
+    ErrorCode.ACT2_GRANT_NOT_FOUND: (
+        "The requested ACT unattended grant could not be found."
     ),
     ErrorCode.STORE_SETTLEMENT_NOT_FOUND: (
         "No payment task is recorded for the given store order id."

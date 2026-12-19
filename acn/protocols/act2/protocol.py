@@ -32,6 +32,7 @@ from acn.core.entities.ledger_entry import (
     normalize_amount,
 )
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
+from acn.services.act2_grant_service import Act2GrantService
 from acn.services.alipay_receipt import (
     AlipayChannelPort,
     AlipayChargeRejected,
@@ -67,6 +68,23 @@ _PENDING_REASONS = frozenset(
         "WAIT_BUYER_PAY",
         "CREATE",
         "WAIT_BUYER_RECEIPT",
+        "missing_delegation_id",
+        "missing_validity_end_time",
+        "missing_max_total_amount",
+        "missing_times_limit",
+        "grant_not_active",
+        "grant_not_yet_valid",
+        "grant_expired",
+        "missing_acn_grant",
+        "unsigned_acn_grant",
+        "acn_grant_expired",
+        "acn_grant_revoked",
+        "acn_grant_wrong_scope",
+        "acn_grant_agent_mismatch",
+        "acn_grant_merchant_mismatch",
+        "acn_grant_amount_mismatch",
+        "acn_grant_currency_mismatch",
+        "missing_alipay_authorization",
     }
 )
 
@@ -93,10 +111,12 @@ class Act2Protocol:
         ledger: LedgerService,
         payment_tasks: PaymentTaskManager,
         alipay: AlipayChannelPort | None = None,
+        grants: Act2GrantService | None = None,
     ) -> None:
         self._ledger = ledger
         self._payment_tasks = payment_tasks
         self._alipay = alipay
+        self._grants = grants
 
     def parse(self, payload: Mapping[str, Any] | None) -> Act2Authorization:
         """Parse a payment token. The parse itself is not payment success."""
@@ -115,11 +135,14 @@ class Act2Protocol:
         now: datetime | None = None,
         spent_amount: str = "0",
         used_count: int = 0,
+        unattended_grant_id: str | None = None,
     ) -> Act2Settlement:
         """Parse the token, then accept only through the wallet layer.
 
         ``claimed_success`` is ignored. A payload cannot override the
-        Alipay authority.
+        Alipay authority. Unattended L2/L3 charge stays pending unless
+        a signed ACN grant and a valid Alipay-side authorization both
+        match this request.
         """
         del claimed_success
         moment = now or datetime.now(UTC)
@@ -190,6 +213,24 @@ class Act2Protocol:
                 reason=gate,
             )
 
+        grant_id = (unattended_grant_id or "").strip() or _payload_grant_id(
+            token_payload
+        )
+        acn_block = await self._acn_grant_block(
+            grant_id=grant_id,
+            grant=grant,
+            task=task,
+            amount=amount,
+            currency=currency,
+            now=moment,
+        )
+        if acn_block is not None:
+            return await self._gate_outcome(
+                grant=grant,
+                payment_task_id=payment_task_id,
+                reason=acn_block,
+            )
+
         if self._alipay is None:
             raise Act2Rejected("alipay_channel_required")
 
@@ -251,6 +292,29 @@ class Act2Protocol:
             payment_task_id=payment_task_id,
             payment_ref=charged.trade_no,
             now=moment,
+        )
+
+    async def _acn_grant_block(
+        self,
+        *,
+        grant_id: str,
+        grant: Act2Authorization,
+        task: PaymentTask,
+        amount: str,
+        currency: str,
+        now: datetime,
+    ) -> str | None:
+        """Cross-check the signed ACN grant against this unattended request."""
+        if self._grants is None:
+            return "missing_acn_grant"
+        return await self._grants.unattended_block_reason(
+            grant_id,
+            agent_id=task.buyer_agent,
+            merchant_id=task.seller_agent,
+            amount=amount,
+            currency=currency,
+            alipay_agent_id=grant.agent_id,
+            now=now,
         )
 
     async def _gate_outcome(
@@ -447,6 +511,15 @@ class Act2Protocol:
         await self._payment_tasks._save_task(stored)
         reloaded = await self._payment_tasks.get_task(stored.task_id)
         return reloaded or stored
+
+
+def _payload_grant_id(payload: Mapping[str, Any] | None) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    raw = payload.get("acn_grant_id")
+    if raw is None:
+        return ""
+    return str(raw).strip()
 
 
 def _force_payload_claim(receipt: ChannelReceipt, *, claimed: bool) -> ChannelReceipt:

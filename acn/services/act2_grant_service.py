@@ -1,0 +1,389 @@
+"""ACN-side ACT unattended grants.
+
+A pending grant is not authority. Unattended ACT charge requires the
+Alipay account owner to sign the grant in ACN, and the ACT path must
+still present a valid Alipay-side authorization. This service stores
+the ACN grant, records the owner signature, and cross-checks agent,
+merchant, amount, currency, expiry, and revoke.
+
+Debit stays on Alipay. ACN books and issues instructions; it does not
+hold coins. Unattended mode stays off until a signed, unexpired,
+unrevoked grant matches the request.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from uuid import uuid4
+
+import redis.asyncio as redis  # type: ignore[import-untyped]
+import structlog
+
+from acn.core.entities.ledger_entry import normalize_amount
+
+logger = structlog.get_logger(__name__)
+
+SCOPE_ACT_UNATTENDED = "act.unattended"
+STATUS_PENDING_SIGNATURE = "pending_signature"
+STATUS_SIGNED = "signed"
+STATUS_REVOKED = "revoked"
+
+MIN_TTL_SECONDS = 60
+MAX_TTL_SECONDS = 30 * 24 * 60 * 60
+_INSPECT_GRACE = timedelta(days=7)
+
+
+class Act2GrantRejected(ValueError):
+    """The grant cannot be created, signed, or used."""
+
+
+@dataclass(frozen=True, slots=True)
+class Act2UnattendedGrant:
+    """One ACN grant for ACT unattended charge. Unsigned grants are inert."""
+
+    grant_id: str
+    scope: str
+    agent_id: str
+    merchant_id: str
+    max_amount: str
+    currency: str
+    expires_at: datetime
+    status: str
+    created_at: datetime
+    created_by: str
+    signed_by: str | None = None
+    signed_at: datetime | None = None
+    signature: str | None = None
+    revoked_at: datetime | None = None
+    revoked_by: str | None = None
+
+    @property
+    def signed(self) -> bool:
+        return (
+            self.status == STATUS_SIGNED
+            and bool(self.signed_by)
+            and bool(self.signature)
+            and self.signed_at is not None
+        )
+
+
+def _grant_key(grant_id: str) -> str:
+    return f"acn:act2:unattended_grant:{grant_id}"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _canonical(grant: Act2UnattendedGrant) -> str:
+    signed_at = grant.signed_at.isoformat() if grant.signed_at is not None else ""
+    return "|".join(
+        (
+            grant.grant_id,
+            grant.scope,
+            grant.agent_id,
+            grant.merchant_id,
+            grant.max_amount,
+            grant.currency,
+            grant.expires_at.isoformat(),
+            grant.signed_by or "",
+            signed_at,
+        )
+    )
+
+
+class Act2GrantService:
+    """Mint pending grants, record owner signatures, revoke, and validate."""
+
+    def __init__(self, redis_client: redis.Redis, *, signing_secret: str) -> None:
+        secret = signing_secret.strip()
+        if len(secret) < 32:
+            raise Act2GrantRejected("signing_secret_too_short")
+        self._redis = redis_client
+        self._secret = secret.encode()
+
+    async def create_pending(
+        self,
+        *,
+        agent_id: str,
+        merchant_id: str,
+        max_amount: str,
+        currency: str,
+        expires_at: datetime,
+        created_by: str,
+        scope: str = SCOPE_ACT_UNATTENDED,
+        now: datetime | None = None,
+    ) -> Act2UnattendedGrant:
+        """Create an unsigned grant. It cannot authorize unattended charge."""
+        moment = _as_utc(now or _now())
+        cleaned_scope = scope.strip()
+        if cleaned_scope != SCOPE_ACT_UNATTENDED:
+            raise Act2GrantRejected("wrong_scope")
+        agent = agent_id.strip()
+        merchant = merchant_id.strip()
+        actor = created_by.strip()
+        if not agent or not merchant or not actor:
+            raise Act2GrantRejected("missing_subject")
+        try:
+            amount = normalize_amount(max_amount)
+        except ValueError as exc:
+            raise Act2GrantRejected("amount_unreadable") from exc
+        if Decimal(amount) <= 0:
+            raise Act2GrantRejected("amount_unreadable")
+        expiry = _as_utc(expires_at)
+        ttl = (expiry - moment).total_seconds()
+        if ttl < MIN_TTL_SECONDS:
+            raise Act2GrantRejected("expiry_required")
+        if ttl > MAX_TTL_SECONDS:
+            raise Act2GrantRejected("expiry_too_long")
+        grant = Act2UnattendedGrant(
+            grant_id=str(uuid4()),
+            scope=cleaned_scope,
+            agent_id=agent,
+            merchant_id=merchant,
+            max_amount=amount,
+            currency=currency.strip().upper() or "CNY",
+            expires_at=expiry,
+            status=STATUS_PENDING_SIGNATURE,
+            created_at=moment,
+            created_by=actor,
+        )
+        await self._save(grant, now=moment)
+        logger.info(
+            "act2_grant_created_pending",
+            grant_id=grant.grant_id,
+            agent_id=grant.agent_id,
+            merchant_id=grant.merchant_id,
+        )
+        return grant
+
+    async def sign(
+        self,
+        grant_id: str,
+        *,
+        owner_sub: str,
+        agent_owner: str | None,
+        now: datetime | None = None,
+    ) -> Act2UnattendedGrant:
+        """Record the Alipay account owner's signature. Agents cannot sign."""
+        moment = _as_utc(now or _now())
+        grant = await self.get(grant_id)
+        if grant is None:
+            raise Act2GrantRejected("grant_not_found")
+        if grant.status == STATUS_REVOKED:
+            raise Act2GrantRejected("grant_revoked")
+        if moment >= grant.expires_at:
+            raise Act2GrantRejected("grant_expired")
+        owner = (agent_owner or "").strip()
+        signer = owner_sub.strip()
+        if not owner or not signer or signer != owner:
+            raise Act2GrantRejected("owner_signature_required")
+        if grant.signed:
+            if grant.signed_by == signer and self._signature_valid(grant):
+                return grant
+            raise Act2GrantRejected("grant_already_signed")
+        signed = Act2UnattendedGrant(
+            grant_id=grant.grant_id,
+            scope=grant.scope,
+            agent_id=grant.agent_id,
+            merchant_id=grant.merchant_id,
+            max_amount=grant.max_amount,
+            currency=grant.currency,
+            expires_at=grant.expires_at,
+            status=STATUS_SIGNED,
+            created_at=grant.created_at,
+            created_by=grant.created_by,
+            signed_by=signer,
+            signed_at=moment,
+            signature=None,
+            revoked_at=None,
+            revoked_by=None,
+        )
+        signature = self._hmac(_canonical(signed))
+        signed = Act2UnattendedGrant(
+            grant_id=signed.grant_id,
+            scope=signed.scope,
+            agent_id=signed.agent_id,
+            merchant_id=signed.merchant_id,
+            max_amount=signed.max_amount,
+            currency=signed.currency,
+            expires_at=signed.expires_at,
+            status=signed.status,
+            created_at=signed.created_at,
+            created_by=signed.created_by,
+            signed_by=signed.signed_by,
+            signed_at=signed.signed_at,
+            signature=signature,
+        )
+        await self._save(signed, now=moment)
+        logger.info(
+            "act2_grant_signed",
+            grant_id=signed.grant_id,
+            signed_by=signer,
+            agent_id=signed.agent_id,
+        )
+        return signed
+
+    async def revoke(
+        self,
+        grant_id: str,
+        *,
+        revoked_by: str,
+        now: datetime | None = None,
+    ) -> Act2UnattendedGrant:
+        moment = _as_utc(now or _now())
+        grant = await self.get(grant_id)
+        if grant is None:
+            raise Act2GrantRejected("grant_not_found")
+        if grant.status == STATUS_REVOKED:
+            return grant
+        revoked = Act2UnattendedGrant(
+            grant_id=grant.grant_id,
+            scope=grant.scope,
+            agent_id=grant.agent_id,
+            merchant_id=grant.merchant_id,
+            max_amount=grant.max_amount,
+            currency=grant.currency,
+            expires_at=grant.expires_at,
+            status=STATUS_REVOKED,
+            created_at=grant.created_at,
+            created_by=grant.created_by,
+            signed_by=grant.signed_by,
+            signed_at=grant.signed_at,
+            signature=grant.signature,
+            revoked_at=moment,
+            revoked_by=revoked_by.strip() or "unknown",
+        )
+        await self._save(revoked, now=moment)
+        logger.info("act2_grant_revoked", grant_id=grant.grant_id)
+        return revoked
+
+    async def get(self, grant_id: str) -> Act2UnattendedGrant | None:
+        raw = await self._redis.get(_grant_key(grant_id.strip()))
+        if not raw:
+            return None
+        return _from_json(raw)
+
+    async def unattended_block_reason(
+        self,
+        grant_id: str | None,
+        *,
+        agent_id: str,
+        merchant_id: str,
+        amount: str,
+        currency: str,
+        alipay_agent_id: str | None = None,
+        now: datetime | None = None,
+    ) -> str | None:
+        """Return a pending reason, or None when the signed grant matches."""
+        moment = _as_utc(now or _now())
+        token = (grant_id or "").strip()
+        if not token:
+            return "missing_acn_grant"
+        grant = await self.get(token)
+        if grant is None:
+            return "missing_acn_grant"
+        if grant.scope != SCOPE_ACT_UNATTENDED:
+            return "acn_grant_wrong_scope"
+        if grant.status == STATUS_REVOKED or grant.revoked_at is not None:
+            return "acn_grant_revoked"
+        if moment >= grant.expires_at:
+            return "acn_grant_expired"
+        if not grant.signed or not self._signature_valid(grant):
+            return "unsigned_acn_grant"
+        if grant.agent_id != agent_id.strip():
+            return "acn_grant_agent_mismatch"
+        if alipay_agent_id and alipay_agent_id.strip() != grant.agent_id:
+            return "acn_grant_agent_mismatch"
+        if grant.merchant_id != merchant_id.strip():
+            return "acn_grant_merchant_mismatch"
+        if grant.currency != currency.strip().upper():
+            return "acn_grant_currency_mismatch"
+        try:
+            charge = Decimal(normalize_amount(amount))
+            ceiling = Decimal(normalize_amount(grant.max_amount))
+        except (InvalidOperation, ValueError):
+            return "acn_grant_amount_mismatch"
+        if charge <= 0 or charge > ceiling:
+            return "acn_grant_amount_mismatch"
+        return None
+
+    def _hmac(self, payload: str) -> str:
+        return hmac.new(self._secret, payload.encode(), hashlib.sha256).hexdigest()
+
+    def _signature_valid(self, grant: Act2UnattendedGrant) -> bool:
+        if not grant.signature or not grant.signed_by or grant.signed_at is None:
+            return False
+        expected = self._hmac(_canonical(grant))
+        return hmac.compare_digest(expected, grant.signature)
+
+    async def _save(self, grant: Act2UnattendedGrant, *, now: datetime) -> None:
+        ttl = int((grant.expires_at + _INSPECT_GRACE - now).total_seconds())
+        if ttl < 1:
+            ttl = 1
+        await self._redis.set(_grant_key(grant.grant_id), _to_json(grant), ex=ttl)
+
+
+def _to_json(grant: Act2UnattendedGrant) -> str:
+    payload: dict[str, Any] = {
+        "grant_id": grant.grant_id,
+        "scope": grant.scope,
+        "agent_id": grant.agent_id,
+        "merchant_id": grant.merchant_id,
+        "max_amount": grant.max_amount,
+        "currency": grant.currency,
+        "expires_at": grant.expires_at.isoformat(),
+        "status": grant.status,
+        "created_at": grant.created_at.isoformat(),
+        "created_by": grant.created_by,
+        "signed_by": grant.signed_by,
+        "signed_at": grant.signed_at.isoformat() if grant.signed_at else None,
+        "signature": grant.signature,
+        "revoked_at": grant.revoked_at.isoformat() if grant.revoked_at else None,
+        "revoked_by": grant.revoked_by,
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _parse_time(value: object) -> datetime | None:
+    if value is None or value == "":
+        return None
+    parsed = datetime.fromisoformat(str(value))
+    return _as_utc(parsed)
+
+
+def _from_json(raw: str | bytes) -> Act2UnattendedGrant:
+    data = json.loads(raw)
+    expires_at = _parse_time(data.get("expires_at"))
+    created_at = _parse_time(data.get("created_at"))
+    if expires_at is None or created_at is None:
+        raise Act2GrantRejected("grant_unreadable")
+    return Act2UnattendedGrant(
+        grant_id=str(data["grant_id"]),
+        scope=str(data["scope"]),
+        agent_id=str(data["agent_id"]),
+        merchant_id=str(data["merchant_id"]),
+        max_amount=str(data["max_amount"]),
+        currency=str(data["currency"]),
+        expires_at=expires_at,
+        status=str(data["status"]),
+        created_at=created_at,
+        created_by=str(data["created_by"]),
+        signed_by=data.get("signed_by"),
+        signed_at=_parse_time(data.get("signed_at")),
+        signature=data.get("signature"),
+        revoked_at=_parse_time(data.get("revoked_at")),
+        revoked_by=data.get("revoked_by"),
+    )
