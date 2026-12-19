@@ -341,6 +341,7 @@ class PostgresTaskRepository(ITaskRepository):
         expected_status: TaskStatus,
         *,
         session: Any | None = None,
+        expected_assignment_id: str | None = None,
     ) -> bool:
         """CAS update: persist only if DB status currently equals ``expected_status``.
 
@@ -356,11 +357,18 @@ class PostgresTaskRepository(ITaskRepository):
         """
         model = self._task_to_model(task)
         async with self._session_scope(session) as sess:
-            result = await sess.execute(
+            stmt = (
                 update(TaskModel)
                 .where(TaskModel.task_id == task.task_id)
                 .where(TaskModel.status == expected_status.value)
-                .values(
+            )
+            if expected_assignment_id:
+                stmt = stmt.where(
+                    TaskModel.task_metadata["extra_metadata"]["assignment_id"].astext
+                    == expected_assignment_id
+                )
+            result = await sess.execute(
+                stmt.values(
                     mode=model.mode,
                     status=model.status,
                     creator_id=model.creator_id,

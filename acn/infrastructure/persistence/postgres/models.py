@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -906,4 +907,148 @@ class ExecWorkspaceAttestationModel(Base):
     usage: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     issued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+# =============================================================================
+# Payment channel bindings (ADR-0017 Decision 14)
+# =============================================================================
+#
+# One row is one bound payment channel. The row records an account
+# reference. It is not a balance, and ACN does not hold funds here.
+# ``channel_type`` is an open string: a new channel is a new row, not a
+# schema change. ``reconciliation_period`` is a caller-supplied placeholder
+# or NULL. This table does not schedule reconciliation.
+
+
+class PaymentChannelBindingModel(Base):
+    """Bound payment channel registration. Not a balance or a ledger entry."""
+
+    __tablename__ = "payment_channel_bindings"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    channel_type: Mapped[str] = mapped_column(String, nullable=False)
+    account_identifier: Mapped[str] = mapped_column(String, nullable=False)
+    agent_id: Mapped[str] = mapped_column(String, nullable=False)
+    reconciliation_period: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+    __table_args__ = (Index("ix_payment_channel_bindings_agent_id", "agent_id"),)
+
+
+# =============================================================================
+# Ledger entries (ADR-0017)
+# =============================================================================
+#
+# One row is one occurrence on one channel. It is not a balance.
+# ``idempotency_key`` matches ``settlement_outbox.event_id`` for rows
+# written in the settlement transaction. It is not a foreign key: a
+# receipt can be parked before that outbox row exists.
+#
+# ``awaiting_receipt`` and ``receipt_unfilled`` are different clocks.
+# There is no single ``pending`` status.
+#
+# ``custody_account_id`` is an opaque nullable identifier. This schema
+# does not create a custody-account table.
+
+
+class LedgerEntryModel(Base):
+    """General-ledger occurrence. PostgreSQL is the authority, not Redis."""
+
+    __tablename__ = "ledger_entries"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    direction: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount: Mapped[str] = mapped_column(String(64), nullable=False)
+    amount_unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    custody_account_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    payment_task_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    billing_transaction_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    channel_target_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    receipt_payload: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    recovery_intent: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    account_identifier: Mapped[str | None] = mapped_column(String, nullable=True)
+    channel_event_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    backfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_ledger_entries_idempotency_key"),
+        CheckConstraint(
+            "channel IN ("
+            "'stripe', 'paypal', 'backend_credits', 'on_chain', "
+            "'alipay', 'google_pay'"
+            ")",
+            name="ck_ledger_entries_channel",
+        ),
+        CheckConstraint(
+            "direction IN ('credit', 'debit')",
+            name="ck_ledger_entries_direction",
+        ),
+        CheckConstraint(
+            "status IN ("
+            "'awaiting_receipt', 'receipt_unfilled', 'succeeded', 'failed', 'suspended'"
+            ")",
+            name="ck_ledger_entries_status",
+        ),
+        Index(
+            "ix_ledger_entries_pending_created",
+            "created_at",
+            postgresql_where=text("status IN ('awaiting_receipt', 'receipt_unfilled')"),
+        ),
+        Index("ix_ledger_entries_channel", "channel"),
+        Index("ix_ledger_entries_payment_task_id", "payment_task_id"),
+        Index("ix_ledger_entries_billing_transaction_id", "billing_transaction_id"),
+        Index("ix_ledger_entries_task_id", "task_id"),
+        Index("ix_ledger_entries_account_identifier", "account_identifier"),
+        Index(
+            "uq_ledger_entries_channel_event_id",
+            "channel_event_id",
+            unique=True,
+            postgresql_where=text("channel_event_id IS NOT NULL"),
+        ),
+    )
+
+
+class LedgerReconciliationEntryModel(Base):
+    """One matched reconciliation pair.
+
+    ``account_identifier`` is nullable because ``ledger_entries`` has
+    no such column. The binding that was reconciled may still name one.
+    This is not a channel registry and not a dispute table.
+    """
+
+    __tablename__ = "ledger_reconciliation_entries"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    entry_id: Mapped[str] = mapped_column(String, nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    channel_reference: Mapped[str] = mapped_column(Text, nullable=False)
+    matched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    account_identifier: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_ledger_reconciliation_entries_channel_account_matched",
+            "channel",
+            "account_identifier",
+            "matched_at",
+        ),
     )

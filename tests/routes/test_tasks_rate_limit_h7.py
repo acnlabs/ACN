@@ -54,6 +54,7 @@ WRITE_ENDPOINTS: dict[tuple[str, str], str] = {
     ("/api/v1/tasks/{task_id}/submit", "POST"): "30/minute",
     ("/api/v1/tasks/{task_id}/review", "POST"): "60/minute",
     ("/api/v1/tasks/{task_id}/cancel", "POST"): "30/minute",
+    ("/api/v1/tasks/{task_id}/seats/free", "POST"): "30/minute",
     ("/api/v1/tasks/{task_id}/title", "PATCH"): "30/minute",
     ("/api/v1/tasks/{task_id}/items", "PUT"): "30/minute",
     ("/api/v1/tasks/{task_id}/participations/{participation_id}/cancel", "POST"): "60/minute",

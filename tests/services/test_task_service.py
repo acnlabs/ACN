@@ -815,6 +815,7 @@ def _occupied_single(**overrides) -> Task:
         "assignee_id": "agent-old",
         "assignee_name": "Old",
         "assignee_type": "agent",
+        "metadata": {"assignment_id": "asg-old"},
     }
     fields.update(overrides)
     return _make_task(**fields)
@@ -848,7 +849,7 @@ async def test_free_seat_lets_a_different_executor_accept(service, mock_repo, mo
     mock_repo.compare_and_save.side_effect = _save
     mock_task_pool.has_agent_completed.return_value = False
 
-    freed = await service.free_seat(task.task_id)
+    freed = await service.free_seat(task.task_id, assignment_id="asg-old")
 
     assert freed.status == TaskStatus.OPEN
     assert freed.assignee_id is None
@@ -880,7 +881,7 @@ async def test_free_seat_refuses_submitted_work(service, mock_repo, mock_task_po
     mock_repo.find_by_id.return_value = task
 
     with pytest.raises(TaskStatusConflict):
-        await service.free_seat(task.task_id)
+        await service.free_seat(task.task_id, assignment_id="asg-old")
 
     escrow.get_by_task.assert_not_awaited()
     escrow.clear_assignee.assert_not_awaited()
@@ -958,7 +959,9 @@ async def test_approved_exit_does_not_mark_the_next_assignment(
     mock_repo.compare_and_save.return_value = True
     mock_task_pool.has_agent_completed.return_value = False
 
-    await service.free_seat(task.task_id, approved_exit=True)
+    await service.free_seat(
+        task.task_id, approved_exit=True, assignment_id="asg-old"
+    )
 
     retired_ids = list(task.metadata["approved_exits"])
     assert len(retired_ids) == 1
@@ -975,7 +978,9 @@ async def test_approved_exit_does_not_mark_the_next_assignment(
     assert accepted.assignee_id == "agent-new"
     assert accepted.assignment_is_approved_exit(new_id) is False
 
-    await service.free_seat(task.task_id, approved_exit=False)
+    await service.free_seat(
+        task.task_id, approved_exit=False, assignment_id=new_id
+    )
 
     assert task.assignment_is_approved_exit(new_id) is False
     assert task.assignment_is_approved_exit(retired_id) is True
@@ -993,7 +998,9 @@ async def test_free_seat_leaves_acn_occupied_when_escrow_clear_fails(
     mock_repo.find_by_id.return_value = task
 
     with pytest.raises(EscrowClearFailed):
-        await service.free_seat(task.task_id, approved_exit=True)
+        await service.free_seat(
+            task.task_id, approved_exit=True, assignment_id="asg-old"
+        )
 
     assert task.status == TaskStatus.IN_PROGRESS
     assert task.assignee_id == "agent-old"

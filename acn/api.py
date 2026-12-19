@@ -50,12 +50,16 @@ from .infrastructure.messaging import (
     SubnetManager,
     WebSocketManager,
 )
+from .infrastructure.persistence.non_durable_ledger import NonDurableLedgerRepository
 from .infrastructure.persistence.postgres import (
     PostgresActivityRepository,
     PostgresAgentRepository,
     PostgresAllowlistRepository,
     PostgresBillingRepository,
+    PostgresLedgerRepository,
     PostgresOrgRepository,
+    PostgresPaymentChannelBindingRepository,
+    PostgresReconciliationEntryRepository,
     PostgresReputationRepository,
     PostgresSettlementOutboxRepository,
     PostgresSubnetAllowlistRepository,
@@ -144,14 +148,33 @@ from .services import (
     TaskService,
 )
 from .services.activity_service import ActivityService
+from .services.alipay_receipt import FakeAlipayChannel
 from .services.blob_service import build_blob_service
 from .services.erc8004_client import ERC8004Client
 from .services.escrow_client import AgentPlanetEscrowProvider
+from .services.google_pay_receipt import FakeGooglePayChannel
 from .services.join_flow_service import JoinFlowService
+from .services.ledger_reconciliation import (
+    BackendCreditsAuthority,
+    LedgerReconciliationJob,
+    LedgerRepositoryEntryView,
+    OnChainAuthority,
+    PaymentChannelBindingDirectory,
+    PayPalAuthority,
+    StripeAuthority,
+)
+from .services.ledger_service import LedgerService
+from .services.on_chain_receipt import FakeOnChainNode
 from .services.org_service import OrgService
 from .services.reputation_query_service import ReputationQueryService
 from .services.reputation_service import ReputationService
 from .services.settlement_worker import SettlementWorker
+from .services.stripe_receipt import FakeStripeAuthority
+from .services.wallet_dispute import (
+    LedgerEntryPaymentTasks,
+    LedgerRepositorySuspension,
+    wallet_dispute_service_for_manager,
+)
 from .services.webhook_join_flow_event_publisher import (
     WebhookJoinFlowEventPublisher,
 )
@@ -309,6 +332,9 @@ async def lifespan(app: FastAPI):
     # ``reputation_events`` table is PG-only; Redis-only deployments
     # surface 503 on the reputation write routes.
     _reputation_repository: PostgresReputationRepository | None = None
+    _ledger_repository: PostgresLedgerRepository | None = None
+    _binding_repository: PostgresPaymentChannelBindingRepository | None = None
+    _pg_session: async_sessionmaker | None = None
     if settings.database_url:
         logger.info("persistence_postgres", database_url=_redact_db_url(settings.database_url))
         _pg_engine = get_engine(settings.database_url)
@@ -323,8 +349,14 @@ async def lifespan(app: FastAPI):
         _settlement_outbox_repository = PostgresSettlementOutboxRepository(_pg_session)
         _unit_of_work = PostgresUnitOfWork(_pg_session)
         _reputation_repository = PostgresReputationRepository(_pg_session)
+        _ledger_repository = PostgresLedgerRepository(_pg_session)
+        _binding_repository = PostgresPaymentChannelBindingRepository(_pg_session)
     else:
         logger.info("persistence_redis", reason="DATABASE_URL not set, using Redis fallback")
+        logger.info(
+            "ledger_not_durable",
+            reason="DATABASE_URL unset; Redis is not the ledger authority",
+        )
         agent_repository = RedisAgentRepository(redis_client)
         subnet_repository = RedisSubnetRepository(redis_client)
         task_repository = RedisTaskRepository(redis_client)
@@ -611,6 +643,21 @@ async def lifespan(app: FastAPI):
         discovery=payment_discovery_instance,
         webhook_service=webhook_service_instance,
     )
+    # ADR-0017 Decision 16. Disputes are written onto PaymentTask.dispute
+    # through this manager. A PostgreSQL ledger hangs and unfreezes rows.
+    # Without one, the dispute record keeps the entry ids and does not
+    # call the refusing non-durable ledger.
+    _dispute_suspension = None
+    _dispute_entry_tasks = None
+    if _ledger_repository is not None:
+        _dispute_suspension = LedgerRepositorySuspension(_ledger_repository)
+        _dispute_entry_tasks = LedgerEntryPaymentTasks(_ledger_repository)
+    app.state.wallet_dispute_service = wallet_dispute_service_for_manager(
+        payment_tasks_instance,
+        suspension=_dispute_suspension,
+        entry_payment_tasks=_dispute_entry_tasks,
+        ledger=_ledger_repository,
+    )
 
     # Initialize billing service
     billing_service_instance = BillingService(
@@ -692,10 +739,66 @@ async def lifespan(app: FastAPI):
         settlement_outbox=_settlement_outbox_repository,
         unit_of_work=_unit_of_work,
         outbox_enqueue_required=settings.outbox_enqueue_required,
+        ledger_repository=_ledger_repository,
     )
 
     # Set task service for routes
     tasks.set_task_service(task_service_instance)
+    _stripe_fake = FakeStripeAuthority()
+    _on_chain_fake = FakeOnChainNode()
+    _alipay_fake = FakeAlipayChannel()
+    _google_pay_fake = FakeGooglePayChannel()
+    if _ledger_repository is not None:
+        app.state.ledger_service = LedgerService(
+            _ledger_repository,
+            stripe_authority=_stripe_fake,
+            on_chain_authority=_on_chain_fake,
+            alipay_authority=_alipay_fake,
+            google_pay_authority=_google_pay_fake,
+        )
+    else:
+        app.state.ledger_service = LedgerService(
+            NonDurableLedgerRepository(),
+            stripe_authority=_stripe_fake,
+            on_chain_authority=_on_chain_fake,
+            alipay_authority=_alipay_fake,
+            google_pay_authority=_google_pay_fake,
+        )
+
+    # Decision 15. Construct the job only. Do not start a loop here
+    # and do not open a channel client. Mismatches go through
+    # WalletDisputeService.open_dispute. Matches are written to
+    # ledger_reconciliation_entries. Agent ids stay on app.state
+    # because the binding repository lists per agent.
+    app.state.ledger_reconciliation = None
+    if (
+        _ledger_repository is not None
+        and _binding_repository is not None
+        and _pg_session is not None
+    ):
+        try:
+            agents = await agent_repository.find_all()
+            app.state.ledger_reconciliation_agent_ids = [
+                agent.agent_id for agent in agents
+            ]
+        except Exception:
+            app.state.ledger_reconciliation_agent_ids = []
+        app.state.ledger_reconciliation = LedgerReconciliationJob(
+            ledger=LedgerRepositoryEntryView(_ledger_repository),
+            channels=PaymentChannelBindingDirectory(
+                _binding_repository,
+                app.state.ledger_reconciliation_agent_ids,
+            ),
+            authorities={
+                "stripe": StripeAuthority(),
+                "paypal": PayPalAuthority(),
+                "on_chain": OnChainAuthority(),
+                "backend_credits": BackendCreditsAuthority(),
+            },
+            entries=PostgresReconciliationEntryRepository(_pg_session),
+            disputes=app.state.wallet_dispute_service,
+            ledger_service=app.state.ledger_service,
+        )
 
     # Saga v0.1 reputation services.
     #
@@ -1038,6 +1141,8 @@ async def lifespan(app: FastAPI):
                 janitor_interval_sec=settings.settlement_janitor_interval_sec,
                 janitor_stuck_threshold_sec=settings.settlement_janitor_stuck_threshold_sec,
                 dlq_alert_webhook=settings.settlement_dlq_alert_webhook,
+                ledger_repository=_ledger_repository,
+                ledger_service=getattr(app.state, "ledger_service", None),
             )
             await settlement_worker_instance.start()
 

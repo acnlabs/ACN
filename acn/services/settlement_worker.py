@@ -108,11 +108,13 @@ import httpx
 import structlog
 
 from ..core.interfaces.escrow_provider import IEscrowProvider
+from ..core.interfaces.ledger_repository import ILedgerRepository
 from ..core.interfaces.settlement_outbox_repository import (
     ISettlementOutboxRepository,
     SettlementEvent,
 )
 from ..monitoring.metrics import MetricsCollector
+from .ledger_service import LedgerService
 from .reputation_service import ReputationService
 
 logger = structlog.get_logger()
@@ -159,6 +161,8 @@ class SettlementWorker:
         escrow_provider: IEscrowProvider | None = None,
         reputation_service: ReputationService | None = None,
         metrics_collector: MetricsCollector | None = None,
+        ledger_repository: ILedgerRepository | None = None,
+        ledger_service: LedgerService | None = None,
         poll_interval_sec: float = 1.0,
         batch_size: int = 10,
         max_attempts: int = 12,
@@ -213,6 +217,13 @@ class SettlementWorker:
         self._escrow = escrow_provider
         self._reputation = reputation_service
         self._metrics = metrics_collector
+        self._ledger_repository = ledger_repository
+        if ledger_service is not None:
+            self._ledger = ledger_service
+        elif ledger_repository is not None:
+            self._ledger = LedgerService(ledger_repository)
+        else:
+            self._ledger = None
         self._poll_interval_sec = poll_interval_sec
         self._batch_size = batch_size
         self._max_attempts = max_attempts
@@ -518,6 +529,7 @@ class SettlementWorker:
                 escrow_id=info.escrow_id,
                 reason="status_already_released",
             )
+            await self._book_ledger_after_release(event)
             return
 
         if status in ("rejected", "refunded"):
@@ -587,6 +599,7 @@ class SettlementWorker:
                 acn_amount=release.acn_amount,
                 provider_amount=release.provider_amount,
             )
+            await self._book_ledger_after_release(event)
             return
 
         # Single-participant: full release via v1 endpoint, which
@@ -618,6 +631,35 @@ class SettlementWorker:
             agent_amount=release.agent_amount,
             acn_amount=release.acn_amount,
             provider_amount=release.provider_amount,
+        )
+        await self._book_ledger_after_release(event)
+
+    async def _book_ledger_after_release(self, event: SettlementEvent) -> None:
+        """Mark the settlement ledger row succeeded after escrow release.
+
+        The idempotency key is the outbox ``event_id``. A retry after a
+        successful release books the same key and does not insert a
+        second row. A missing ledger service leaves the row unchanged
+        so tests that do not wire a ledger keep their previous shape.
+        """
+        if self._ledger is None:
+            return
+        booked = await self._ledger.book_settlement_success(
+            idempotency_key=event.event_id,
+            now=self._clock(),
+        )
+        if booked is None:
+            logger.info(
+                "settlement_ledger_row_absent_after_release",
+                event_id=event.event_id,
+                task_id=event.task_id,
+            )
+            return
+        logger.info(
+            "settlement_ledger_marked_succeeded",
+            event_id=event.event_id,
+            task_id=event.task_id,
+            status=booked.status.value,
         )
 
     async def _step_reward_distribute(self, event: SettlementEvent) -> None:

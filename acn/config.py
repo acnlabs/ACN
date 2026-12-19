@@ -440,6 +440,13 @@ class Settings(BaseSettings):
     # tile back-to-back with zero gap and no double-counting.
     settlement_reconcile_interval_sec: int = 86_400
 
+    # Env var: LEDGER_PENDING_MAX_AGE_SEC
+    #
+    # ADR-0017 Decision 13 leaves the pending-entry lifetime blank.
+    # None means expiry is not armed. Callers pass an explicit deadline
+    # into LedgerService.expire_pending. Do not substitute a day count.
+    ledger_pending_max_age_sec: float | None = None
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

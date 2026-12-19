@@ -340,6 +340,7 @@ class RedisTaskRepository(ITaskRepository):
         expected_status: TaskStatus,
         *,
         session: Any | None = None,
+        expected_assignment_id: str | None = None,
     ) -> bool:
         """CAS save — security audit H3.
 
@@ -361,6 +362,16 @@ class RedisTaskRepository(ITaskRepository):
         """
         del session  # unused; preserved for interface parity
         task_key = f"acn:task:{task.task_id}"
+        if expected_assignment_id:
+            raw = await self.redis.hget(task_key, "metadata")
+            metadata = {}
+            if raw:
+                loaded = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(loaded, dict):
+                    metadata = loaded
+            live = metadata.get("assignment_id")
+            if live != expected_assignment_id:
+                return False
         cas = self._get_cas_status_script()
         won = await cas(
             keys=[task_key],
