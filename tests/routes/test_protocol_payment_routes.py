@@ -1,11 +1,13 @@
-"""HTTP routes for ACP and UCP.
+"""HTTP routes for ACP, UCP, and Machine Payments Protocol.
 
-Uses the same fakes as the protocol library tests. No live Stripe
-or Google Pay calls. ACP and UCP stay human-in-the-loop.
+Uses the same fakes as the protocol library tests. No live Stripe,
+Google Pay, or chain calls. ACP and UCP stay human-in-the-loop.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,6 +17,7 @@ from fastapi.testclient import TestClient
 from acn.api import app
 from acn.protocols.acp import AcpProtocol
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
+from acn.protocols.machine_payments import MachinePaymentsProtocol
 from acn.protocols.ucp import UcpProtocol
 from acn.routes.dependencies import get_agent_service, verify_agent_api_key
 from acn.services.google_pay_receipt import (
@@ -30,6 +33,7 @@ _ACP_TOKEN = "spt_acp_test_token"
 _ACP_PI = "pi_acp_ok"
 _UCP_PAY_ID = "gpay_pay_ok"
 _UCP_TOKEN = "gpay_tok_test"
+_MPP_SPT = "spt_agent_token"
 _AUTH = {"Authorization": "Bearer buyer-key"}
 
 
@@ -84,6 +88,43 @@ def _ucp_checkout(**overrides: object) -> dict[str, object]:
     }
     payload.update(overrides)
     return payload
+
+
+def _b64url(payload: dict[str, object] | str) -> str:
+    raw = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
+    encoded = base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
+    return encoded.rstrip("=")
+
+
+def _mpp_headers() -> tuple[dict[str, str], dict[str, str]]:
+    request = {
+        "amount": "2500",
+        "currency": "usd",
+        "decimals": 2,
+        "methodDetails": {
+            "networkId": "profile_test_mpp",
+            "paymentMethodTypes": ["card"],
+        },
+    }
+    challenge = (
+        f'Payment id="ch_spt_ok", realm="merchant.test", '
+        f'method="stripe", intent="charge", request="{_b64url(request)}"'
+    )
+    body = {
+        "challenge": {
+            "id": "ch_spt_ok",
+            "realm": "merchant.test",
+            "method": "stripe",
+            "intent": "charge",
+            "request": _b64url(request),
+        },
+        "payload": {"spt": _MPP_SPT},
+        "source": "did:pkh:eip155:1:0xabc",
+    }
+    return (
+        {"WWW-Authenticate": challenge},
+        {"Authorization": f"Payment {_b64url(body)}"},
+    )
 
 
 async def _manager() -> PaymentTaskManager:
@@ -280,6 +321,55 @@ async def test_ucp_routes_keep_google_pay_human_gate(
 
 
 @pytest.mark.asyncio
+async def test_mpp_parse_and_settle_call_existing_protocol(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    ledger = LedgerService(InMemoryLedgerRepository(), stripe_authority=stripe)
+    protocol = MachinePaymentsProtocol(
+        ledger=ledger,
+        payment_tasks=manager,
+        stripe_authority=stripe,
+    )
+    protocol.parse_challenge = MagicMock(wraps=protocol.parse_challenge)
+    protocol.settle = AsyncMock(wraps=protocol.settle)
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.machine_payments_protocol = protocol
+    challenge_headers, credential_headers = _mpp_headers()
+
+    parsed = client.post(
+        "/api/v1/protocols/mpp/parse-challenge",
+        headers=_AUTH,
+        json={"status_code": 402, "challenge_headers": challenge_headers},
+    )
+    assert parsed.status_code == 200
+    assert parsed.json()["protocol"] == "Machine Payments Protocol"
+    assert parsed.json()["challenges"][0]["method"] == "stripe"
+    assert parsed.json()["payment_success"] is False
+    protocol.parse_challenge.assert_called_once()
+
+    accepted = client.post(
+        "/api/v1/protocols/mpp/settle",
+        headers=_AUTH,
+        json={
+            "status_code": 402,
+            "challenge_headers": challenge_headers,
+            "credential_headers": credential_headers,
+            "payment_task_id": task.task_id,
+            "idempotency_key": "mpp-route-ok",
+        },
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["verdict"] == "accepted"
+    assert accepted.json()["settlement_destination"] == "merchant_stripe_balance"
+    protocol.settle.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_settle_rejects_non_buyer(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -310,9 +400,11 @@ def test_protocol_catalog_is_readable(client: TestClient) -> None:
     listing = client.get("/api/v1/protocols", headers=_AUTH)
     assert listing.status_code == 200
     names = {item["protocol"] for item in listing.json()["protocols"]}
-    assert names == {"ACP", "UCP"}
+    assert names == {"ACP", "UCP", "Machine Payments Protocol"}
     acp = client.get("/api/v1/protocols/acp", headers=_AUTH)
     assert acp.status_code == 200
     assert acp.json()["human_in_the_loop"] is True
     ucp = client.get("/api/v1/protocols/ucp", headers=_AUTH)
     assert ucp.json()["human_in_the_loop"] is True
+    mpp = client.get("/api/v1/protocols/mpp", headers=_AUTH)
+    assert "Merchant Payment Processor" in mpp.json()["ap2_role_distinction"]
