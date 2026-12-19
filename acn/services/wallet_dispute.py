@@ -230,11 +230,15 @@ def wallet_dispute_reference(
 
 
 def _is_wallet_body(raw: dict[str, Any] | None) -> bool:
-    return bool(raw) and raw.get("kind") == WALLET_DISPUTE_KIND
+    if not raw:
+        return False
+    return raw.get("kind") == WALLET_DISPUTE_KIND
 
 
 def _is_wallet_ref(raw: dict[str, Any] | None) -> bool:
-    return bool(raw) and raw.get("kind") == WALLET_DISPUTE_REF_KIND
+    if not raw:
+        return False
+    return raw.get("kind") == WALLET_DISPUTE_REF_KIND
 
 
 def _record_from_body(raw: dict[str, Any] | None) -> WalletDisputeRecord | None:
