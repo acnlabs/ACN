@@ -44,8 +44,10 @@ from acn.services.wallet_dispute import (
     LedgerEntryPaymentTasks,
     LedgerRepositorySuspension,
     MappingEntryPaymentTasks,
+    dispute_host_id,
     wallet_dispute_service_for_manager,
 )
+from tests.services._ledger_fakes import InMemoryLedgerRepository
 
 _NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 _SUCCESS_OR_FAILURE = frozenset(
@@ -207,6 +209,8 @@ async def test_disputed_settlement_writes_payment_task_dispute() -> None:
     [
         ("stripe", "channel_refund"),
         ("paypal", "channel_refund"),
+        ("alipay", "channel_refund"),
+        ("google_pay", "channel_refund"),
         ("on_chain", "on_chain_recovery"),
     ],
 )
@@ -433,3 +437,144 @@ def test_park_receipt_still_fills_pending_and_leaves_a_hang() -> None:
     assert hung.receipt_payload is not None
     hung.apply_backfill(_receipt("le-hung"), now=_NOW)
     assert hung.status is LedgerEntryStatus.SUCCEEDED
+
+
+async def test_credits_mismatch_opens_host_without_writing_payment_task_id() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="credits-host",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            amount_unit="credits",
+        )
+    )
+    service = wallet_dispute_service_for_manager(
+        manager,
+        suspension=LedgerRepositorySuspension(repo),
+        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
+        ledger=repo,
+    )
+
+    await service.open_dispute("credits-host", "backend_credits", "amount_mismatch")
+
+    host_id = dispute_host_id("credits-host")
+    host = await manager.get_task(host_id)
+    assert host is not None
+    assert host.status == PaymentTaskStatus.CREATED
+    assert host.dispute is not None
+    assert host.dispute["status"] == "open"
+    assert host.dispute["suspended_entry_ids"] == ["credits-host"]
+    stored = await repo.get_by_idempotency_key("credits-host")
+    assert stored is not None
+    assert stored.payment_task_id is None
+    assert stored.status is LedgerEntryStatus.SUSPENDED
+
+    opened = await service.get_dispute("credits-host")
+    assert opened is not None
+    assert opened.payment_task_id == host_id
+    by_entry = await service.get_dispute(entry_id="credits-host")
+    assert by_entry is not None
+    assert by_entry.dispute_id == opened.dispute_id
+
+    closed = await service.close_dispute(
+        entry_id="credits-host",
+        reported_outcome="credits restored",
+        funds_reversed=True,
+    )
+    assert closed.status == "closed"
+    restored = await repo.get_by_idempotency_key("credits-host")
+    assert restored is not None
+    assert restored.payment_task_id is None
+    assert restored.status is LedgerEntryStatus.AWAITING_RECEIPT
+    host_after = await manager.get_task(host_id)
+    assert host_after is not None
+    assert host_after.status == PaymentTaskStatus.CREATED
+
+
+async def test_real_payment_task_id_is_used_instead_of_a_host() -> None:
+    manager = await _manager()
+    task = await _seed(
+        manager,
+        description="credits with payment task",
+        status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+    )
+    repo = InMemoryLedgerRepository()
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="credits-real",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            payment_task_id=task.task_id,
+            amount_unit="credits",
+        )
+    )
+    service = wallet_dispute_service_for_manager(
+        manager,
+        suspension=LedgerRepositorySuspension(repo),
+        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
+        ledger=repo,
+    )
+
+    await service.open_dispute("credits-real", "backend_credits", "amount_mismatch")
+
+    saved = await manager.get_task(task.task_id)
+    assert saved is not None
+    assert saved.dispute is not None
+    assert saved.dispute["status"] == "open"
+    assert await manager.get_task(dispute_host_id("credits-real")) is None
+    stored = await repo.get_by_idempotency_key("credits-real")
+    assert stored is not None
+    assert stored.payment_task_id == task.task_id
+
+    opened = await service.get_dispute(entry_id="credits-real")
+    assert opened is not None
+    assert opened.payment_task_id == task.task_id
+    closed = await service.close_dispute(
+        "credits-real",
+        reported_outcome="credits restored",
+        funds_reversed=True,
+    )
+    assert closed.status == "closed"
+    after = await repo.get_by_idempotency_key("credits-real")
+    assert after is not None
+    assert after.payment_task_id == task.task_id
+
+
+async def test_stored_host_prefix_is_not_treated_as_payment_identity() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await repo.insert(
+        LedgerEntry(
+            idempotency_key="credits-legacy",
+            channel=LedgerChannel.BACKEND_CREDITS,
+            direction=LedgerDirection.CREDIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            payment_task_id=dispute_host_id("credits-legacy"),
+            amount_unit="credits",
+        )
+    )
+    service = wallet_dispute_service_for_manager(
+        manager,
+        suspension=LedgerRepositorySuspension(repo),
+        entry_payment_tasks=LedgerEntryPaymentTasks(repo),
+        ledger=repo,
+    )
+
+    await service.open_dispute("credits-legacy", "backend_credits", "amount_mismatch")
+
+    host = await manager.get_task(dispute_host_id("credits-legacy"))
+    assert host is not None
+    assert host.dispute is not None
+    stored = await repo.get_by_idempotency_key("credits-legacy")
+    assert stored is not None
+    assert stored.payment_task_id == dispute_host_id("credits-legacy")
+    opened = await service.get_dispute("credits-legacy")
+    assert opened is not None
+    assert opened.payment_task_id == dispute_host_id("credits-legacy")

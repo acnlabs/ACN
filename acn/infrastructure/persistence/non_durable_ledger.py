@@ -56,8 +56,9 @@ class NonDurableLedgerRepository(ILedgerRepository):
         entry: LedgerEntry,
         *,
         session: AsyncSession | None = None,
+        expected_status: str | None = None,
     ) -> None:
-        del entry, session
+        del entry, session, expected_status
         self._refuse()
 
     async def list_pending_due(
@@ -96,4 +97,13 @@ class NonDurableLedgerRepository(ILedgerRepository):
         session: AsyncSession | None = None,
     ) -> list[LedgerEntry]:
         del keys, session
+        self._refuse()
+
+    async def get_by_channel_event_id(
+        self,
+        channel_event_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> LedgerEntry | None:
+        del channel_event_id, session
         self._refuse()

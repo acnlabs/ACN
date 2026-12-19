@@ -46,16 +46,34 @@ from acn.services.ledger_service import (
     deadline_for_max_age,
     entry_for_settlement_event,
 )
+from acn.services.stripe_receipt import FakeStripeAuthority, StripeReceipt
 from acn.services.task_service import TaskService
 from tests.services._ledger_fakes import InMemoryLedgerRepository
 
 _NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 _CUSTODY = "custody-real-1"
+_STRIPE_PI = "pi_receipt_1"
 
 
-def _service() -> tuple[LedgerService, InMemoryLedgerRepository]:
+def _stripe_authority(*, status: str = "succeeded", amount: str = "42.50") -> FakeStripeAuthority:
+    authority = FakeStripeAuthority(default_status=status)
+    authority.seed(
+        StripeReceipt(
+            payment_intent_id=_STRIPE_PI,
+            charge_id="ch_receipt_1",
+            amount=amount,
+            currency="usd",
+            status=status,
+        )
+    )
+    return authority
+
+
+def _service(
+    authority: FakeStripeAuthority | None = None,
+) -> tuple[LedgerService, InMemoryLedgerRepository]:
     repo = InMemoryLedgerRepository()
-    return LedgerService(repo), repo
+    return LedgerService(repo, stripe_authority=authority or _stripe_authority()), repo
 
 
 def _receipt(**overrides: Any) -> ChannelReceipt:
@@ -69,6 +87,7 @@ def _receipt(**overrides: Any) -> ChannelReceipt:
         "payment_task_id": "pay-1",
         "billing_transaction_id": "bill-1",
         "task_id": "task-1",
+        "channel_target_ref": _STRIPE_PI,
         "amount_unit": "usd",
     }
     values.update(overrides)
@@ -133,7 +152,7 @@ class TestReceiptBackfill:
         assert repo.stored_count() == 1
 
     async def test_backfill_of_failed_channel_records_failure(self) -> None:
-        service, repo = _service()
+        service, repo = _service(_stripe_authority(status="canceled"))
         receipt = _receipt(channel_succeeded=False, idempotency_key="fail-ch")
         await service.note_receipt_arrived(receipt, now=_NOW)
 
@@ -253,6 +272,13 @@ class TestTimeout:
             idempotency_key="hung",
             channel=LedgerChannel.BACKEND_CREDITS,
             direction=LedgerDirection.CREDIT,
+            amount="10",
+            amount_unit=None,
+            custody_account_id=None,
+            payment_task_id=None,
+            billing_transaction_id=None,
+            task_id=None,
+            channel_target_ref=None,
             channel_succeeded=True,
         )
 
@@ -554,6 +580,7 @@ class TestPostgresInsertShape:
         sql = str(compiled).lower()
         assert "receipt_payload" in sql
         assert "is null" in sql
+        assert "null" in sql
 
     async def test_outer_session_is_not_committed(self) -> None:
         session = AsyncMock()
@@ -569,7 +596,51 @@ class TestPostgresInsertShape:
         session.commit.assert_not_awaited()
 
 
+_ALLOWED_LEDGER_CHANNELS = (
+    "stripe",
+    "paypal",
+    "backend_credits",
+    "on_chain",
+    "alipay",
+    "google_pay",
+)
+
+
 class TestLedgerSchema:
+    def test_channel_check_lists_six_channels_and_excludes_unknown(self) -> None:
+        table = LedgerEntryModel.__table__
+        checks = {
+            constraint.name: str(constraint.sqltext)
+            for constraint in table.constraints
+            if getattr(constraint, "name", None) and hasattr(constraint, "sqltext")
+        }
+        channel_check = checks["ck_ledger_entries_channel"]
+        for name in _ALLOWED_LEDGER_CHANNELS:
+            assert f"'{name}'" in channel_check
+        assert "'wechat'" not in channel_check
+        assert "'desk_drawer'" not in channel_check
+        original = (
+            Path(__file__).resolve().parents[2]
+            / "alembic"
+            / "versions"
+            / "f8a9b0c1d2e3_add_ledger_entries.py"
+        ).read_text(encoding="utf-8")
+        assert "channel IN ('stripe', 'paypal', 'backend_credits', 'on_chain')" in original
+        assert "'alipay'" not in original
+        assert "'google_pay'" not in original
+        migration = (
+            Path(__file__).resolve().parents[2]
+            / "alembic"
+            / "versions"
+            / "b1d2e3f4a5c6_expand_ledger_channel_check.py"
+        ).read_text(encoding="utf-8")
+        assert 'down_revision: str | None = "a0c1d2e3f4b5"' in migration
+        for name in _ALLOWED_LEDGER_CHANNELS:
+            assert f"'{name}'" in migration
+        assert "'wechat'" not in migration
+        assert "'desk_drawer'" not in migration
+        assert {member.value for member in LedgerChannel} == set(_ALLOWED_LEDGER_CHANNELS)
+
     def test_status_check_is_on_ledger_entries_and_includes_suspended(self) -> None:
         table = LedgerEntryModel.__table__
         assert table.name == "ledger_entries"
@@ -638,4 +709,5 @@ def _submitted_task() -> Task:
         submission="did the thing",
         submitted_at=_NOW,
         payment_task_id="pay-saga-1",
+        use_escrow=True,
     )

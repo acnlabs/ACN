@@ -41,6 +41,22 @@ from ..core.interfaces.ledger_repository import ILedgerRepository
 from ..core.interfaces.payment_channel_binding_repository import (
     IPaymentChannelBindingRepository,
 )
+from .on_chain_receipt import (
+    STATUS_CONFIRMED,
+    ExpectedOnChainTransfer,
+    FakeOnChainNode,
+    OnChainReceipt,
+    OnChainReceiptVerdict,
+    validate_on_chain_receipt,
+)
+from .stripe_receipt import (
+    STATUS_SUCCEEDED,
+    ExpectedStripeCharge,
+    FakeStripeAuthority,
+    StripeReceipt,
+    StripeReceiptVerdict,
+    validate_stripe_receipt,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -49,6 +65,7 @@ logger = structlog.get_logger(__name__)
 _INACTIVE_STATUSES = frozenset({"inactive", "disabled", "closed"})
 
 _ISO_DURATION_RE = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+_DISPUTE_HOST_PREFIX = "ledger-dispute:"
 
 
 class LedgerEntryView(Protocol):
@@ -277,7 +294,58 @@ class InMemoryChannelAuthority:
 
 
 class StripeAuthority(InMemoryChannelAuthority):
-    """Injectable Stripe source. Does not call Stripe."""
+    """Injectable Stripe source. Does not call Stripe.
+
+    Reconciliation still reads :meth:`list_records`. Receipt acceptance
+    uses :meth:`retrieve_receipt` and :meth:`validate_receipt` so a
+    payload cannot mark a charge succeeded by itself.
+    """
+
+    def __init__(
+        self,
+        records_by_account: Mapping[str, Sequence[AuthorityRecord]] | None = None,
+        *,
+        receipts: Mapping[str, StripeReceipt] | None = None,
+        default_status: str = STATUS_SUCCEEDED,
+    ) -> None:
+        super().__init__(records_by_account)
+        self._stripe = FakeStripeAuthority(default_status=default_status)
+        for receipt in (receipts or {}).values():
+            self._stripe.seed(receipt)
+
+    def seed_receipt(self, receipt: StripeReceipt) -> None:
+        self._stripe.seed(receipt)
+
+    async def retrieve_receipt(self, payment_ref: str) -> StripeReceipt | None:
+        return await self._stripe.retrieve_receipt(payment_ref)
+
+    def validate_receipt(
+        self,
+        expected: ExpectedStripeCharge,
+        receipt: StripeReceipt | None,
+    ) -> StripeReceiptVerdict:
+        return validate_stripe_receipt(expected, receipt)
+
+    async def charge_off_session(
+        self,
+        *,
+        amount: str,
+        currency: str,
+        idempotency_key: str,
+        payment_method_id: str | None = None,
+        shared_payment_token: str | None = None,
+    ) -> StripeReceipt:
+        return await self._stripe.charge_off_session(
+            amount=amount,
+            currency=currency,
+            idempotency_key=idempotency_key,
+            payment_method_id=payment_method_id,
+            shared_payment_token=shared_payment_token,
+        )
+
+    @property
+    def charge_count(self) -> int:
+        return self._stripe.charge_count
 
 
 class PayPalAuthority(InMemoryChannelAuthority):
@@ -285,7 +353,58 @@ class PayPalAuthority(InMemoryChannelAuthority):
 
 
 class OnChainAuthority(InMemoryChannelAuthority):
-    """Injectable chain-node source. Does not call an RPC endpoint."""
+    """Injectable chain-node source. Does not call an RPC endpoint.
+
+    Reconciliation still reads :meth:`list_records`. Confirmation
+    acceptance uses :meth:`retrieve_receipt` and :meth:`validate_receipt`
+    so a payload cannot mark a transfer succeeded by itself.
+    """
+
+    def __init__(
+        self,
+        records_by_account: Mapping[str, Sequence[AuthorityRecord]] | None = None,
+        *,
+        receipts: Mapping[str, OnChainReceipt] | None = None,
+        default_status: str = STATUS_CONFIRMED,
+    ) -> None:
+        super().__init__(records_by_account)
+        self._node = FakeOnChainNode(default_status=default_status)
+        for receipt in (receipts or {}).values():
+            self._node.seed(receipt)
+
+    def seed_receipt(self, receipt: OnChainReceipt) -> None:
+        self._node.seed(receipt)
+
+    async def retrieve_receipt(self, tx_hash: str) -> OnChainReceipt | None:
+        return await self._node.retrieve_receipt(tx_hash)
+
+    def validate_receipt(
+        self,
+        expected: ExpectedOnChainTransfer,
+        receipt: OnChainReceipt | None,
+    ) -> OnChainReceiptVerdict:
+        return validate_on_chain_receipt(expected, receipt)
+
+    async def record_transfer(
+        self,
+        *,
+        amount: str,
+        asset: str,
+        recipient: str,
+        idempotency_key: str,
+        signer_id: str,
+    ) -> OnChainReceipt:
+        return await self._node.record_transfer(
+            amount=amount,
+            asset=asset,
+            recipient=recipient,
+            idempotency_key=idempotency_key,
+            signer_id=signer_id,
+        )
+
+    @property
+    def transfer_count(self) -> int:
+        return self._node.transfer_count
 
 
 class BackendCreditsAuthority(InMemoryChannelAuthority):
@@ -328,12 +447,14 @@ class LedgerReconciliationJob:
         authorities: Mapping[str, ChannelAuthority],
         entries: ReconciliationEntryStore,
         disputes: DisputeOpener,
+        ledger_service: object | None = None,
     ) -> None:
         self._ledger = ledger
         self._channels = channels
         self._authorities = dict(authorities)
         self._entries = entries
         self._disputes = disputes
+        self._ledger_service = ledger_service
 
     async def run_once(self, now: datetime) -> ReconciliationRunResult:
         """Reconcile every channel whose own period is due at ``now``.
@@ -409,18 +530,40 @@ class LedgerReconciliationJob:
                 )
                 continue
 
-            new_matched, new_flagged = await self._reconcile_listing(
-                listing,
-                now,
-                claimed_unscoped,
-                seen_unscoped,
-            )
+            try:
+                new_matched, new_flagged = await self._reconcile_listing(
+                    listing,
+                    now,
+                    claimed_unscoped,
+                    seen_unscoped,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ledger_reconciliation_listing_isolated",
+                    channel_type=listing.channel_type,
+                    account_identifier=listing.account_identifier,
+                    error=str(exc),
+                )
+                channel_runs.append(
+                    _channel_run(
+                        listing, period_text, due=True, skip_reason="isolated_error"
+                    )
+                )
+                continue
             matched.extend(new_matched)
             flagged.extend(new_flagged)
             channel_runs.append(_channel_run(listing, period_text, due=True, skip_reason=None))
 
+        due_accounts = {
+            (run.channel_type, run.account_identifier)
+            for run in channel_runs
+            if run.due
+        }
         for entry_id, entry in seen_unscoped.items():
             if entry_id in claimed_unscoped:
+                continue
+            account = (entry.account_identifier or "").strip()
+            if account and (entry.channel_type, account) not in due_accounts:
                 continue
             flagged.append(
                 await self._flag(entry.entry_id, entry.channel_type, "missing_on_channel", now)
@@ -523,6 +666,7 @@ class LedgerReconciliationJob:
                     )
                     await self._entries.add(saved)
                     matched.append(saved)
+                    await self._backfill_matched(left[0])
                     logger.info(
                         "ledger_reconciliation_matched",
                         entry_id=saved.entry_id,
@@ -569,6 +713,52 @@ class LedgerReconciliationJob:
 
         return matched, flagged
 
+    async def _backfill_matched(self, entry: LedgerEntry) -> None:
+        """Backfill a matched pending row under the existing receipt rules."""
+        service = self._ledger_service
+        if service is None:
+            return
+        key = (entry.idempotency_key or entry.entry_id or "").strip()
+        if not key:
+            return
+        getter = getattr(service, "get_entry", None)
+        backfill = getattr(service, "backfill_from_receipt", None)
+        park = getattr(service, "note_receipt_arrived", None)
+        if getter is None or backfill is None:
+            return
+        stored = await getter(key)
+        if stored is None:
+            return
+        if stored.status.value not in {"awaiting_receipt", "receipt_unfilled"}:
+            return
+        from ..core.entities.ledger_entry import ChannelReceipt
+
+        receipt = ChannelReceipt(
+            idempotency_key=stored.idempotency_key,
+            channel=stored.channel,
+            direction=stored.direction,
+            amount=stored.amount,
+            channel_succeeded=True,
+            custody_account_id=stored.custody_account_id,
+            payment_task_id=stored.payment_task_id,
+            billing_transaction_id=stored.billing_transaction_id,
+            task_id=stored.task_id,
+            channel_target_ref=stored.channel_target_ref,
+            amount_unit=stored.amount_unit,
+            account_identifier=stored.account_identifier,
+            channel_event_id=stored.channel_event_id,
+        )
+        try:
+            if stored.status.value == "awaiting_receipt" and park is not None:
+                await park(receipt)
+            await backfill(receipt)
+        except Exception as exc:
+            logger.warning(
+                "ledger_reconciliation_backfill_skipped",
+                entry_id=key,
+                error=str(exc),
+            )
+
     async def _flag(self, entry_id: str, channel: str, reason: str, now: datetime) -> MismatchFlag:
         """Flag a mismatch and route it. Never books a custody-account return.
 
@@ -577,7 +767,16 @@ class LedgerReconciliationJob:
         rewritten here.
         """
         if entry_id.strip():
-            await self._disputes.open_dispute(entry_id, channel, reason)
+            try:
+                await self._disputes.open_dispute(entry_id, channel, reason)
+            except Exception as exc:
+                logger.warning(
+                    "ledger_reconciliation_dispute_isolated",
+                    entry_id=entry_id,
+                    channel=channel,
+                    reason=reason,
+                    error=str(exc),
+                )
         else:
             logger.info(
                 "ledger_reconciliation_flagged_without_entry",
@@ -617,23 +816,39 @@ class LedgerRepositoryEntryView:
     async def list_entries(
         self, *, channel_type: str, account_identifier: str
     ) -> Sequence[LedgerEntry]:
-        del account_identifier
         rows = await self._repository.list_by_channel(channel_type)
-        return tuple(_projection(row) for row in rows)
+        projected = []
+        for row in rows:
+            item = _projection(row)
+            account = (row.account_identifier or "").strip()
+            if account and account != account_identifier:
+                continue
+            if account:
+                item = replace(item, account_identifier=account)
+            projected.append(item)
+        return tuple(projected)
 
 
 def _projection(row: DomainLedgerEntry) -> LedgerEntry:
     return LedgerEntry(
         entry_id=row.idempotency_key,
         channel_type=row.channel.value,
-        account_identifier=None,
+        account_identifier=row.account_identifier,
         amount=row.amount,
         direction=row.direction.value,
-        channel_reference=None,
+        channel_reference=row.billing_transaction_id or row.channel_target_ref,
         idempotency_key=row.idempotency_key,
-        payment_task_id=row.payment_task_id,
+        payment_task_id=_real_payment_task_id(row.payment_task_id),
         channel_target_ref=row.channel_target_ref,
     )
+
+
+def _real_payment_task_id(value: str | None) -> str | None:
+    """``payment_task_id`` is the real payment task, not a dispute host."""
+    text = (value or "").strip()
+    if not text or text.startswith(_DISPUTE_HOST_PREFIX):
+        return None
+    return text
 
 
 def _has_account(entry: LedgerEntry) -> bool:
@@ -650,7 +865,7 @@ def _pairing_keys(entry: LedgerEntry) -> list[str]:
     keys: list[str] = []
     for value in (
         entry.channel_target_ref,
-        entry.payment_task_id,
+        _real_payment_task_id(entry.payment_task_id),
         entry.idempotency_key,
         entry.channel_reference,
     ):

@@ -663,6 +663,76 @@ async def test_unscoped_ledger_row_pairs_on_existing_columns() -> None:
     assert result.flagged == ()
 
 
+async def test_pairing_does_not_treat_dispute_host_as_payment_task() -> None:
+    store = InMemoryReconciliationEntryStore()
+    job = LedgerReconciliationJob(
+        ledger=InMemoryLedgerEntryView(
+            [
+                LedgerEntry(
+                    entry_id="idem-host",
+                    channel_type="stripe",
+                    account_identifier=None,
+                    amount="10",
+                    direction="out",
+                    payment_task_id="ledger-dispute:idem-host",
+                    idempotency_key="idem-host",
+                ),
+                LedgerEntry(
+                    entry_id="idem-real",
+                    channel_type="stripe",
+                    account_identifier=None,
+                    amount="4",
+                    direction="out",
+                    payment_task_id="pay-real",
+                    idempotency_key="idem-real",
+                ),
+            ]
+        ),
+        channels=InMemoryChannelDirectory(
+            [
+                _listing("stripe", "acct-host", "PT1H"),
+                _listing("stripe", "acct-real", "PT1H"),
+            ]
+        ),
+        authorities={
+            "stripe": StripeAuthority(
+                {
+                    "acct-host": [_record("ledger-dispute:idem-host", "10")],
+                    "acct-real": [_record("pay-real", "4")],
+                }
+            )
+        },
+        entries=store,
+        disputes=await _formal_disputes(),
+    )
+
+    result = await job.run_once(_NOW)
+
+    matched_ids = {row.entry_id for row in result.matched}
+    assert "idem-host" not in matched_ids
+    assert "idem-real" in matched_ids
+    flagged_ids = {flag.entry_id for flag in result.flagged}
+    assert "idem-host" in flagged_ids
+
+    repo = InMemoryLedgerRepository()
+    await repo.insert(
+        DomainLedgerEntry(
+            idempotency_key="idem-host-view",
+            channel=LedgerChannel.STRIPE,
+            direction=LedgerDirection.DEBIT,
+            amount="10",
+            status=LedgerEntryStatus.AWAITING_RECEIPT,
+            payment_task_id="ledger-dispute:idem-host-view",
+        )
+    )
+    rows = await LedgerRepositoryEntryView(repo).list_entries(
+        channel_type="stripe",
+        account_identifier="acct-host",
+    )
+    assert len(rows) == 1
+    assert rows[0].payment_task_id is None
+
+
 async def test_unmatched_unscoped_row_opens_one_formal_dispute() -> None:
     disputes, manager, task, repo = await _suspending_disputes(
         "idem-miss",

@@ -56,8 +56,14 @@ class ILedgerRepository(ABC):
         entry: LedgerEntry,
         *,
         session: AsyncSession | None = None,
+        expected_status: str | None = None,
     ) -> None:
-        """Update the existing row. Do not insert. Do not commit an outer session."""
+        """Update the existing row. Do not insert. Do not commit an outer session.
+
+        When ``expected_status`` is set, the write applies only if the
+        stored status still matches. A stale snapshot must not overwrite
+        a later hang or terminal state.
+        """
 
     @abstractmethod
     async def list_pending_due(
@@ -112,3 +118,12 @@ class ILedgerRepository(ABC):
         session: AsyncSession | None = None,
     ) -> list[LedgerEntry]:
         """Return the rows for these entry ids. Missing keys are omitted."""
+
+    @abstractmethod
+    async def get_by_channel_event_id(
+        self,
+        channel_event_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> LedgerEntry | None:
+        """Return the row that already consumed this channel event, if any."""

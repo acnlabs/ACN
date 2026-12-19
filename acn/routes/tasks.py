@@ -571,6 +571,11 @@ class FreeSeatRequest(BaseModel):
         max_length=128,
         description="Participation to free. Required by the service for multi-seat tasks.",
     )
+    assignment_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Live single-seat assignment id. Required to free a single seat.",
+    )
 
 
 # Keys snapshotted onto task.metadata for delivery — never return to API clients.
@@ -1902,6 +1907,7 @@ async def free_seat(
             task_id,
             seat.participation_id,
             approved_exit=seat.approved_exit,
+            assignment_id=seat.assignment_id,
         )
         return _task_to_response(task, expose_submission=True)
     except TaskNotFoundException:
@@ -1915,14 +1921,14 @@ async def free_seat(
             ErrorCode.RESOURCE_CONFLICT,
             409,
             message=str(exc),
-            details={"task_id": task_id, "reason": "task_status_conflict"},
+            details={"reason": "task_status_conflict"},
         ) from exc
     except EscrowClearFailed as exc:
         raise ACNHTTPError(
             ErrorCode.RESOURCE_CONFLICT,
             409,
             message=str(exc),
-            details={"task_id": task_id, "reason": "escrow_clear_failed"},
+            details={"reason": "escrow_clear_failed"},
         ) from exc
     except ValueError as exc:
         raise ACNHTTPError(

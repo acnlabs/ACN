@@ -45,7 +45,10 @@ class EntryPaymentTaskPort(ABC):
 
     @abstractmethod
     async def payment_task_id_for_entry(self, entry_id: str) -> str | None:
-        """Return the payment task id for ``entry_id``, or None if unknown."""
+        """Return the real payment task id for ``entry_id``, or None.
+
+        A ``ledger-dispute:`` host id is not a payment identity.
+        """
 
 
 class LedgerEntrySuspensionPort(ABC):

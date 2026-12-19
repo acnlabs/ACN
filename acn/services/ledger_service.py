@@ -25,17 +25,67 @@ from ..core.entities.ledger_entry import (
     EXTERNAL_CHANNELS,
     ChannelReceipt,
     LedgerChannel,
+    LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntry,
     LedgerEntryNotFound,
     LedgerEntryStatus,
     LedgerInvariantError,
+    LedgerNotBackfillable,
+    channel_event_id_for,
     ensure_insertable,
     normalize_amount,
+    receipt_payload_is_empty,
     recovery_intent_for,
 )
 from ..core.interfaces.ledger_repository import ILedgerRepository
 from ..core.interfaces.settlement_outbox_repository import SettlementEvent
+from .alipay_receipt import (
+    AlipayChannelPort,
+    AlipayReceiptRejected,
+    AlipayReceiptUnchecked,
+    AlipayRequiresConfirmation,
+    validate_alipay_receipt,
+)
+from .alipay_receipt import (
+    expected_charge_from_receipt as expected_alipay_charge_from_receipt,
+)
+from .alipay_receipt import (
+    receipt_with_authority_outcome as alipay_receipt_with_authority_outcome,
+)
+from .google_pay_receipt import (
+    GooglePayChannelPort,
+    GooglePayReceiptRejected,
+    GooglePayReceiptUnchecked,
+    GooglePayRequiresConfirmation,
+    validate_google_pay_receipt,
+)
+from .google_pay_receipt import (
+    expected_charge_from_receipt as expected_google_pay_charge_from_receipt,
+)
+from .google_pay_receipt import (
+    receipt_with_authority_outcome as google_pay_receipt_with_authority_outcome,
+)
+from .on_chain_receipt import (
+    OnChainNodeAuthority,
+    OnChainReceiptRejected,
+    OnChainReceiptUnchecked,
+    OnChainUnconfirmed,
+    expected_transfer_from_receipt,
+    validate_on_chain_receipt,
+)
+from .on_chain_receipt import (
+    receipt_with_authority_outcome as on_chain_receipt_with_authority_outcome,
+)
+from .stripe_receipt import (
+    StripeReceiptAuthority,
+    StripeReceiptRejected,
+    StripeReceiptUnchecked,
+    StripeRequiresAction,
+    expected_charge_from_receipt,
+    receipt_with_authority_outcome,
+    validate_stripe_receipt,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -121,14 +171,36 @@ def entry_for_settlement_event(event: SettlementEvent) -> LedgerEntry | None:
         task_id=event.task_id,
     )
     ensure_insertable(entry)
+    if len(entry.amount) > 64:
+        return None
     return entry
 
 
 class LedgerService:
-    """Park, backfill, and expire ledger entries. Does not talk to channels."""
+    """Park, backfill, and expire ledger entries.
 
-    def __init__(self, repository: ILedgerRepository) -> None:
+    Stripe receipts are checked against :class:`StripeReceiptAuthority`
+    before they can park or backfill. On-chain receipts are checked
+    against :class:`OnChainNodeAuthority` the same way. Alipay receipts
+    are checked against :class:`AlipayChannelPort`. Google Pay receipts
+    are checked against :class:`GooglePayChannelPort`. A payload arriving
+    is not success. PayPal and backend credits keep the existing clocks.
+    """
+
+    def __init__(
+        self,
+        repository: ILedgerRepository,
+        *,
+        stripe_authority: StripeReceiptAuthority | None = None,
+        on_chain_authority: OnChainNodeAuthority | None = None,
+        alipay_authority: AlipayChannelPort | None = None,
+        google_pay_authority: GooglePayChannelPort | None = None,
+    ) -> None:
         self._repository = repository
+        self._stripe_authority = stripe_authority
+        self._on_chain_authority = on_chain_authority
+        self._alipay_authority = alipay_authority
+        self._google_pay_authority = google_pay_authority
 
     async def note_receipt_arrived(
         self,
@@ -145,7 +217,11 @@ class LedgerService:
         opaque; the PostgreSQL repository narrows it.
         """
         moment = now or datetime.now(UTC)
+        receipt = await self._checked_channel_receipt(receipt, parking=True)
+        await self._reject_consumed_channel_event(receipt, session=session)
         parked = LedgerEntry(
+            account_identifier=receipt.account_identifier,
+            channel_event_id=channel_event_id_for(receipt),
             idempotency_key=receipt.idempotency_key,
             channel=receipt.channel,
             direction=receipt.direction,
@@ -170,6 +246,7 @@ class LedgerService:
         )
         if stored is None:
             raise LedgerInvariantError("ledger insert did not leave a row")
+        stored.assert_receipt_matches_row(receipt)
         if stored.status is LedgerEntryStatus.SUCCEEDED:
             logger.info(
                 "ledger_receipt_left_existing_success",
@@ -187,10 +264,13 @@ class LedgerService:
             )
             return stored
         if stored.status is LedgerEntryStatus.AWAITING_RECEIPT:
+            prior = stored.status.value
             stored.park_receipt(receipt, now=moment)
             if stored.status is not LedgerEntryStatus.RECEIPT_UNFILLED:
                 raise LedgerInvariantError("parking a receipt must not mark success")
-            await self._repository.save(stored, session=session)
+            await self._repository.save(
+                stored, session=session, expected_status=prior
+            )
             logger.info(
                 "ledger_receipt_parked_existing",
                 idempotency_key=receipt.idempotency_key,
@@ -198,10 +278,13 @@ class LedgerService:
             )
             return stored
         if stored.status is LedgerEntryStatus.SUSPENDED:
+            prior = stored.status.value
             stored.park_receipt(receipt, now=moment)
             if stored.status is not LedgerEntryStatus.SUSPENDED:
                 raise LedgerInvariantError("a receipt during a hang must not clear the suspension")
-            await self._repository.save(stored, session=session)
+            await self._repository.save(
+                stored, session=session, expected_status=prior
+            )
             logger.info(
                 "ledger_receipt_held_while_suspended",
                 idempotency_key=receipt.idempotency_key,
@@ -229,16 +312,22 @@ class LedgerService:
         here; park it first.
         """
         moment = now or datetime.now(UTC)
+        receipt = await self._checked_channel_receipt(receipt, parking=False)
+        await self._reject_consumed_channel_event(receipt, session=session)
         stored = await self._repository.get_by_idempotency_key(
             receipt.idempotency_key,
             session=session,
         )
         if stored is None:
             raise LedgerEntryNotFound(receipt.idempotency_key)
+        stored.assert_receipt_matches_row(receipt)
         if stored.status is LedgerEntryStatus.SUCCEEDED:
             return stored
+        prior = stored.status.value
         stored.apply_backfill(receipt, now=moment)
-        await self._repository.save(stored, session=session)
+        await self._repository.save(
+            stored, session=session, expected_status=prior
+        )
         logger.info(
             "ledger_backfilled",
             idempotency_key=stored.idempotency_key,
@@ -293,7 +382,7 @@ class LedgerService:
                 continue
             if row.status is not LedgerEntryStatus.AWAITING_RECEIPT:
                 continue
-            if row.receipt_payload:
+            if not receipt_payload_is_empty(row.receipt_payload):
                 logger.info(
                     "ledger_awaiting_receipt_with_payload_not_expired",
                     idempotency_key=row.idempotency_key,
@@ -326,3 +415,379 @@ class LedgerService:
                 returns_to_custody=intent.returns_to_custody,
             )
         return failed
+
+    async def get_entry(
+        self,
+        idempotency_key: str,
+        *,
+        session: Any | None = None,
+    ) -> LedgerEntry | None:
+        """Return the stored row for this key, or None."""
+        return await self._repository.get_by_idempotency_key(
+            idempotency_key, session=session
+        )
+
+    async def book_settlement_success(
+        self,
+        *,
+        idempotency_key: str,
+        now: datetime | None = None,
+        session: Any | None = None,
+    ) -> LedgerEntry | None:
+        """Mark the settlement row succeeded after the channel reported success.
+
+        Uses the settlement outbox event id as the idempotency key.
+        A missing row is left missing: a path with no money movement
+        must not create an awaiting-receipt row here. Retry of an
+        already succeeded key returns the stored success.
+        """
+        moment = now or datetime.now(UTC)
+        stored = await self._repository.get_by_idempotency_key(
+            idempotency_key,
+            session=session,
+        )
+        if stored is None:
+            return None
+        if stored.status is LedgerEntryStatus.SUCCEEDED:
+            return stored
+        if stored.status is LedgerEntryStatus.SUSPENDED:
+            raise LedgerNotBackfillable(
+                "cannot succeed a suspended ledger entry without an explicit release"
+            )
+        receipt = ChannelReceipt(
+            idempotency_key=stored.idempotency_key,
+            channel=stored.channel,
+            direction=stored.direction,
+            amount=stored.amount,
+            channel_succeeded=True,
+            custody_account_id=stored.custody_account_id,
+            payment_task_id=stored.payment_task_id,
+            billing_transaction_id=stored.billing_transaction_id,
+            task_id=stored.task_id,
+            channel_target_ref=stored.channel_target_ref,
+            amount_unit=stored.amount_unit,
+            account_identifier=stored.account_identifier,
+            channel_event_id=stored.channel_event_id,
+        )
+        prior = stored.status.value
+        if stored.status is LedgerEntryStatus.AWAITING_RECEIPT:
+            stored.park_receipt(receipt, now=moment)
+            await self._repository.save(
+                stored, session=session, expected_status=prior
+            )
+            prior = stored.status.value
+        stored.apply_backfill(receipt, now=moment)
+        await self._repository.save(
+            stored, session=session, expected_status=prior
+        )
+        logger.info(
+            "ledger_settlement_booked_success",
+            idempotency_key=stored.idempotency_key,
+            status=stored.status.value,
+            task_id=stored.task_id,
+        )
+        return stored
+
+    async def _reject_consumed_channel_event(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        session: Any | None = None,
+    ) -> None:
+        event_id = channel_event_id_for(receipt)
+        if event_id is None:
+            return
+        booked = await self._repository.get_by_channel_event_id(
+            event_id, session=session
+        )
+        if booked is None:
+            return
+        if booked.idempotency_key == receipt.idempotency_key:
+            return
+        raise LedgerChannelEventConflict(
+            "channel event already booked to another order"
+        )
+
+    async def _checked_channel_receipt(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        parking: bool,
+    ) -> ChannelReceipt:
+        """Replace a channel payload with the authority outcome."""
+        if receipt.channel is LedgerChannel.STRIPE:
+            return await self._checked_stripe_receipt(receipt, parking=parking)
+        if receipt.channel is LedgerChannel.ON_CHAIN:
+            return await self._checked_on_chain_receipt(receipt, parking=parking)
+        if receipt.channel is LedgerChannel.ALIPAY:
+            return await self._checked_alipay_receipt(receipt, parking=parking)
+        if receipt.channel is LedgerChannel.GOOGLE_PAY:
+            return await self._checked_google_pay_receipt(receipt, parking=parking)
+        return receipt
+
+    async def _checked_stripe_receipt(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        parking: bool,
+    ) -> ChannelReceipt:
+        """Replace a Stripe payload with the authority outcome.
+
+        ``requires_action`` raises and leaves the ledger pending. A
+        mismatch is rejected and is not booked as success. Channel
+        failure is copied onto ``channel_succeeded`` so backfill can
+        record failure. Parking still does not succeed the row.
+        """
+        if self._stripe_authority is None:
+            raise StripeReceiptUnchecked(
+                "Stripe receipt must be checked against the channel authority"
+            )
+        expected = expected_charge_from_receipt(receipt)
+        payment_ref = (
+            (expected.payment_intent_id or expected.charge_id or "").strip()
+        )
+        authority_receipt = (
+            await self._stripe_authority.retrieve_receipt(payment_ref)
+            if payment_ref
+            else None
+        )
+        verdict = validate_stripe_receipt(expected, authority_receipt)
+        if verdict.pending:
+            pending_receipt = verdict.receipt
+            if pending_receipt is None:
+                raise StripeReceiptRejected("requires_action")
+            logger.info(
+                "ledger_stripe_requires_action",
+                idempotency_key=receipt.idempotency_key,
+                status=verdict.reason,
+                parking=parking,
+            )
+            raise StripeRequiresAction(pending_receipt)
+        if verdict.reason in {
+            "missing_receipt",
+            "amount_mismatch",
+            "amount_unreadable",
+            "currency_mismatch",
+            "missing_expected_id",
+            "payment_intent_mismatch",
+            "charge_id_mismatch",
+        }:
+            logger.info(
+                "ledger_stripe_receipt_rejected",
+                idempotency_key=receipt.idempotency_key,
+                reason=verdict.reason,
+            )
+            raise StripeReceiptRejected(verdict.reason)
+        # Parking ignores channel_succeeded. Backfill applies the
+        # authority bit, not the payload bit.
+        logger.info(
+            "ledger_stripe_receipt_checked",
+            idempotency_key=receipt.idempotency_key,
+            parking=parking,
+            accepted=verdict.accepted,
+            failed=verdict.failed,
+        )
+        return receipt_with_authority_outcome(receipt, verdict)
+
+    async def _checked_on_chain_receipt(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        parking: bool,
+    ) -> ChannelReceipt:
+        """Replace an on-chain payload with the node outcome.
+
+        Pending raises and leaves the ledger pending. A mismatch is
+        rejected and is not booked as success. A reverted or failed
+        transaction is copied onto ``channel_succeeded`` so backfill
+        can record failure. Parking still does not succeed the row.
+        A node call failure is not booked as success.
+        """
+        if self._on_chain_authority is None:
+            raise OnChainReceiptUnchecked(
+                "On-chain receipt must be checked against the chain node"
+            )
+        expected = expected_transfer_from_receipt(receipt)
+        tx_hash = (expected.tx_hash or "").strip()
+        try:
+            authority_receipt = (
+                await self._on_chain_authority.retrieve_receipt(tx_hash)
+                if tx_hash
+                else None
+            )
+        except Exception:
+            logger.info(
+                "ledger_on_chain_node_unavailable",
+                idempotency_key=receipt.idempotency_key,
+                parking=parking,
+            )
+            raise
+        verdict = validate_on_chain_receipt(expected, authority_receipt)
+        if verdict.pending:
+            pending_receipt = verdict.receipt
+            if pending_receipt is None:
+                raise OnChainReceiptRejected("pending")
+            logger.info(
+                "ledger_on_chain_unconfirmed",
+                idempotency_key=receipt.idempotency_key,
+                status=verdict.reason,
+                parking=parking,
+            )
+            raise OnChainUnconfirmed(pending_receipt)
+        if verdict.reason in {
+            "missing_receipt",
+            "amount_mismatch",
+            "amount_unreadable",
+            "asset_mismatch",
+            "missing_expected_id",
+            "tx_hash_mismatch",
+            "missing_recipient",
+            "recipient_mismatch",
+        }:
+            logger.info(
+                "ledger_on_chain_receipt_rejected",
+                idempotency_key=receipt.idempotency_key,
+                reason=verdict.reason,
+            )
+            raise OnChainReceiptRejected(verdict.reason)
+        logger.info(
+            "ledger_on_chain_receipt_checked",
+            idempotency_key=receipt.idempotency_key,
+            parking=parking,
+            accepted=verdict.accepted,
+            failed=verdict.failed,
+        )
+        return on_chain_receipt_with_authority_outcome(receipt, verdict)
+
+    async def _checked_alipay_receipt(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        parking: bool,
+    ) -> ChannelReceipt:
+        """Replace an Alipay payload with the authority outcome.
+
+        ``WAIT_BUYER_PAY`` raises and leaves the ledger pending. A
+        mismatch is rejected and is not booked as success. Channel
+        failure is copied onto ``channel_succeeded`` so backfill can
+        record failure. Parking still does not succeed the row.
+        """
+        if self._alipay_authority is None:
+            raise AlipayReceiptUnchecked(
+                "Alipay receipt must be checked against the channel authority"
+            )
+        expected = expected_alipay_charge_from_receipt(receipt)
+        trade_no = (expected.trade_no or "").strip()
+        authority_receipt = (
+            await self._alipay_authority.retrieve_receipt(trade_no)
+            if trade_no
+            else None
+        )
+        verdict = validate_alipay_receipt(expected, authority_receipt)
+        if verdict.pending:
+            pending_receipt = verdict.receipt
+            if pending_receipt is None:
+                raise AlipayReceiptRejected("WAIT_BUYER_PAY")
+            logger.info(
+                "ledger_alipay_requires_confirmation",
+                idempotency_key=receipt.idempotency_key,
+                status=verdict.reason,
+                parking=parking,
+            )
+            raise AlipayRequiresConfirmation(pending_receipt)
+        if verdict.reason in {
+            "missing_receipt",
+            "amount_mismatch",
+            "amount_unreadable",
+            "currency_mismatch",
+            "missing_expected_id",
+            "trade_no_mismatch",
+        }:
+            logger.info(
+                "ledger_alipay_receipt_rejected",
+                idempotency_key=receipt.idempotency_key,
+                reason=verdict.reason,
+            )
+            raise AlipayReceiptRejected(verdict.reason)
+        logger.info(
+            "ledger_alipay_receipt_checked",
+            idempotency_key=receipt.idempotency_key,
+            parking=parking,
+            accepted=verdict.accepted,
+            failed=verdict.failed,
+        )
+        return alipay_receipt_with_authority_outcome(receipt, verdict)
+
+    async def _checked_google_pay_receipt(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        parking: bool,
+    ) -> ChannelReceipt:
+        """Replace a Google Pay payload with the authority outcome.
+
+        A payment still inside Google Pay raises and leaves the ledger
+        pending. A mismatch is rejected and is not booked as success.
+        Channel failure is copied onto ``channel_succeeded`` so backfill
+        can record failure. Parking still does not succeed the row.
+        """
+        if self._google_pay_authority is None:
+            raise GooglePayReceiptUnchecked(
+                "Google Pay receipt must be checked against the channel authority"
+            )
+        expected = expected_google_pay_charge_from_receipt(receipt)
+        payment_id = (expected.payment_id or "").strip()
+        authority_receipt = (
+            await self._google_pay_authority.retrieve_receipt(payment_id)
+            if payment_id
+            else None
+        )
+        kind = (
+            "refund"
+            if receipt.direction is LedgerDirection.CREDIT
+            else "payment"
+        )
+        if kind == "refund":
+            authority_receipt = (
+                await self._google_pay_authority.retrieve_refund(payment_id)
+                if payment_id
+                else None
+            )
+        verdict = validate_google_pay_receipt(
+            expected, authority_receipt, kind=kind
+        )
+        if verdict.pending:
+            pending_receipt = verdict.receipt
+            if pending_receipt is None:
+                raise GooglePayReceiptRejected("pending")
+            logger.info(
+                "ledger_google_pay_requires_confirmation",
+                idempotency_key=receipt.idempotency_key,
+                status=verdict.reason,
+                parking=parking,
+            )
+            raise GooglePayRequiresConfirmation(pending_receipt)
+        if verdict.reason in {
+            "missing_receipt",
+            "amount_mismatch",
+            "amount_unreadable",
+            "currency_mismatch",
+            "missing_expected_id",
+            "payment_id_mismatch",
+            "refund_status_on_payment",
+            "payment_status_on_refund",
+        }:
+            logger.info(
+                "ledger_google_pay_receipt_rejected",
+                idempotency_key=receipt.idempotency_key,
+                reason=verdict.reason,
+            )
+            raise GooglePayReceiptRejected(verdict.reason)
+        logger.info(
+            "ledger_google_pay_receipt_checked",
+            idempotency_key=receipt.idempotency_key,
+            parking=parking,
+            accepted=verdict.accepted,
+            failed=verdict.failed,
+        )
+        return google_pay_receipt_with_authority_outcome(receipt, verdict)

@@ -47,6 +47,7 @@ class ITaskRepository(ABC):
         expected_status: TaskStatus,
         *,
         session: Any | None = None,
+        expected_assignment_id: str | None = None,
     ) -> bool:
         """Atomically save the task only if the persisted status equals
         ``expected_status``.

@@ -10,14 +10,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from acn.core.entities.ledger_entry import (
     LedgerChannel,
+    LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntry,
     LedgerEntryStatus,
+    RecoveryIntent,
+    RecoveryTarget,
 )
 from acn.infrastructure.persistence.postgres.ledger_repository import (
     PostgresLedgerRepository,
@@ -50,10 +54,10 @@ async def ledger_factory() -> Any:
     await engine.dispose()
 
 
-def _entry(key: str) -> LedgerEntry:
+def _entry(key: str, channel: LedgerChannel = LedgerChannel.BACKEND_CREDITS) -> LedgerEntry:
     return LedgerEntry(
         idempotency_key=key,
-        channel=LedgerChannel.BACKEND_CREDITS,
+        channel=channel,
         direction=LedgerDirection.CREDIT,
         amount="3",
         status=LedgerEntryStatus.AWAITING_RECEIPT,
@@ -109,3 +113,94 @@ async def test_committed_unit_of_work_keeps_the_row(ledger_factory: Any) -> None
     assert stored.created_at is not None
     assert stored.created_at.tzinfo is not None
     assert stored.created_at <= datetime.now(UTC)
+
+
+async def test_channel_check_accepts_alipay_and_google_pay(ledger_factory: Any) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    assert await repo.insert(_entry("alipay-pg", LedgerChannel.ALIPAY)) is True
+    assert await repo.insert(_entry("google-pay-pg", LedgerChannel.GOOGLE_PAY)) is True
+    stored_alipay = await repo.get_by_idempotency_key("alipay-pg")
+    stored_google = await repo.get_by_idempotency_key("google-pay-pg")
+    assert stored_alipay is not None
+    assert stored_alipay.channel is LedgerChannel.ALIPAY
+    assert stored_google is not None
+    assert stored_google.channel is LedgerChannel.GOOGLE_PAY
+
+
+@pytest.mark.parametrize("channel", ["wechat", "desk_drawer"])
+async def test_channel_check_rejects_unknown_channel(ledger_factory: Any, channel: str) -> None:
+    async with ledger_factory() as session:
+        with pytest.raises(IntegrityError):
+            await session.execute(
+                text(
+                    "INSERT INTO ledger_entries ("
+                    "idempotency_key, channel, direction, amount, status"
+                    ") VALUES ("
+                    ":key, :channel, 'credit', '1', 'awaiting_receipt'"
+                    ")"
+                ),
+                {"key": f"{channel}-pg", "channel": channel},
+            )
+            await session.commit()
+        await session.rollback()
+
+
+async def test_channel_event_id_is_unique_across_orders(ledger_factory: Any) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    first = _entry("hash-a")
+    first.channel_event_id = "tempo:0xabc:0"
+    second = _entry("hash-b")
+    second.channel_event_id = "tempo:0xabc:0"
+    assert await repo.insert(first) is True
+    with pytest.raises(LedgerChannelEventConflict):
+        await repo.insert(second)
+    assert await repo.insert(first) is False
+    stored = await repo.get_by_channel_event_id("tempo:0xabc:0")
+    assert stored is not None
+    assert stored.idempotency_key == "hash-a"
+
+
+async def test_json_null_receipt_can_time_out(ledger_factory: Any) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    async with ledger_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO ledger_entries ("
+                "idempotency_key, channel, direction, amount, status, "
+                "receipt_payload, created_at, updated_at"
+                ") VALUES ("
+                "'json-null-pg', 'backend_credits', 'credit', '1', "
+                "'awaiting_receipt', 'null'::jsonb, NOW(), NOW()"
+                ")"
+            )
+        )
+        await session.commit()
+    intent = RecoveryIntent(
+        channel=LedgerChannel.BACKEND_CREDITS,
+        target=RecoveryTarget.CREDITS_LEDGER,
+        returns_to_custody=True,
+        target_ref=None,
+        custody_account_id=None,
+    )
+    changed = await repo.fail_if_awaiting_receipt(
+        idempotency_key="json-null-pg",
+        recovery_intent=intent,
+        failed_at=datetime.now(UTC),
+    )
+    assert changed is True
+    stored = await repo.get_by_idempotency_key("json-null-pg")
+    assert stored is not None
+    assert stored.status is LedgerEntryStatus.FAILED
+
+
+async def test_none_receipt_is_stored_as_sql_null(ledger_factory: Any) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    assert await repo.insert(_entry("sql-null-pg")) is True
+    async with ledger_factory() as session:
+        result = await session.execute(
+            text(
+                "SELECT receipt_payload IS NULL FROM ledger_entries "
+                "WHERE idempotency_key = 'sql-null-pg'"
+            )
+        )
+        assert result.scalar_one() is True

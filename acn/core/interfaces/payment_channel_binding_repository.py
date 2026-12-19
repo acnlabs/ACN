@@ -28,12 +28,16 @@ CHANNEL_TYPE_STRIPE = "stripe"
 CHANNEL_TYPE_PAYPAL = "paypal"
 CHANNEL_TYPE_BACKEND_CREDITS = "backend_credits"
 CHANNEL_TYPE_ON_CHAIN = "on_chain"
+CHANNEL_TYPE_ALIPAY = "alipay"
+CHANNEL_TYPE_GOOGLE_PAY = "google_pay"
 
 KNOWN_CHANNEL_TYPES: tuple[str, ...] = (
     CHANNEL_TYPE_STRIPE,
     CHANNEL_TYPE_PAYPAL,
     CHANNEL_TYPE_BACKEND_CREDITS,
     CHANNEL_TYPE_ON_CHAIN,
+    CHANNEL_TYPE_ALIPAY,
+    CHANNEL_TYPE_GOOGLE_PAY,
 )
 
 # Examples only. ``status`` is stored as a string and is not restricted

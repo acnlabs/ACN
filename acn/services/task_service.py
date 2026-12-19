@@ -16,6 +16,7 @@ from a2a.compat.v0_3.types import DataPart, Message, TextPart  # type: ignore[im
 
 from ..core.entities import Participation, ParticipationStatus, Task, TaskStatus
 from ..core.entities.board import Board
+from ..core.entities.ledger_entry import normalize_amount
 from ..core.entities.task_domain import filter_visible_ids, visible_ids_by_public_marker
 from ..core.entities.task_tree import ensure_parent_link
 from ..core.exceptions import SubnetNotFoundException
@@ -33,7 +34,7 @@ from ..infrastructure.task_pool import TaskPool
 from ..protocols.ap2 import PaymentTaskManager, WebhookEventType, WebhookService
 from ..protocols.ap2.core import PLATFORM_CURRENCIES
 from .activity_service import ActivityService
-from .ledger_service import entry_for_settlement_event
+from .ledger_service import LedgerService, entry_for_settlement_event
 from .subnet_service import SubnetService
 
 if TYPE_CHECKING:
@@ -346,6 +347,9 @@ class TaskService:
         self.unit_of_work = unit_of_work
         self.outbox_enqueue_required = outbox_enqueue_required
         self.ledger_repository = ledger_repository
+        self.ledger_service = (
+            LedgerService(ledger_repository) if ledger_repository is not None else None
+        )
 
     async def _refresh_agent_performance(self, agent_id: str | None) -> None:
         """Best-effort denorm of ``metadata.performance`` after settle.
@@ -458,6 +462,15 @@ class TaskService:
         deadline = None
         if deadline_hours:
             deadline = datetime.now(UTC) + timedelta(hours=deadline_hours)
+
+        # Reject scientific notation and amounts that cannot fit the
+        # ledger VARCHAR(64) column before any money field is stored.
+        try:
+            reward = normalize_amount(reward or "0")
+            if max_total_budget:
+                max_total_budget = normalize_amount(max_total_budget)
+        except ValueError as exc:
+            raise ValueError(f"invalid reward amount: {exc}") from exc
 
         # Calculate total_budget
         reward_float = float(reward) if reward else 0
@@ -1261,6 +1274,7 @@ class TaskService:
             await self.task_pool.record_completion(task.task_id, task.assignee_id)
 
         # Distribute reward for points-based tasks
+        reward_moved = False
         if (
             task.reward_currency.lower() in PLATFORM_CURRENCIES
             and float(task.reward) > 0
@@ -1271,7 +1285,8 @@ class TaskService:
                 amount=float(task.reward),
                 description=f"Auto-reward for task: {task.title}",
             )
-            if reward_result["success"]:
+            if self._escrow_money_moved(reward_result):
+                reward_moved = True
                 logger.info(
                     "auto_reward_distributed",
                     task_id=task.task_id,
@@ -1285,6 +1300,12 @@ class TaskService:
                     task_id=task.task_id,
                     error=reward_result.get("error"),
                 )
+        await self._write_completion_ledger(
+            task,
+            trigger="auto_complete",
+            assignee_id=task.assignee_id,
+            succeeded=reward_moved,
+        )
 
         # Send webhook notification
         await self._notify_webhook(WebhookEventType.TASK_COMPLETED, task)
@@ -1354,6 +1375,7 @@ class TaskService:
         await self.task_pool.record_completion(task.task_id, p.participant_id)
 
         # Distribute reward
+        reward_moved = False
         if task.reward_currency.lower() in PLATFORM_CURRENCIES and float(task.reward) > 0:
             reward_result = await self._distribute_reward(
                 task=task,
@@ -1361,7 +1383,8 @@ class TaskService:
                 description=f"Auto-reward for task: {task.title} (participation {p.participation_id})",
                 participant_id=p.participant_id,
             )
-            if reward_result["success"]:
+            if self._escrow_money_moved(reward_result):
+                reward_moved = True
                 logger.info(
                     "auto_reward_distributed_participation",
                     task_id=task.task_id,
@@ -1370,6 +1393,12 @@ class TaskService:
                     acn_amount=reward_result.get("acn_amount"),
                     provider_amount=reward_result.get("provider_amount"),
                 )
+        await self._write_completion_ledger(
+            task,
+            trigger=f"auto_complete:{p.participation_id}",
+            assignee_id=p.participant_id,
+            succeeded=reward_moved,
+        )
 
         # 批准事件（auto_approve 路径）：与人工审批路径对称，驱动 backend XP 等下游
         await self._notify_participation_webhook(
@@ -1436,13 +1465,21 @@ class TaskService:
             await self.task_pool.record_completion(task_id, p.participant_id)
 
             # Distribute per-completion reward
+            reward_moved = False
             if task.reward_currency.lower() in PLATFORM_CURRENCIES and float(task.reward) > 0:
-                await self._distribute_reward(
+                reward_result = await self._distribute_reward(
                     task=task,
                     amount=float(task.reward),
                     description=f"Reward for task: {task.title} (participation {p.participation_id})",
                     participant_id=p.participant_id,
                 )
+                reward_moved = self._escrow_money_moved(reward_result)
+            await self._write_completion_ledger(
+                task,
+                trigger=f"review_pass:{p.participation_id}",
+                assignee_id=p.participant_id,
+                succeeded=reward_moved,
+            )
 
             if self.activity and _shows_in_activity(task):
                 await self.activity.record_task_approved(
@@ -1570,6 +1607,7 @@ class TaskService:
         participation_id: str | None = None,
         *,
         approved_exit: bool = False,
+        assignment_id: str | None = None,
     ) -> Task:
         """Free one occupied seat on the task and on its escrow row.
 
@@ -1581,6 +1619,10 @@ class TaskService:
         ``approved_exit`` is stored on the retired assignment id
         (participation id, or the single-seat assignment id). It is not
         a flag on the task. The next accept starts unmarked.
+
+        Single-seat release requires ``assignment_id``. A retry of an
+        already retired id returns the current task and does not clear a
+        later occupant. A mismatched live occupant is a conflict.
         """
         task = await self.get_task(task_id)
         if task.status in (TaskStatus.CANCELLED, TaskStatus.COMPLETED):
@@ -1593,12 +1635,41 @@ class TaskService:
                 approved_exit=approved_exit,
             )
         else:
+            replay = self._single_seat_retry_result(task, assignment_id)
+            if replay is not None:
+                return replay
             await self._free_single_seat(
                 task,
                 participation_id,
                 approved_exit=approved_exit,
+                assignment_id=assignment_id,
             )
         return await self.get_task(task_id)
+
+    def _single_seat_retry_result(
+        self, task: Task, assignment_id: str | None
+    ) -> Task | None:
+        """Return the current task when this assignment was already freed."""
+        expected = (assignment_id or "").strip()
+        if not expected:
+            return None
+        live = task.live_assignment_id()
+        if live == expected:
+            return None
+        if live is None and task.status == TaskStatus.OPEN:
+            return task
+        meta = task.metadata if isinstance(task.metadata, dict) else {}
+        exits = meta.get("approved_exits")
+        retired = isinstance(exits, dict) and expected in exits
+        if retired or live != expected:
+            if live is not None and live != expected:
+                raise TaskStatusConflict(
+                    task.task_id,
+                    expected,
+                    live,
+                )
+            return task
+        return None
 
     async def _clear_escrow_seat(
         self,
@@ -1641,9 +1712,16 @@ class TaskService:
         participation_id: str | None,
         *,
         approved_exit: bool,
+        assignment_id: str | None = None,
     ) -> None:
         if participation_id is not None:
             raise ValueError("Single-seat release does not take a participation id")
+        expected = (assignment_id or "").strip()
+        live = task.live_assignment_id()
+        if not expected:
+            raise ValueError("assignment_id is required to free a single seat")
+        if live != expected:
+            raise TaskStatusConflict(task.task_id, expected, live or "none")
         if task.submitted_at is not None or task.status in (
             TaskStatus.SUBMITTED,
             TaskStatus.REJECTED,
@@ -1663,6 +1741,7 @@ class TaskService:
             saved = await self.repository.compare_and_save(
                 task,
                 expected_status=TaskStatus.IN_PROGRESS,
+                expected_assignment_id=expected,
             )
         except Exception:
             _restore_single_seat(task, snap)
@@ -1971,6 +2050,51 @@ class TaskService:
             step_status=step_status,
         )
 
+    async def _write_completion_ledger(
+        self,
+        task: Task,
+        *,
+        trigger: str,
+        assignee_id: str | None,
+        succeeded: bool,
+    ) -> None:
+        """Insert the settlement ledger row and, after money moved, succeed it.
+
+        The idempotency key matches the settlement outbox event id for
+        ``review_pass``. Auto-complete and per-participant approval use
+        their own trigger strings so retries stay idempotent. A path
+        with no money movement does not insert an awaiting-receipt row.
+        """
+        if self.ledger_repository is None:
+            return
+        event = SettlementEvent(
+            event_id=str(uuid5(_OUTBOX_EVENT_NS, f"{task.task_id}:{trigger}")),
+            task_id=task.task_id,
+            trigger=trigger,
+            payload={
+                "reward": str(task.reward),
+                "reward_currency": task.reward_currency,
+                "payment_task_id": task.payment_task_id,
+                "assignee_id": assignee_id,
+            },
+            step_status={},
+        )
+        entry = entry_for_settlement_event(event)
+        if entry is None or not succeeded:
+            return
+        await self.ledger_repository.insert(entry)
+        if self.ledger_service is not None:
+            await self.ledger_service.book_settlement_success(
+                idempotency_key=event.event_id
+            )
+
+    @staticmethod
+    def _escrow_money_moved(reward_result: dict) -> bool:
+        """True only when escrow actually released funds."""
+        if not reward_result.get("success"):
+            return False
+        return reward_result.get("via") != "off_chain"
+
     async def complete_task(
         self,
         task_id: str,
@@ -2083,7 +2207,10 @@ class TaskService:
                     )
                     if won:
                         await self.settlement_outbox.enqueue(event, session=session)
-                        if self.ledger_repository is not None:
+                        if (
+                            self.ledger_repository is not None
+                            and event.step_status.get("escrow_release") == "pending"
+                        ):
                             ledger_entry = entry_for_settlement_event(event)
                             if ledger_entry is not None:
                                 ledger_inserted = await self.ledger_repository.insert(
@@ -2192,13 +2319,19 @@ class TaskService:
                     amount=float(task.reward),
                     description=f"Reward for task: {task.title}",
                 )
-                if reward_result["success"]:
+                if self._escrow_money_moved(reward_result):
                     logger.info(
                         "reward_distributed",
                         task_id=task_id,
                         agent_amount=reward_result.get("agent_amount"),
                         acn_amount=reward_result.get("acn_amount"),
                         provider_amount=reward_result.get("provider_amount"),
+                    )
+                    await self._write_completion_ledger(
+                        task,
+                        trigger="review_pass",
+                        assignee_id=task.assignee_id,
+                        succeeded=True,
                     )
                 else:
                     logger.error(

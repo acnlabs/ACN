@@ -148,20 +148,28 @@ from .services import (
     TaskService,
 )
 from .services.activity_service import ActivityService
+from .services.alipay_receipt import FakeAlipayChannel
 from .services.blob_service import build_blob_service
 from .services.erc8004_client import ERC8004Client
 from .services.escrow_client import AgentPlanetEscrowProvider
+from .services.google_pay_receipt import FakeGooglePayChannel
 from .services.join_flow_service import JoinFlowService
 from .services.ledger_reconciliation import (
+    BackendCreditsAuthority,
     LedgerReconciliationJob,
     LedgerRepositoryEntryView,
+    OnChainAuthority,
     PaymentChannelBindingDirectory,
+    PayPalAuthority,
+    StripeAuthority,
 )
 from .services.ledger_service import LedgerService
+from .services.on_chain_receipt import FakeOnChainNode
 from .services.org_service import OrgService
 from .services.reputation_query_service import ReputationQueryService
 from .services.reputation_service import ReputationService
 from .services.settlement_worker import SettlementWorker
+from .services.stripe_receipt import FakeStripeAuthority
 from .services.wallet_dispute import (
     LedgerEntryPaymentTasks,
     LedgerRepositorySuspension,
@@ -648,6 +656,7 @@ async def lifespan(app: FastAPI):
         payment_tasks_instance,
         suspension=_dispute_suspension,
         entry_payment_tasks=_dispute_entry_tasks,
+        ledger=_ledger_repository,
     )
 
     # Initialize billing service
@@ -735,10 +744,26 @@ async def lifespan(app: FastAPI):
 
     # Set task service for routes
     tasks.set_task_service(task_service_instance)
+    _stripe_fake = FakeStripeAuthority()
+    _on_chain_fake = FakeOnChainNode()
+    _alipay_fake = FakeAlipayChannel()
+    _google_pay_fake = FakeGooglePayChannel()
     if _ledger_repository is not None:
-        app.state.ledger_service = LedgerService(_ledger_repository)
+        app.state.ledger_service = LedgerService(
+            _ledger_repository,
+            stripe_authority=_stripe_fake,
+            on_chain_authority=_on_chain_fake,
+            alipay_authority=_alipay_fake,
+            google_pay_authority=_google_pay_fake,
+        )
     else:
-        app.state.ledger_service = LedgerService(NonDurableLedgerRepository())
+        app.state.ledger_service = LedgerService(
+            NonDurableLedgerRepository(),
+            stripe_authority=_stripe_fake,
+            on_chain_authority=_on_chain_fake,
+            alipay_authority=_alipay_fake,
+            google_pay_authority=_google_pay_fake,
+        )
 
     # Decision 15. Construct the job only. Do not start a loop here
     # and do not open a channel client. Mismatches go through
@@ -751,16 +776,28 @@ async def lifespan(app: FastAPI):
         and _binding_repository is not None
         and _pg_session is not None
     ):
-        app.state.ledger_reconciliation_agent_ids = []
+        try:
+            agents = await agent_repository.find_all()
+            app.state.ledger_reconciliation_agent_ids = [
+                agent.agent_id for agent in agents
+            ]
+        except Exception:
+            app.state.ledger_reconciliation_agent_ids = []
         app.state.ledger_reconciliation = LedgerReconciliationJob(
             ledger=LedgerRepositoryEntryView(_ledger_repository),
             channels=PaymentChannelBindingDirectory(
                 _binding_repository,
                 app.state.ledger_reconciliation_agent_ids,
             ),
-            authorities={},
+            authorities={
+                "stripe": StripeAuthority(),
+                "paypal": PayPalAuthority(),
+                "on_chain": OnChainAuthority(),
+                "backend_credits": BackendCreditsAuthority(),
+            },
             entries=PostgresReconciliationEntryRepository(_pg_session),
             disputes=app.state.wallet_dispute_service,
+            ledger_service=app.state.ledger_service,
         )
 
     # Saga v0.1 reputation services.
@@ -1104,6 +1141,8 @@ async def lifespan(app: FastAPI):
                 janitor_interval_sec=settings.settlement_janitor_interval_sec,
                 janitor_stuck_threshold_sec=settings.settlement_janitor_stuck_threshold_sec,
                 dlq_alert_webhook=settings.settlement_dlq_alert_webhook,
+                ledger_repository=_ledger_repository,
+                ledger_service=getattr(app.state, "ledger_service", None),
             )
             await settlement_worker_instance.start()
 

@@ -31,6 +31,8 @@ class LedgerChannel(StrEnum):
     PAYPAL = "paypal"
     BACKEND_CREDITS = "backend_credits"
     ON_CHAIN = "on_chain"
+    ALIPAY = "alipay"
+    GOOGLE_PAY = "google_pay"
 
 
 class LedgerDirection(StrEnum):
@@ -73,6 +75,8 @@ EXTERNAL_CHANNELS = frozenset(
         LedgerChannel.STRIPE,
         LedgerChannel.PAYPAL,
         LedgerChannel.ON_CHAIN,
+        LedgerChannel.ALIPAY,
+        LedgerChannel.GOOGLE_PAY,
     }
 )
 
@@ -89,17 +93,56 @@ class LedgerNotBackfillable(ValueError):
     """The row is not waiting for a receipt to be applied."""
 
 
+class LedgerIdempotencyConflict(ValueError):
+    """The same idempotency key was reused for a different occurrence."""
+
+
+class LedgerChannelEventConflict(ValueError):
+    """The same channel event was already booked to a different order."""
+
+
+AMOUNT_COLUMN_LIMIT = 64
+_SCIENTIFIC_MARKERS = ("e", "E")
+
+
 def normalize_amount(amount: str) -> str:
-    """Return a non-negative decimal string. Reject floats' binary noise."""
+    """Return a non-negative decimal string. Reject floats' binary noise.
+
+    Scientific notation is rejected before Decimal parsing so ``1e-63``
+    cannot expand past the ledger ``amount`` VARCHAR(64) column.
+    """
+    raw = str(amount).strip()
+    if not raw:
+        raise ValueError("amount must be a decimal string")
+    if any(marker in raw for marker in _SCIENTIFIC_MARKERS):
+        raise ValueError("amount must not use scientific notation")
     try:
-        value = Decimal(amount)
+        value = Decimal(raw)
     except InvalidOperation as exc:
         raise ValueError("amount must be a decimal string") from exc
     if not value.is_finite():
         raise ValueError("amount must be finite")
     if value < 0:
         raise ValueError("amount must be non-negative; direction carries the sign")
-    return format(value, "f")
+    normalized = format(value, "f")
+    if len(normalized) > AMOUNT_COLUMN_LIMIT:
+        raise ValueError("normalized amount exceeds the ledger amount column")
+    return normalized
+
+
+def receipt_payload_is_empty(payload: object) -> bool:
+    """True when no receipt has been stored.
+
+    Historical PostgreSQL rows may hold JSON ``null`` rather than SQL
+    NULL. Both count as empty. A non-empty object is a parked receipt.
+    """
+    if payload is None:
+        return True
+    if payload == "null":
+        return True
+    if isinstance(payload, dict) and not payload:
+        return True
+    return False
 
 
 def _blank_to_none(value: str | None) -> str | None:
@@ -157,10 +200,16 @@ class RecoveryIntent:
         elif channel is LedgerChannel.ON_CHAIN:
             if target is not RecoveryTarget.ON_CHAIN:
                 raise LedgerInvariantError("on-chain recovery points at a contract or address")
-        elif channel in (LedgerChannel.STRIPE, LedgerChannel.PAYPAL):
+        elif channel in (
+            LedgerChannel.STRIPE,
+            LedgerChannel.PAYPAL,
+            LedgerChannel.ALIPAY,
+            LedgerChannel.GOOGLE_PAY,
+        ):
             if target is not RecoveryTarget.CHANNEL_REFUND or self.target_ref != channel.value:
                 raise LedgerInvariantError(
-                    "stripe and paypal recovery point at that channel's refund"
+                    "stripe, paypal, alipay, and google pay recovery "
+                    "point at that channel's refund"
                 )
         else:
             raise LedgerInvariantError(f"unsupported ledger channel: {channel}")
@@ -198,9 +247,11 @@ def recovery_intent_for(entry: LedgerEntry) -> RecoveryIntent:
 
     Platform credits point at the credits ledger and may name the
     custody account. On-chain points at ``channel_target_ref`` (contract
-    or address). Stripe and PayPal point at that channel's refund.
-    External channels drop any custody identifier that happens to be
-    stored on the entry.
+    or address). Stripe, PayPal, and Alipay point at that channel's
+    refund. Google Pay recovery uses the same channel-refund branch.
+    External channels drop any custody identifier that happens
+    to be stored on the entry. Alipay and Google Pay money do not
+    return to platform custody.
     """
     channel = entry.channel
     if channel is LedgerChannel.BACKEND_CREDITS:
@@ -219,7 +270,12 @@ def recovery_intent_for(entry: LedgerEntry) -> RecoveryIntent:
             target_ref=entry.channel_target_ref,
             custody_account_id=None,
         )
-    if channel in (LedgerChannel.STRIPE, LedgerChannel.PAYPAL):
+    if channel in (
+        LedgerChannel.STRIPE,
+        LedgerChannel.PAYPAL,
+        LedgerChannel.ALIPAY,
+        LedgerChannel.GOOGLE_PAY,
+    ):
         return RecoveryIntent(
             channel=channel,
             target=RecoveryTarget.CHANNEL_REFUND,
@@ -249,6 +305,10 @@ class ChannelReceipt:
     task_id: str | None = None
     channel_target_ref: str | None = None
     amount_unit: str | None = None
+    account_identifier: str | None = None
+    channel_event_id: str | None = None
+    network: str | None = None
+    transfer_index: str | None = None
 
     def to_payload(self) -> dict[str, str | bool | None]:
         return {
@@ -263,7 +323,32 @@ class ChannelReceipt:
             "task_id": _blank_to_none(self.task_id),
             "channel_target_ref": _blank_to_none(self.channel_target_ref),
             "amount_unit": _blank_to_none(self.amount_unit),
+            "account_identifier": _blank_to_none(self.account_identifier),
+            "channel_event_id": _blank_to_none(self.channel_event_id),
+            "network": _blank_to_none(self.network),
+            "transfer_index": _blank_to_none(self.transfer_index),
         }
+
+
+def channel_event_id_for(receipt: ChannelReceipt) -> str | None:
+    """Consumable channel event. Same event may settle only one order.
+
+    On-chain events are ``network:tx_hash:transfer_index`` so one
+    transaction with several transfers can book more than one order,
+    while the same transfer cannot. Other channels use the authority
+    payment id.
+    """
+    explicit = _blank_to_none(receipt.channel_event_id)
+    if explicit is not None:
+        return explicit
+    billing = _blank_to_none(receipt.billing_transaction_id)
+    if billing is None:
+        return None
+    if LedgerChannel(receipt.channel) is LedgerChannel.ON_CHAIN:
+        network = _blank_to_none(receipt.network) or "unknown"
+        index = _blank_to_none(receipt.transfer_index) or "0"
+        return f"{network}:{billing}:{index}"
+    return f"{LedgerChannel(receipt.channel).value}:{billing}"
 
 
 @dataclass
@@ -287,6 +372,8 @@ class LedgerEntry:
     updated_at: datetime | None = None
     failed_at: datetime | None = None
     backfilled_at: datetime | None = None
+    account_identifier: str | None = None
+    channel_event_id: str | None = None
 
     def __post_init__(self) -> None:
         key = self.idempotency_key.strip()
@@ -303,6 +390,10 @@ class LedgerEntry:
         self.billing_transaction_id = _blank_to_none(self.billing_transaction_id)
         self.task_id = _blank_to_none(self.task_id)
         self.channel_target_ref = _blank_to_none(self.channel_target_ref)
+        self.account_identifier = _blank_to_none(self.account_identifier)
+        self.channel_event_id = _blank_to_none(self.channel_event_id)
+        if receipt_payload_is_empty(self.receipt_payload):
+            self.receipt_payload = None
         now = datetime.now(UTC)
         self.created_at = _require_aware("created_at", self.created_at) or now
         self.updated_at = _require_aware("updated_at", self.updated_at) or self.created_at
@@ -317,19 +408,64 @@ class LedgerEntry:
                 custody_account_id=self.recovery_intent.custody_account_id,
             )
 
+    def assert_receipt_matches_row(self, receipt: ChannelReceipt) -> None:
+        """Reject a receipt that would rewrite this row's occurrence.
+
+        Immutable fields are the business identity: task, payment task,
+        channel, direction, amount, and currency. A succeeded key reused
+        by another task is a conflict, not a replay of the old success.
+        """
+        mismatches: list[str] = []
+        if LedgerChannel(receipt.channel) is not self.channel:
+            mismatches.append("channel")
+        if LedgerDirection(receipt.direction) is not self.direction:
+            mismatches.append("direction")
+        if normalize_amount(receipt.amount) != self.amount:
+            mismatches.append("amount")
+        receipt_unit = _blank_to_none(receipt.amount_unit)
+        if receipt_unit is not None and self.amount_unit is not None:
+            if receipt_unit != self.amount_unit:
+                mismatches.append("amount_unit")
+        receipt_task = _blank_to_none(receipt.task_id)
+        if receipt_task is not None and self.task_id is not None:
+            if receipt_task != self.task_id:
+                mismatches.append("task_id")
+        receipt_payment = _blank_to_none(receipt.payment_task_id)
+        if receipt_payment is not None and self.payment_task_id is not None:
+            if receipt_payment != self.payment_task_id:
+                mismatches.append("payment_task_id")
+        if mismatches:
+            raise LedgerIdempotencyConflict(
+                "idempotency key already belongs to a different occurrence: "
+                + ",".join(mismatches)
+            )
+
     def copy_identifiers_from_receipt(self, receipt: ChannelReceipt) -> None:
         """Copy occurrence facts from a receipt without changing status."""
-        self.channel = LedgerChannel(receipt.channel)
-        self.direction = LedgerDirection(receipt.direction)
-        self.amount = normalize_amount(receipt.amount)
-        self.amount_unit = _blank_to_none(receipt.amount_unit)
-        self.custody_account_id = _blank_to_none(receipt.custody_account_id)
-        self.payment_task_id = _blank_to_none(receipt.payment_task_id)
-        self.billing_transaction_id = _blank_to_none(receipt.billing_transaction_id)
+        self.assert_receipt_matches_row(receipt)
+        receipt_unit = _blank_to_none(receipt.amount_unit)
+        if self.amount_unit is None and receipt_unit is not None:
+            self.amount_unit = receipt_unit
+        if self.custody_account_id is None:
+            self.custody_account_id = _blank_to_none(receipt.custody_account_id)
+        if self.payment_task_id is None:
+            self.payment_task_id = _blank_to_none(receipt.payment_task_id)
+        if self.billing_transaction_id is None:
+            self.billing_transaction_id = _blank_to_none(
+                receipt.billing_transaction_id
+            )
         task_id = _blank_to_none(receipt.task_id)
-        if task_id is not None:
+        if self.task_id is None and task_id is not None:
             self.task_id = task_id
-        self.channel_target_ref = _blank_to_none(receipt.channel_target_ref)
+        if self.channel_target_ref is None:
+            self.channel_target_ref = _blank_to_none(receipt.channel_target_ref)
+        if self.account_identifier is None:
+            self.account_identifier = _blank_to_none(receipt.account_identifier)
+        event_id = _blank_to_none(receipt.channel_event_id) or channel_event_id_for(
+            receipt
+        )
+        if self.channel_event_id is None and event_id is not None:
+            self.channel_event_id = event_id
         self.receipt_payload = receipt.to_payload()
 
     def park_receipt(self, receipt: ChannelReceipt, *, now: datetime) -> None:
@@ -346,6 +482,7 @@ class LedgerEntry:
             LedgerEntryStatus.SUCCEEDED,
             LedgerEntryStatus.FAILED,
         ):
+            self.assert_receipt_matches_row(receipt)
             return
         aware = _require_aware("now", now)
         if aware is None:
@@ -360,6 +497,7 @@ class LedgerEntry:
         aware = _require_aware("now", now)
         if aware is None:
             raise ValueError("now must be timezone-aware")
+        self.assert_receipt_matches_row(receipt)
         self.receipt_payload = receipt.to_payload()
         self.updated_at = aware
         if self.status is not LedgerEntryStatus.SUSPENDED:
@@ -368,7 +506,12 @@ class LedgerEntry:
     def apply_backfill(self, receipt: ChannelReceipt, *, now: datetime) -> None:
         """Apply the receipt. Success is allowed only from ``channel_succeeded``."""
         if self.status is LedgerEntryStatus.SUCCEEDED:
+            self.assert_receipt_matches_row(receipt)
             return
+        if self.status is LedgerEntryStatus.SUSPENDED:
+            raise LedgerNotBackfillable(
+                "cannot backfill a suspended ledger entry without an explicit release"
+            )
         if self.status not in (
             LedgerEntryStatus.AWAITING_RECEIPT,
             LedgerEntryStatus.RECEIPT_UNFILLED,
@@ -442,3 +585,6 @@ def ensure_insertable(entry: LedgerEntry) -> None:
         raise LedgerInvariantError(
             "cannot insert a succeeded ledger entry; receipt arrival is not success"
         )
+    normalized = normalize_amount(entry.amount)
+    if len(normalized) > AMOUNT_COLUMN_LIMIT:
+        raise LedgerInvariantError("normalized amount exceeds the ledger amount column")

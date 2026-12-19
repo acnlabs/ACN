@@ -12,19 +12,21 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import Insert, Update
 
 from ....core.entities.ledger_entry import (
     LedgerChannel,
+    LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntry,
     LedgerEntryNotFound,
     LedgerEntryStatus,
     RecoveryIntent,
     ensure_insertable,
+    receipt_payload_is_empty,
 )
 from ....core.interfaces.ledger_repository import ILedgerRepository
 from .models import LedgerEntryModel
@@ -54,7 +56,10 @@ def fail_awaiting_statement(
         .where(
             LedgerEntryModel.idempotency_key == idempotency_key,
             LedgerEntryModel.status == LedgerEntryStatus.AWAITING_RECEIPT.value,
-            LedgerEntryModel.receipt_payload.is_(None),
+            or_(
+                LedgerEntryModel.receipt_payload.is_(None),
+                LedgerEntryModel.receipt_payload == text("'null'::jsonb"),
+            ),
         )
         .values(
             status=LedgerEntryStatus.FAILED.value,
@@ -78,7 +83,11 @@ def _entry_insert_values(entry: LedgerEntry) -> dict[str, object]:
         "billing_transaction_id": entry.billing_transaction_id,
         "task_id": entry.task_id,
         "channel_target_ref": entry.channel_target_ref,
-        "receipt_payload": entry.receipt_payload,
+        "account_identifier": entry.account_identifier,
+        "channel_event_id": entry.channel_event_id,
+        "receipt_payload": (
+            None if receipt_payload_is_empty(entry.receipt_payload) else entry.receipt_payload
+        ),
         "recovery_intent": (
             entry.recovery_intent.to_dict() if entry.recovery_intent is not None else None
         ),
@@ -93,7 +102,7 @@ def _model_to_entry(row: LedgerEntryModel) -> LedgerEntry:
     intent: RecoveryIntent | None = None
     if row.recovery_intent:
         intent = RecoveryIntent.from_dict(row.recovery_intent)
-    payload = row.receipt_payload if row.receipt_payload else None
+    payload = None if receipt_payload_is_empty(row.receipt_payload) else row.receipt_payload
     return LedgerEntry(
         idempotency_key=row.idempotency_key,
         channel=LedgerChannel(row.channel),
@@ -106,6 +115,8 @@ def _model_to_entry(row: LedgerEntryModel) -> LedgerEntry:
         billing_transaction_id=row.billing_transaction_id,
         task_id=row.task_id,
         channel_target_ref=row.channel_target_ref,
+        account_identifier=getattr(row, "account_identifier", None),
+        channel_event_id=getattr(row, "channel_event_id", None),
         receipt_payload=payload,
         recovery_intent=intent,
         created_at=row.created_at,
@@ -148,6 +159,17 @@ class PostgresLedgerRepository(ILedgerRepository):
     ) -> bool:
         statement = ledger_insert_statement(entry)
         async with self._session_scope(session) as sess:
+            if entry.channel_event_id:
+                existing = await sess.execute(
+                    select(LedgerEntryModel).where(
+                        LedgerEntryModel.channel_event_id == entry.channel_event_id
+                    )
+                )
+                booked = existing.scalar_one_or_none()
+                if booked is not None and booked.idempotency_key != entry.idempotency_key:
+                    raise LedgerChannelEventConflict(
+                        "channel event already booked to another order"
+                    )
             result = await sess.execute(statement)
             inserted = result.rowcount == 1
             if not inserted:
@@ -177,16 +199,29 @@ class PostgresLedgerRepository(ILedgerRepository):
         entry: LedgerEntry,
         *,
         session: AsyncSession | None = None,
+        expected_status: str | None = None,
     ) -> None:
         values = _entry_insert_values(entry)
         values.pop("idempotency_key", None)
         values.pop("created_at", None)
         async with self._session_scope(session) as sess:
-            result = await sess.execute(
-                update(LedgerEntryModel)
-                .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
-                .values(**values)
+            if entry.channel_event_id:
+                existing = await sess.execute(
+                    select(LedgerEntryModel).where(
+                        LedgerEntryModel.channel_event_id == entry.channel_event_id
+                    )
+                )
+                booked = existing.scalar_one_or_none()
+                if booked is not None and booked.idempotency_key != entry.idempotency_key:
+                    raise LedgerChannelEventConflict(
+                        "channel event already booked to another order"
+                    )
+            stmt = update(LedgerEntryModel).where(
+                LedgerEntryModel.idempotency_key == entry.idempotency_key
             )
+            if expected_status is not None:
+                stmt = stmt.where(LedgerEntryModel.status == expected_status)
+            result = await sess.execute(stmt.values(**values))
             if result.rowcount != 1:
                 raise LedgerEntryNotFound(entry.idempotency_key)
 
@@ -257,3 +292,21 @@ class PostgresLedgerRepository(ILedgerRepository):
                 .order_by(LedgerEntryModel.created_at.asc(), LedgerEntryModel.id.asc())
             )
             return [_model_to_entry(row) for row in result.scalars().all()]
+
+    async def get_by_channel_event_id(
+        self,
+        channel_event_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> LedgerEntry | None:
+        event_id = channel_event_id.strip()
+        if not event_id:
+            return None
+        async with self._session_scope(session) as sess:
+            result = await sess.execute(
+                select(LedgerEntryModel).where(
+                    LedgerEntryModel.channel_event_id == event_id
+                )
+            )
+            row = result.scalar_one_or_none()
+            return _model_to_entry(row) if row is not None else None

@@ -972,8 +972,14 @@ class LedgerEntryModel(Base):
     billing_transaction_id: Mapped[str | None] = mapped_column(String, nullable=True)
     task_id: Mapped[str | None] = mapped_column(String, nullable=True)
     channel_target_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
-    receipt_payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    recovery_intent: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    receipt_payload: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    recovery_intent: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    account_identifier: Mapped[str | None] = mapped_column(String, nullable=True)
+    channel_event_id: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
@@ -986,7 +992,10 @@ class LedgerEntryModel(Base):
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_ledger_entries_idempotency_key"),
         CheckConstraint(
-            "channel IN ('stripe', 'paypal', 'backend_credits', 'on_chain')",
+            "channel IN ("
+            "'stripe', 'paypal', 'backend_credits', 'on_chain', "
+            "'alipay', 'google_pay'"
+            ")",
             name="ck_ledger_entries_channel",
         ),
         CheckConstraint(
@@ -1008,6 +1017,13 @@ class LedgerEntryModel(Base):
         Index("ix_ledger_entries_payment_task_id", "payment_task_id"),
         Index("ix_ledger_entries_billing_transaction_id", "billing_transaction_id"),
         Index("ix_ledger_entries_task_id", "task_id"),
+        Index("ix_ledger_entries_account_identifier", "account_identifier"),
+        Index(
+            "uq_ledger_entries_channel_event_id",
+            "channel_event_id",
+            unique=True,
+            postgresql_where=text("channel_event_id IS NOT NULL"),
+        ),
     )
 
 

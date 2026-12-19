@@ -785,12 +785,13 @@ class PaymentTaskManager:
         old_status = task.status
         task.status = status
 
-        # Update timestamps
+        # Update timestamps. Confirmation time is written once.
         now = datetime.now(UTC)
         if status == PaymentTaskStatus.PAYMENT_REQUESTED:
             task.payment_requested_at = now
         elif status == PaymentTaskStatus.PAYMENT_CONFIRMED:
-            task.payment_confirmed_at = now
+            if task.payment_confirmed_at is None:
+                task.payment_confirmed_at = now
         elif status == PaymentTaskStatus.TASK_COMPLETED:
             task.task_completed_at = now
         elif status == PaymentTaskStatus.PAYMENT_RELEASED:
@@ -815,8 +816,10 @@ class PaymentTaskManager:
             data=audit_data,
         )
 
-        # Send webhook based on status
-        webhook_event = self._status_to_webhook_event(status)
+        # Send webhook only on a real status transition.
+        webhook_event = (
+            self._status_to_webhook_event(status) if old_status != status else None
+        )
         if webhook_event:
             await self._send_webhook(webhook_event, task)
 
@@ -837,11 +840,18 @@ class PaymentTaskManager:
         task.dispute = dispute
         await self._save_task(task)
         dispute_status = dispute.get("status") if dispute else None
-        await self._audit_log(
-            task_id=task_id,
-            event="dispute_updated",
-            data={"dispute_status": dispute_status},
-        )
+        try:
+            await self._audit_log(
+                task_id=task_id,
+                event="dispute_updated",
+                data={"dispute_status": dispute_status},
+            )
+        except Exception as exc:
+            logger.warning(
+                "payment_task_dispute_audit_failed",
+                task_id=task_id,
+                error=str(exc),
+            )
         return task
 
     # ------------------------------------------------------------------ #

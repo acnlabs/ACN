@@ -43,6 +43,7 @@ def _task(**overrides) -> Task:
         "assignee_id": "agent-old",
         "assignee_name": "Old",
         "assignee_type": "agent",
+        "metadata": {"assignment_id": "asg-old"},
     }
     fields.update(overrides)
     return Task(**fields)
@@ -153,7 +154,9 @@ def client(monkeypatch):
 def test_free_seat_route_clears_assignee_before_the_seat_opens(client):
     http, wired = client
 
-    response = http.post(_PATH, headers=wired.headers)
+    response = http.post(
+        _PATH, headers=wired.headers, json={"assignment_id": "asg-old"}
+    )
 
     assert response.status_code == 200, response.text
     body = response.json()
@@ -189,7 +192,9 @@ def test_free_seat_route_leaves_the_seat_occupied_when_clear_fails(monkeypatch):
     participant = _participation()
 
     with TestClient(app) as http:
-        denied = http.post(_PATH, headers=single.headers)
+        denied = http.post(
+            _PATH, headers=single.headers, json={"assignment_id": "asg-old"}
+        )
 
         assert denied.status_code == 409, denied.text
         assert denied.json()["error_code"] == "resource_conflict"
@@ -228,7 +233,9 @@ def test_free_seat_route_leaves_the_seat_occupied_when_clear_fails(monkeypatch):
 def test_free_seat_route_does_not_release_or_refund(client):
     http, wired = client
 
-    response = http.post(_PATH, headers=wired.headers, json={})
+    response = http.post(
+        _PATH, headers=wired.headers, json={"assignment_id": "asg-old"}
+    )
 
     assert response.status_code == 200, response.text
     called = [
@@ -308,7 +315,9 @@ def test_free_seat_route_rejects_a_submitted_seat(monkeypatch):
     wired = _wire(monkeypatch, clear_ok=True, task=task)
 
     with TestClient(app) as http:
-        response = http.post(_PATH, headers=wired.headers)
+        response = http.post(
+            _PATH, headers=wired.headers, json={"assignment_id": "asg-old"}
+        )
 
     assert response.status_code == 409, response.text
     assert response.json()["error_code"] == "resource_conflict"
@@ -332,6 +341,7 @@ def test_private_board_non_member_is_hidden(monkeypatch):
         hidden = http.post(
             _PATH,
             headers={**wired.headers, "X-Creator-Id": "auth0|outsider"},
+            json={"assignment_id": "asg-old"},
         )
         assert hidden.status_code == 404, hidden.text
         assert hidden.json()["error_code"] == "task_not_found"
@@ -342,6 +352,7 @@ def test_private_board_non_member_is_hidden(monkeypatch):
         opened = http.post(
             _PATH,
             headers={**wired.headers, "X-Creator-Id": "auth0|member"},
+            json={"assignment_id": "asg-old"},
         )
 
     assert opened.status_code == 200, opened.text
