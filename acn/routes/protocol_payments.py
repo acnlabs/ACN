@@ -1,9 +1,11 @@
-"""HTTP routes for ACP and UCP.
+"""HTTP routes for ACP, UCP, and Machine Payments Protocol.
 
 Handlers stay thin. Parse and settle call the existing protocol
 libraries. ACP and UCP remain human-in-the-loop: settle does not
 charge until the caller passes the existing human confirmation
-flags. ACN books and issues instructions; it does not hold coins.
+flags. MPP here is Machine Payments Protocol, not AP2's Merchant
+Payment Processor. ACN books and issues instructions; it does not
+hold coins.
 """
 
 from __future__ import annotations
@@ -25,6 +27,16 @@ from ..protocols.acp import (
 )
 from ..protocols.acp import AcpProtocol, AcpRejected, AcpSettlement
 from ..protocols.ap2.core import PaymentTask
+from ..protocols.machine_payments import (
+    AP2_MERCHANT_PAYMENT_PROCESSOR_NOTE,
+    MachinePaymentChallenge,
+    MachinePaymentRejected,
+    MachinePaymentSettlement,
+    MachinePaymentsProtocol,
+)
+from ..protocols.machine_payments import (
+    PROTOCOL_DISPLAY_NAME as MPP_DISPLAY_NAME,
+)
 from ..protocols.ucp import (
     PROTOCOL_DISPLAY_NAME as UCP_DISPLAY_NAME,
 )
@@ -52,6 +64,7 @@ logger = structlog.get_logger()
 _PROTOCOL_REJECTED = (
     AcpRejected,
     UcpRejected,
+    MachinePaymentRejected,
 )
 
 
@@ -63,6 +76,11 @@ def get_acp_protocol(request: Request) -> AcpProtocol:
 def get_ucp_protocol(request: Request) -> UcpProtocol:
     """Return the lifespan-wired UCP protocol instance."""
     return _require_state(request, "ucp_protocol", UcpProtocol)
+
+
+def get_machine_payments_protocol(request: Request) -> MachinePaymentsProtocol:
+    """Return the lifespan-wired Machine Payments Protocol instance."""
+    return _require_state(request, "machine_payments_protocol", MachinePaymentsProtocol)
 
 
 def _require_state(request: Request, name: str, expected: type) -> Any:
@@ -149,6 +167,29 @@ class UcpAfterSalesRequest(BaseModel):
         return check_dict_size_64k("order_payload", v)
 
 
+class MppChallengeParseRequest(BaseModel):
+    status_code: int = Field(default=402, ge=100, le=599)
+    challenge_headers: dict[str, str]
+
+    @field_validator("challenge_headers")
+    @classmethod
+    def _headers_size(cls, v: dict[str, str]) -> dict[str, str]:
+        return check_dict_size_64k("challenge_headers", v)
+
+
+class MppSettleRequest(BaseModel):
+    status_code: int = Field(default=402, ge=100, le=599)
+    challenge_headers: dict[str, str]
+    credential_headers: dict[str, str]
+    payment_task_id: str = Field(..., max_length=128)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+    @field_validator("challenge_headers", "credential_headers")
+    @classmethod
+    def _headers_size(cls, v: dict[str, str]) -> dict[str, str]:
+        return check_dict_size_64k("headers", v)
+
+
 @router.get("")
 @limiter.limit("60/minute")
 async def list_protocols(
@@ -161,6 +202,7 @@ async def list_protocols(
         "protocols": [
             _acp_descriptor(),
             _ucp_descriptor(),
+            _mpp_descriptor(),
         ]
     }
 
@@ -359,6 +401,63 @@ async def settle_ucp_after_sales(
     return _ucp_settlement(result)
 
 
+@router.get("/mpp")
+@limiter.limit("60/minute")
+async def get_mpp_protocol_info(
+    request: Request,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Read Machine Payments Protocol metadata. Not AP2 Merchant Payment Processor."""
+    del request
+    return _mpp_descriptor()
+
+
+@router.post("/mpp/parse-challenge")
+@limiter.limit("60/minute")
+async def parse_mpp_challenge(
+    request: Request,
+    body: MppChallengeParseRequest,
+    _caller: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Parse a merchant HTTP 402 challenge. The parse itself is not payment."""
+    protocol = get_machine_payments_protocol(request)
+    try:
+        challenges = protocol.parse_challenge(
+            status_code=body.status_code,
+            headers=body.challenge_headers,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return {
+        "protocol": MPP_DISPLAY_NAME,
+        "challenges": [_mpp_challenge(item) for item in challenges],
+        "payment_success": False,
+    }
+
+
+@router.post("/mpp/settle")
+@limiter.limit("30/minute")
+async def settle_mpp_handshake(
+    request: Request,
+    body: MppSettleRequest,
+    agent_info: AgentApiKeyDep,
+) -> dict[str, Any]:
+    """Settle Machine Payments Protocol through ``MachinePaymentsProtocol.settle``."""
+    protocol = get_machine_payments_protocol(request)
+    await _require_buyer_task(get_payment_tasks(), body.payment_task_id, agent_info)
+    try:
+        result = await protocol.settle(
+            status_code=body.status_code,
+            challenge_headers=body.challenge_headers,
+            credential_headers=body.credential_headers,
+            payment_task_id=body.payment_task_id,
+            idempotency_key=body.idempotency_key,
+        )
+    except _PROTOCOL_REJECTED as exc:
+        raise _rejected(exc) from exc
+    return _mpp_settlement(result)
+
+
 async def _require_buyer_task(
     payment_tasks: Any,
     payment_task_id: str,
@@ -448,6 +547,22 @@ def _ucp_settlement(result: UcpSettlement) -> dict[str, Any]:
     return payload
 
 
+def _mpp_settlement(result: MachinePaymentSettlement) -> dict[str, Any]:
+    payload = {
+        "protocol": MPP_DISPLAY_NAME,
+        "verdict": result.verdict,
+        "reason": result.reason,
+        "settlement_destination": result.settlement_destination,
+        "channel": result.channel.value if result.channel else None,
+        "challenge_id": result.challenge.challenge_id,
+        "method": result.challenge.method,
+        "ap2_role_distinction": AP2_MERCHANT_PAYMENT_PROCESSOR_NOTE,
+    }
+    payload.update(_task_fields(result.payment_task))
+    payload.update(_ledger_fields(result.ledger_entry))
+    return payload
+
+
 def _ucp_discovery(discovery: UcpDiscovery) -> dict[str, Any]:
     return {
         "protocol": UCP_DISPLAY_NAME,
@@ -486,6 +601,17 @@ def _ucp_after_sales(after_sales: UcpAfterSales) -> dict[str, Any]:
     }
 
 
+def _mpp_challenge(challenge: MachinePaymentChallenge) -> dict[str, Any]:
+    return {
+        "challenge_id": challenge.challenge_id,
+        "realm": challenge.realm,
+        "method": challenge.method,
+        "intent": challenge.intent,
+        "request": dict(challenge.request),
+        "expires": challenge.expires,
+    }
+
+
 def _acp_descriptor() -> dict[str, Any]:
     return {
         "protocol": ACP_DISPLAY_NAME,
@@ -512,5 +638,18 @@ def _ucp_descriptor() -> dict[str, Any]:
             "discovery": "POST /api/v1/protocols/ucp/discovery",
             "settle": "POST /api/v1/protocols/ucp/settle",
             "after_sales": "POST /api/v1/protocols/ucp/after-sales",
+        },
+    }
+
+
+def _mpp_descriptor() -> dict[str, Any]:
+    return {
+        "protocol": MPP_DISPLAY_NAME,
+        "module": "acn.protocols.machine_payments",
+        "human_in_the_loop": False,
+        "ap2_role_distinction": AP2_MERCHANT_PAYMENT_PROCESSOR_NOTE,
+        "entry_points": {
+            "parse_challenge": "POST /api/v1/protocols/mpp/parse-challenge",
+            "settle": "POST /api/v1/protocols/mpp/settle",
         },
     }

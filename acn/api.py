@@ -108,6 +108,7 @@ from .protocols.ap2 import (
     WebhookService,
     create_webhook_config_from_settings,
 )
+from .protocols.machine_payments import MachinePaymentsProtocol
 from .protocols.ucp import UcpProtocol
 from .routes import (
     agent_subnets,
@@ -789,6 +790,12 @@ async def lifespan(app: FastAPI):
         ledger=app.state.ledger_service,
         payment_tasks=payment_tasks_instance,
         google_pay=_google_pay_fake,
+    )
+    app.state.machine_payments_protocol = MachinePaymentsProtocol(
+        ledger=app.state.ledger_service,
+        payment_tasks=payment_tasks_instance,
+        stripe_authority=_stripe_fake,
+        on_chain_authority=_on_chain_fake,
     )
 
     # Decision 15. Construct the job only. Do not start a loop here
