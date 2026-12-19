@@ -101,12 +101,14 @@ from .protocols.a2a import (
     A2AFromAgentValidationMiddleware,
     create_a2a_app,
 )
+from .protocols.acp import AcpProtocol
 from .protocols.ap2 import (
     PaymentDiscoveryService,
     PaymentTaskManager,
     WebhookService,
     create_webhook_config_from_settings,
 )
+from .protocols.ucp import UcpProtocol
 from .routes import (
     agent_subnets,
     allowlist,
@@ -124,6 +126,7 @@ from .routes import (
     onchain,
     orgs,
     payments,
+    protocol_payments,
     registry,
     sessions,
     subnet_admission,
@@ -777,6 +780,16 @@ async def lifespan(app: FastAPI):
             alipay_authority=_alipay_fake,
             google_pay_authority=_google_pay_fake,
         )
+    app.state.acp_protocol = AcpProtocol(
+        ledger=app.state.ledger_service,
+        payment_tasks=payment_tasks_instance,
+        stripe_authority=_stripe_fake,
+    )
+    app.state.ucp_protocol = UcpProtocol(
+        ledger=app.state.ledger_service,
+        payment_tasks=payment_tasks_instance,
+        google_pay=_google_pay_fake,
+    )
 
     # Decision 15. Construct the job only. Do not start a loop here
     # and do not open a channel client. Mismatches go through
@@ -1576,6 +1589,7 @@ app.include_router(gateway_connect.router)
 app.include_router(monitoring.router)
 app.include_router(analytics.router)
 app.include_router(payments.router)
+app.include_router(protocol_payments.router)
 app.include_router(tasks.router)  # Task Pool API
 app.include_router(orgs.router)  # Org Harness Kernel (ADR-0014)
 app.include_router(workspaces.router)  # Execution Workspace (Network Core)

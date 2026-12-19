@@ -1,0 +1,318 @@
+"""HTTP routes for ACP and UCP.
+
+Uses the same fakes as the protocol library tests. No live Stripe
+or Google Pay calls. ACP and UCP stay human-in-the-loop.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from fakeredis import aioredis as fakeredis_async
+from fastapi.testclient import TestClient
+
+from acn.api import app
+from acn.protocols.acp import AcpProtocol
+from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
+from acn.protocols.ucp import UcpProtocol
+from acn.routes.dependencies import get_agent_service, verify_agent_api_key
+from acn.services.google_pay_receipt import (
+    STATUS_SUCCEEDED,
+    FakeGooglePayChannel,
+    GooglePayReceipt,
+)
+from acn.services.ledger_service import LedgerService
+from acn.services.stripe_receipt import FakeStripeAuthority, StripeReceipt
+from tests.services._ledger_fakes import InMemoryLedgerRepository
+
+_ACP_TOKEN = "spt_acp_test_token"
+_ACP_PI = "pi_acp_ok"
+_UCP_PAY_ID = "gpay_pay_ok"
+_UCP_TOKEN = "gpay_tok_test"
+_AUTH = {"Authorization": "Bearer buyer-key"}
+
+
+def _agent_info(agent_id: str = "buyer-1") -> dict:
+    return {"agent_id": agent_id, "owner": "user-1"}
+
+
+def _acp_checkout(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": "cs_acp_1",
+        "status": "ready_for_payment",
+        "currency": "usd",
+        "totals": [{"type": "total", "amount": 2500, "display_text": "Total"}],
+        "fulfillment_address": {
+            "name": "Ada Lovelace",
+            "line_one": "123 Market St",
+            "city": "San Francisco",
+            "state": "CA",
+            "country": "US",
+            "postal_code": "94103",
+        },
+        "payment_data": {"token": _ACP_TOKEN, "provider": "stripe"},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _ucp_discovery() -> dict[str, object]:
+    return {
+        "query": "fasteners",
+        "products": [{"id": "prod_fasteners", "variants": [{"id": "var_fasteners"}]}],
+    }
+
+
+def _ucp_checkout(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": "chk_ucp_1",
+        "status": "completed",
+        "currency": "USD",
+        "totals": [{"type": "total", "amount": 2500}],
+        "continue_url": "https://merchant.test/checkout/chk_ucp_1",
+        "payment": {
+            "instruments": [
+                {
+                    "id": "pi_gpay_1",
+                    "handler_id": "gpay_handler",
+                    "type": "card",
+                    "credential": {"type": "token", "token": _UCP_TOKEN},
+                }
+            ]
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def _manager() -> PaymentTaskManager:
+    redis = fakeredis_async.FakeRedis(decode_responses=True)
+    return PaymentTaskManager(redis=redis, discovery=AsyncMock())
+
+
+async def _seed_task(
+    manager: PaymentTaskManager,
+    *,
+    amount: str = "25.00",
+    currency: str = "usd",
+) -> PaymentTask:
+    task = PaymentTask(
+        buyer_agent="buyer-1",
+        seller_agent="seller-1",
+        task_description="protocol route",
+        amount=amount,
+        currency=currency,
+        status=PaymentTaskStatus.CREATED,
+    )
+    await manager.redis.set(f"{manager._prefix}{task.task_id}", task.model_dump_json())
+    return task
+
+
+def _wire_auth(agent_id: str = "buyer-1") -> None:
+    app.dependency_overrides[verify_agent_api_key] = lambda: _agent_info(agent_id)
+
+
+def _wire_runtime(monkeypatch: pytest.MonkeyPatch, manager: PaymentTaskManager) -> None:
+    monkeypatch.setattr(
+        "acn.routes.protocol_payments.get_payment_tasks",
+        lambda: manager,
+    )
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(app)
+
+
+def test_protocol_routes_require_auth(client: TestClient) -> None:
+    stub = AsyncMock()
+    stub.get_agent_by_api_key = AsyncMock(return_value=None)
+    stub.touch_alive = AsyncMock()
+    app.dependency_overrides[get_agent_service] = lambda: stub
+
+    missing = client.get("/api/v1/protocols")
+    assert missing.status_code in {401, 422}
+
+    invalid = client.get(
+        "/api/v1/protocols/acp",
+        headers={"Authorization": "Bearer bad-key"},
+    )
+    assert invalid.status_code == 401
+    assert invalid.json()["error_code"] == "authentication_required"
+
+
+@pytest.mark.asyncio
+async def test_acp_parse_and_settle_call_existing_protocol(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    stripe.seed(
+        StripeReceipt(
+            payment_intent_id=_ACP_PI,
+            charge_id="ch_acp_ok",
+            amount="25.00",
+            currency="usd",
+            status="succeeded",
+            shared_payment_token=_ACP_TOKEN,
+        )
+    )
+    ledger = LedgerService(InMemoryLedgerRepository(), stripe_authority=stripe)
+    protocol = AcpProtocol(ledger=ledger, payment_tasks=manager, stripe_authority=stripe)
+    protocol.parse = MagicMock(wraps=protocol.parse)
+    protocol.settle = AsyncMock(wraps=protocol.settle)
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.acp_protocol = protocol
+
+    parsed = client.post(
+        "/api/v1/protocols/acp/parse",
+        headers=_AUTH,
+        json={"checkout_payload": _acp_checkout()},
+    )
+    assert parsed.status_code == 200
+    assert parsed.json()["payment_success"] is False
+    assert parsed.json()["checkout_session_id"] == "cs_acp_1"
+    protocol.parse.assert_called_once()
+
+    pending = client.post(
+        "/api/v1/protocols/acp/settle",
+        headers=_AUTH,
+        json={
+            "checkout_payload": _acp_checkout(),
+            "payment_task_id": task.task_id,
+            "idempotency_key": "acp-route-pending",
+            "human_confirmed": False,
+            "payment_intent_id": _ACP_PI,
+        },
+    )
+    assert pending.status_code == 200
+    assert pending.json()["verdict"] == "pending"
+    assert pending.json()["reason"] == "human_confirmation_required"
+    assert pending.json()["human_in_the_loop"] is True
+    assert stripe.charge_count == 0
+
+    accepted = client.post(
+        "/api/v1/protocols/acp/settle",
+        headers=_AUTH,
+        json={
+            "checkout_payload": _acp_checkout(status="completed"),
+            "payment_task_id": task.task_id,
+            "idempotency_key": "acp-route-ok",
+            "human_confirmed": True,
+            "payment_intent_id": _ACP_PI,
+        },
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["verdict"] == "accepted"
+    assert accepted.json()["settlement_destination"] == "merchant_stripe_balance"
+    assert protocol.settle.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_ucp_routes_keep_google_pay_human_gate(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=_UCP_PAY_ID,
+            amount="25.00",
+            currency="usd",
+            status=STATUS_SUCCEEDED,
+            token=_UCP_TOKEN,
+        )
+    )
+    ledger = LedgerService(InMemoryLedgerRepository(), google_pay_authority=google_pay)
+    protocol = UcpProtocol(ledger=ledger, payment_tasks=manager, google_pay=google_pay)
+    protocol.parse_offer = MagicMock(wraps=protocol.parse_offer)
+    protocol.settle = AsyncMock(wraps=protocol.settle)
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.ucp_protocol = protocol
+
+    discovery = client.post(
+        "/api/v1/protocols/ucp/parse-discovery",
+        headers=_AUTH,
+        json={"discovery_payload": _ucp_discovery()},
+    )
+    assert discovery.status_code == 200
+    assert discovery.json()["payment_success"] is False
+    protocol.parse_offer.assert_called_once()
+
+    pending = client.post(
+        "/api/v1/protocols/ucp/settle",
+        headers=_AUTH,
+        json={
+            "checkout_payload": _ucp_checkout(),
+            "payment_task_id": task.task_id,
+            "idempotency_key": "ucp-route-pending",
+            "payment_id": _UCP_PAY_ID,
+            "human_completed": False,
+        },
+    )
+    assert pending.status_code == 200
+    assert pending.json()["verdict"] == "pending"
+    assert pending.json()["reason"] == "human_in_google_pay"
+    assert google_pay.retrieve_count == 0
+
+    accepted = client.post(
+        "/api/v1/protocols/ucp/settle",
+        headers=_AUTH,
+        json={
+            "checkout_payload": _ucp_checkout(),
+            "payment_task_id": task.task_id,
+            "idempotency_key": "ucp-route-ok",
+            "payment_id": _UCP_PAY_ID,
+            "human_completed": True,
+        },
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["verdict"] == "accepted"
+    assert accepted.json()["settlement_destination"] == "google_pay"
+    assert protocol.settle.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_settle_rejects_non_buyer(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    ledger = LedgerService(InMemoryLedgerRepository(), stripe_authority=stripe)
+    protocol = AcpProtocol(ledger=ledger, payment_tasks=manager, stripe_authority=stripe)
+    _wire_auth("seller-1")
+    _wire_runtime(monkeypatch, manager)
+    app.state.acp_protocol = protocol
+    response = client.post(
+        "/api/v1/protocols/acp/settle",
+        headers=_AUTH,
+        json={
+            "checkout_payload": _acp_checkout(),
+            "payment_task_id": task.task_id,
+            "idempotency_key": "acp-route-mismatch",
+        },
+    )
+    assert response.status_code == 403
+    assert response.json()["error_code"] == "from_agent_mismatch"
+
+
+def test_protocol_catalog_is_readable(client: TestClient) -> None:
+    _wire_auth()
+    listing = client.get("/api/v1/protocols", headers=_AUTH)
+    assert listing.status_code == 200
+    names = {item["protocol"] for item in listing.json()["protocols"]}
+    assert names == {"ACP", "UCP"}
+    acp = client.get("/api/v1/protocols/acp", headers=_AUTH)
+    assert acp.status_code == 200
+    assert acp.json()["human_in_the_loop"] is True
+    ucp = client.get("/api/v1/protocols/ucp", headers=_AUTH)
+    assert ucp.json()["human_in_the_loop"] is True
