@@ -2,8 +2,8 @@
 
 Tests the V6 read-endpoint privacy matrix across the 8 defined caller
 classes WITHOUT monkeypatching ``verify_token``.  The real dual-protocol
-resolver runs in dev_mode (accepts any Bearer token; ``acn_*``-prefixed
-tokens are resolved via the stub agent service).
+resolver runs in dev_mode (``acn_*``-prefixed tokens are resolved via
+the stub agent service; human callers present a validated local JWT).
 
 Test fixture scenario
 ---------------------
@@ -41,6 +41,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from acn.api import app
+from acn.auth.middleware import mint_dev_human_jwt
 from acn.core.exceptions import AgentNotFoundException, SubnetNotFoundException
 from acn.routes.dependencies import get_agent_service, get_subnet_service
 
@@ -58,14 +59,15 @@ _PRIV_SUBNET = "subnet-private"
 _PUB_SUBNET = "subnet-public"
 
 # dev_mode: ``acn_*`` tokens are resolved by get_agent_by_api_key;
-# plain strings become the raw ``sub`` value.
+# human callers must present a validated local JWT whose ``sub`` is
+# the user id.
 _TOKEN_ALICE = "acn_alice"
 _TOKEN_BOB = "acn_bob"
 _TOKEN_CHARLIE_AGENT = "acn_charlie"
-_TOKEN_ALICE_JWT = f"jwt-{_USER_ALICE}"
-_TOKEN_BOB_JWT = f"jwt-{_USER_BOB}"
-_TOKEN_CHARLIE_JWT = f"jwt-{_USER_CHARLIE}"
-_TOKEN_ADMIN = "jwt-admin"
+_TOKEN_ALICE_JWT = mint_dev_human_jwt(_USER_ALICE)
+_TOKEN_BOB_JWT = mint_dev_human_jwt(_USER_BOB)
+_TOKEN_CHARLIE_JWT = mint_dev_human_jwt(_USER_CHARLIE)
+_TOKEN_ADMIN = mint_dev_human_jwt("user-admin")
 
 
 def _make_agent(agent_id: str, owner: str, subnet_ids: list[str]) -> MagicMock:
@@ -214,9 +216,13 @@ def stub_subnet_service():
 
 
 @pytest.fixture(autouse=True)
-def wire(stub_agent_service, stub_subnet_service):
+def wire(stub_agent_service, stub_subnet_service, monkeypatch):
     app.dependency_overrides[get_agent_service] = lambda: stub_agent_service
     app.dependency_overrides[get_subnet_service] = lambda: stub_subnet_service
+    monkeypatch.setattr(
+        "acn.routes.dependencies.get_agent_service",
+        lambda: stub_agent_service,
+    )
     yield
     app.dependency_overrides.pop(get_agent_service, None)
     app.dependency_overrides.pop(get_subnet_service, None)
@@ -328,20 +334,19 @@ def test_get_public_subnet_anon_gets_full_info():
     assert r.json().get("slug") == _PUB_SUBNET
 
 
-# User JWT tests: dev_mode returns acn:admin for all tokens, so to exercise
-# the ownership-chain bridge (user-alice owns agent-alice) vs. member-only
-# (user-bob owns agent-bob but not agent-alice), we need to distinguish.
-# In dev_mode the ``sub`` field equals the raw token string, so we rely on
-# ``find_by_owner`` being called with the right sub to produce results.
-# user-alice JWT → find_by_owner("jwt-user-alice") = [] unless we patch.
-# For the ownership-chain tests we use monkeypatch on find_by_owner directly.
+# User JWT tests: DEV_MODE still grants acn:admin on a validated local
+# JWT, so to exercise the ownership-chain bridge (user-alice owns
+# agent-alice) vs. member-only (user-bob owns agent-bob but not
+# agent-alice), we distinguish callers by the JWT ``sub``.
+# ``find_by_owner`` is called with that user id.
+# For the ownership-chain tests we patch find_by_owner directly.
 
 
 def test_user_jwt_owning_owner_agent_gets_full_info(stub_agent_service):
     """User JWT whose owned agents include the subnet's owner → full SubnetInfo."""
-    # Override find_by_owner so that sub="jwt-user-alice" resolves to agent-alice.
+    # Override find_by_owner so that sub="user-alice" resolves to agent-alice.
     async def _find_by_owner(owner: str) -> list:
-        if owner == _TOKEN_ALICE_JWT:
+        if owner == _USER_ALICE:
             return [_agent_alice]
         return []
 
@@ -374,7 +379,7 @@ def test_user_jwt_owning_member_agent_only_gets_stub(monkeypatch, stub_agent_ser
 
     # user-bob owns agent-bob (member), not agent-alice (owner).
     async def _find_by_owner(owner: str) -> list:
-        if owner == _TOKEN_BOB_JWT:
+        if owner == _USER_BOB:
             return [_agent_bob]
         return []
 
@@ -385,7 +390,7 @@ def test_user_jwt_owning_member_agent_only_gets_stub(monkeypatch, stub_agent_ser
     # monkeypatch _verify_jwt to return a minimal user payload (simulating a
     # valid Auth0 JWT for user-bob without acn:admin).
     async def _stub_jwt(token, *, request=None):
-        return {"sub": _TOKEN_BOB_JWT, "type": "user", "permissions": ["acn:read"]}
+        return {"sub": _USER_BOB, "type": "user", "permissions": ["acn:read"]}
 
     monkeypatch.setattr(_mw, "_verify_jwt", _stub_jwt)
 
@@ -539,7 +544,7 @@ def test_owned_by_user_cross_tenant_returns_403(monkeypatch, stub_agent_service)
     monkeypatch.setattr(_mw, "_get_settings", lambda: prod_settings)
 
     async def _stub_jwt(token, *, request=None):
-        return {"sub": _TOKEN_ALICE_JWT, "type": "user", "permissions": ["acn:read"]}
+        return {"sub": _USER_ALICE, "type": "user", "permissions": ["acn:read"]}
 
     monkeypatch.setattr(_mw, "_verify_jwt", _stub_jwt)
 
@@ -555,9 +560,9 @@ def test_owned_by_user_cross_tenant_returns_403(monkeypatch, stub_agent_service)
 
 def test_owned_by_user_self_returns_owned_subnets(stub_agent_service):
     """`?owned_by_user=sub` with matching JWT → returns owned subnets as full SubnetInfo."""
-    # user-alice (sub == "jwt-user-alice") owns agent-alice which owns subnet-private
+    # user-alice owns agent-alice which owns subnet-private
     async def _find_by_owner(owner: str) -> list:
-        if owner == _TOKEN_ALICE_JWT:
+        if owner == _USER_ALICE:
             return [_agent_alice]
         return []
 
@@ -565,7 +570,7 @@ def test_owned_by_user_self_returns_owned_subnets(stub_agent_service):
 
     with TestClient(app) as client:
         r = client.get(
-            f"/api/v1/subnets?owned_by_user={_TOKEN_ALICE_JWT}",
+            f"/api/v1/subnets?owned_by_user={_USER_ALICE}",
             headers=_auth(_TOKEN_ALICE_JWT),
         )
 

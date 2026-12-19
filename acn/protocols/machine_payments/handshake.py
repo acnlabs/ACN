@@ -55,7 +55,7 @@ class MachinePaymentChallenge:
     intent: str
     request_b64: str
     request: dict[str, Any]
-    expires: str | None = None
+    expires: str
     header: str | None = None
     opaque: str | None = None
     description: str | None = None
@@ -219,10 +219,10 @@ def challenge_is_expired(
     *,
     now: datetime,
 ) -> bool:
-    """True when ``expires`` is present and ``now`` is at or past that instant."""
+    """True when ``now`` is at or past ``expires``. Missing expires is expired."""
     raw = (challenge.expires or "").strip()
     if not raw:
-        return False
+        return True
     expiry = _parse_expires(raw)
     moment = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
     return moment >= expiry
@@ -312,6 +312,9 @@ def _challenge_from_params(params: Mapping[str, str]) -> MachinePaymentChallenge
     missing = [name for name in _REQUIRED_CHALLENGE_PARAMS if not params.get(name)]
     if missing:
         raise MachinePaymentRejected("missing_challenge_param")
+    expires = (params.get("expires") or "").strip()
+    if not expires:
+        raise MachinePaymentRejected("missing_expires")
     method = params["method"].strip().lower()
     request = _decode_request(params["request"])
     header = (params.get("header") or "").strip() or None
@@ -322,7 +325,7 @@ def _challenge_from_params(params: Mapping[str, str]) -> MachinePaymentChallenge
         intent=params["intent"].strip().lower(),
         request_b64=params["request"].strip(),
         request=request,
-        expires=(params.get("expires") or "").strip() or None,
+        expires=expires,
         header=header,
         opaque=(params.get("opaque") or "").strip() or None,
         description=(params.get("description") or "").strip() or None,

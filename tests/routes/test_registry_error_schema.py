@@ -56,6 +56,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from acn.api import app
+from acn.auth.middleware import mint_dev_human_jwt
 from acn.core.exceptions import AgentNotFoundException
 from acn.routes.dependencies import get_agent_service
 from tests.routes.conftest import _assert_flat_shape
@@ -218,13 +219,13 @@ class TestRegistryFlatErrorSchemaUnregisterPath:
     ``except AgentNotFoundException`` branch and lose the explicit
     "service returned False" signal in operator logs.
 
-    Auth bypass note
+    Auth note
         DELETE /api/v1/agents/{id} is gated by
         ``Depends(require_permission("acn:write"))``. We rely on
         ``settings.dev_mode=True`` (which is the test-environment
         default — see ``acn/auth/middleware.py::verify_token``)
-        to short-circuit Auth0 verification: any non-empty Bearer
-        token is accepted and the synthetic payload grants
+        to validate a local human JWT instead of Auth0: a minted
+        JWT is accepted and the synthetic payload grants
         ``acn:read`` / ``acn:write`` / ``acn:admin`` permissions.
 
         Why not ``app.dependency_overrides``: ``Depends`` captures
@@ -247,11 +248,12 @@ class TestRegistryFlatErrorSchemaUnregisterPath:
 
     def test_unregister_returns_404_with_flat_shape(self, stub_agent_service):
         _wire(stub_agent_service)
+        token = mint_dev_human_jwt("dev-registry-writer")
 
         with TestClient(app) as client:
             r = client.delete(
                 "/api/v1/agents/agent-target?confirm=true",
-                headers={"Authorization": "Bearer dev-mode-any-token"},
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         # Defence-in-depth: if a future refactor disables dev_mode in
@@ -259,10 +261,10 @@ class TestRegistryFlatErrorSchemaUnregisterPath:
         # turning into a no-op. ``pytest.skip`` would hide the
         # coverage loss; an outright ``fail`` keeps it loud.
         assert r.status_code != 401, (
-            "DELETE /agents/{id} returned 401 — dev_mode auth bypass "
-            "is no longer in effect. Restore the dev-mode default in "
-            "the test environment, or rewrite this test against the "
-            "new auth surface (sprint row #10)."
+            "DELETE /agents/{id} returned 401 — DEV_MODE JWT "
+            "validation is no longer in effect. Restore the DEV_MODE "
+            "default in the test environment, or rewrite this test "
+            "against the new auth surface (sprint row #10)."
         )
 
         assert r.status_code == 404
@@ -397,8 +399,8 @@ class TestRegistryFlatErrorSchemaCrossModule:
         three share, since the ``replace_all=true`` migration
         step guarantees they are byte-identical raises.
 
-        Auth bypass note
-            Same dev-mode pathway as
+        Auth note
+            Same DEV_MODE JWT pathway as
             ``test_unregister_returns_404_with_flat_shape`` —
             see that test's class docstring for the rationale.
         """
@@ -406,16 +408,17 @@ class TestRegistryFlatErrorSchemaCrossModule:
             side_effect=PermissionError("Only the owner can unregister this agent.")
         )
         _wire(stub_agent_service)
+        token = mint_dev_human_jwt("dev-registry-writer")
 
         with TestClient(app) as client:
             r = client.delete(
                 "/api/v1/agents/agent-target?confirm=true",
-                headers={"Authorization": "Bearer dev-mode-any-token"},
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         assert r.status_code != 401, (
-            "DELETE /agents/{id} returned 401 — dev_mode auth bypass "
-            "is no longer in effect."
+            "DELETE /agents/{id} returned 401 — DEV_MODE JWT "
+            "validation is no longer in effect."
         )
         assert r.status_code == 403
         body = r.json()

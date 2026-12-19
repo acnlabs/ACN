@@ -162,7 +162,7 @@ from .services.alipay_receipt import UnavailableAlipayChannel
 from .services.blob_service import build_blob_service
 from .services.erc8004_client import ERC8004Client
 from .services.escrow_client import AgentPlanetEscrowProvider
-from .services.google_pay_receipt import FakeGooglePayChannel
+from .services.google_pay_receipt import UnavailableGooglePayChannel
 from .services.join_flow_service import JoinFlowService
 from .services.ledger_reconciliation import (
     BackendCreditsAuthority,
@@ -769,18 +769,18 @@ async def lifespan(app: FastAPI):
     tasks.set_task_service(task_service_instance)
     # Running HTTP settle must not treat in-memory fakes as money
     # success. Tests inject Fake* locally. Until a live channel
-    # authority is wired, ACT/MPP/ACP charges fail closed.
+    # authority is wired, ACT/MPP/ACP/UCP charges fail closed.
     _stripe_authority = UnavailableStripeAuthority()
     _on_chain_authority = UnavailableOnChainNode()
     _alipay_authority = UnavailableAlipayChannel()
-    _google_pay_fake = FakeGooglePayChannel()
+    _google_pay_authority = UnavailableGooglePayChannel()
     if _ledger_repository is not None:
         app.state.ledger_service = LedgerService(
             _ledger_repository,
             stripe_authority=_stripe_authority,
             on_chain_authority=_on_chain_authority,
             alipay_authority=_alipay_authority,
-            google_pay_authority=_google_pay_fake,
+            google_pay_authority=_google_pay_authority,
         )
     else:
         app.state.ledger_service = LedgerService(
@@ -788,7 +788,7 @@ async def lifespan(app: FastAPI):
             stripe_authority=_stripe_authority,
             on_chain_authority=_on_chain_authority,
             alipay_authority=_alipay_authority,
-            google_pay_authority=_google_pay_fake,
+            google_pay_authority=_google_pay_authority,
         )
     app.state.acp_protocol = AcpProtocol(
         ledger=app.state.ledger_service,
@@ -798,7 +798,7 @@ async def lifespan(app: FastAPI):
     app.state.ucp_protocol = UcpProtocol(
         ledger=app.state.ledger_service,
         payment_tasks=payment_tasks_instance,
-        google_pay=_google_pay_fake,
+        google_pay=_google_pay_authority,
     )
     # ACT unattended stays off until an owner-signed ACN grant and a
     # matching Alipay-side authorization are both present. The grant

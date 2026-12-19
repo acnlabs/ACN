@@ -148,35 +148,45 @@ class TestVerifyTokenDevMode:
         assert set(payload["permissions"]) >= {"acn:read", "acn:write", "acn:admin"}
 
     @pytest.mark.asyncio
-    async def test_acn_key_unknown_agent_falls_back_to_raw_token(self, monkeypatch):
-        # Preserves the pre-fix legacy behaviour for orphaned tokens —
-        # we don't want to start 401'ing dev_mode callers who used to
-        # work. The downstream ACL still fails, but explicitly with a
-        # missing-member error, not silently against a UUID-shaped sub.
+    async def test_acn_key_unknown_agent_is_rejected(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
+
         _patch_agent_service(monkeypatch, returns=None)
 
-        payload = await mw.verify_token(_stub_request(), _bearer("acn_orphan"))
-
-        assert payload["sub"] == "acn_orphan"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.verify_token(_stub_request(), _bearer("acn_orphan"))
+        assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_non_api_key_falls_back_to_raw_token(self, monkeypatch):
-        # Doesn't need agent service patched — but install one that
-        # would fail the test if called, to pin the short-circuit.
+    async def test_raw_bearer_string_is_rejected(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
+
         service = _patch_agent_service(monkeypatch, returns=_make_agent("should-not-be-returned"))
 
-        payload = await mw.verify_token(_stub_request(), _bearer("dev-stub-token"))
-
-        assert payload["sub"] == "dev-stub-token"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.verify_token(_stub_request(), _bearer("dev-stub-token"))
+        assert exc_info.value.status_code == 401
         service.get_agent_by_api_key.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_no_credentials_returns_dev_clients(self):
-        payload = await mw.verify_token(_stub_request(), None)
-        assert payload["sub"] == "dev@clients"
+    async def test_minted_local_jwt_is_accepted(self):
+        token = mw.mint_dev_human_jwt("auth0|dev-owner")
+        payload = await mw.verify_token(_stub_request(), _bearer(token))
+        assert payload["sub"] == "auth0|dev-owner"
+        assert payload.get("type") == "user"
+        assert "acn:write" in payload.get("permissions", [])
 
     @pytest.mark.asyncio
-    async def test_service_unavailable_falls_back_to_raw_token(self, monkeypatch):
+    async def test_no_credentials_are_rejected(self):
+        from acn.core.errors import ACNHTTPError
+
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.verify_token(_stub_request(), None)
+        assert exc_info.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_service_unavailable_rejects_unresolved_api_key(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
         from acn.routes import dependencies as deps
 
         def _raise():
@@ -184,11 +194,9 @@ class TestVerifyTokenDevMode:
 
         monkeypatch.setattr(deps, "get_agent_service", _raise)
 
-        payload = await mw.verify_token(_stub_request(), _bearer("acn_pre_boot"))
-
-        # Without an initialised service we can't resolve — legacy
-        # fallback so callers don't 500 during early boot.
-        assert payload["sub"] == "acn_pre_boot"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.verify_token(_stub_request(), _bearer("acn_pre_boot"))
+        assert exc_info.value.status_code == 401
 
 
 # ---------------------------------------------------------------------------
@@ -208,31 +216,44 @@ class TestRequireInternalOrPermissionDevMode:
         assert payload.get("type") == "agent"
 
     @pytest.mark.asyncio
-    async def test_acn_key_unknown_agent_falls_back(self, monkeypatch):
+    async def test_acn_key_unknown_agent_is_rejected(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
+
         _patch_agent_service(monkeypatch, returns=None)
         checker = mw.require_internal_or_permission("acn:write")
 
-        payload = await checker(_stub_request(), _bearer("acn_unknown"), None)
-
-        assert payload["sub"] == "acn_unknown"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await checker(_stub_request(), _bearer("acn_unknown"), None)
+        assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_no_credentials_returns_dev_clients(self):
+    async def test_no_credentials_are_rejected(self):
+        from acn.core.errors import ACNHTTPError
+
         checker = mw.require_internal_or_permission("acn:write")
 
-        payload = await checker(_stub_request(), None, None)
-
-        assert payload["sub"] == "dev@clients"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await checker(_stub_request(), None, None)
+        assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_non_api_key_falls_back_to_raw_token(self, monkeypatch):
+    async def test_raw_bearer_string_is_rejected(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
+
         service = _patch_agent_service(monkeypatch, returns=_make_agent("nope"))
         checker = mw.require_internal_or_permission("acn:write")
 
-        payload = await checker(_stub_request(), _bearer("dev-stub"), None)
-
-        assert payload["sub"] == "dev-stub"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await checker(_stub_request(), _bearer("dev-stub"), None)
+        assert exc_info.value.status_code == 401
         service.get_agent_by_api_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_internal_token_still_accepted_in_dev_mode(self):
+        checker = mw.require_internal_or_permission("acn:write")
+        payload = await checker(_stub_request(), None, "x" * 32)
+        assert payload["sub"] == "backend@internal"
+        assert payload.get("type") == "internal"
 
 
 # ---------------------------------------------------------------------------
@@ -250,23 +271,36 @@ class TestGetSubjectDevMode:
         assert sub == "agent-gs-1"
 
     @pytest.mark.asyncio
-    async def test_acn_key_unknown_agent_falls_back(self, monkeypatch):
+    async def test_acn_key_unknown_agent_is_rejected(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
+
         _patch_agent_service(monkeypatch, returns=None)
 
-        sub = await mw.get_subject(_stub_request(), _bearer("acn_unknown"))
-
-        assert sub == "acn_unknown"
-
-    @pytest.mark.asyncio
-    async def test_no_credentials_returns_dev_clients(self):
-        sub = await mw.get_subject(_stub_request(), None)
-        assert sub == "dev@clients"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.get_subject(_stub_request(), _bearer("acn_unknown"))
+        assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_non_api_key_returns_raw_token(self, monkeypatch):
+    async def test_no_credentials_are_rejected(self):
+        from acn.core.errors import ACNHTTPError
+
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.get_subject(_stub_request(), None)
+        assert exc_info.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_raw_bearer_string_is_rejected(self, monkeypatch):
+        from acn.core.errors import ACNHTTPError
+
         service = _patch_agent_service(monkeypatch, returns=_make_agent("nope"))
 
-        sub = await mw.get_subject(_stub_request(), _bearer("jwt-like-token"))
-
-        assert sub == "jwt-like-token"
+        with pytest.raises(ACNHTTPError) as exc_info:
+            await mw.get_subject(_stub_request(), _bearer("jwt-like-token"))
+        assert exc_info.value.status_code == 401
         service.get_agent_by_api_key.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_minted_local_jwt_returns_sub(self):
+        token = mw.mint_dev_human_jwt("auth0|dev-owner")
+        sub = await mw.get_subject(_stub_request(), _bearer(token))
+        assert sub == "auth0|dev-owner"

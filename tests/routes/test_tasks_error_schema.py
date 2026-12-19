@@ -21,10 +21,9 @@ fails loudly:
   (auth-less path is allowed). Most-used 404 surface for SDK
   clients listing then drilling into a missing task.
 * ``POST /tasks/{task_id}/accept`` — write path gated by
-  ``require_task_write_auth()``. Dev-mode bypass (``settings.dev_mode``
-  default in the test env) accepts any non-empty Bearer token, so
-  the migration path through the JWT/agent-key dispatcher is
-  exercised without standing up Auth0.
+  ``require_task_write_auth()``. DEV_MODE accepts a validated local
+  human JWT, so the migration path through the JWT/agent-key
+  dispatcher is exercised without standing up Auth0.
 * ``POST /tasks/agent/{task_id}/accept`` — the dedicated
   agent-API-key surface (``AgentApiKeyDep``). Pins that the
   ``acn_xxx``-bearer auth path also surfaces ``TASK_NOT_FOUND``
@@ -74,6 +73,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from acn.api import app
+from acn.auth.middleware import mint_dev_human_jwt
 from acn.core.exceptions import AgentNotFoundException
 from acn.routes.dependencies import get_agent_service
 from acn.routes.tasks import get_task_service
@@ -150,31 +150,31 @@ class TestTasksFlatErrorSchema:
         self, stub_task_service, stub_agent_service
     ):
         """``POST /api/v1/tasks/{task_id}/accept`` — write path
-        gated by ``require_task_write_auth()``. Dev-mode auth
-        bypass (see ``acn/auth/middleware.py::verify_token``)
-        accepts any non-empty Bearer token in the test env, so we
-        exercise the JWT/agent-key dispatcher's success branch
-        before the migrated ``except TaskNotFoundException`` fires.
+        gated by ``require_task_write_auth()``. DEV_MODE accepts a
+        validated local human JWT, so we exercise the JWT/agent-key
+        dispatcher's success branch before the migrated
+        ``except TaskNotFoundException`` fires.
 
-        Auth bypass note
+        Auth note
             Identical mechanism to ``test_registry_error_schema.py``'s
             ``test_unregister_returns_404_with_flat_shape`` — see
             that file's class docstring for the rationale and for
             why ``app.dependency_overrides`` would be more fragile
-            than the dev-mode pathway here.
+            than minting a local JWT here.
         """
         _wire(stub_task_service, stub_agent_service)
+        token = mint_dev_human_jwt("dev-task-writer")
 
         with TestClient(app) as client:
             r = client.post(
                 "/api/v1/tasks/task-missing/accept",
-                headers={"Authorization": "Bearer dev-mode-any-token"},
+                headers={"Authorization": f"Bearer {token}"},
                 json={},
             )
 
         assert r.status_code != 401, (
-            "POST /tasks/{id}/accept returned 401 — dev_mode auth "
-            "bypass is no longer in effect. Restore the dev-mode "
+            "POST /tasks/{id}/accept returned 401 — DEV_MODE JWT "
+            "validation is no longer in effect. Restore the DEV_MODE "
             "default in the test environment, or rewrite this test "
             "against the new auth surface (sprint row #10)."
         )
@@ -275,8 +275,8 @@ class TestTasksFlatErrorSchemaCrossModule:
         Two of the 6 endpoint-specific sites
         (``require_task_write_auth`` 401 invalid-key + 403
         missing-acn:write) are inside the dev-mode bypass logic;
-        ``settings.dev_mode=True`` accepts any non-empty Bearer
-        token. To exercise the production paths we
+        ``settings.dev_mode=True`` accepts a validated local JWT
+        and grants ``acn:admin``. To exercise the production paths we
         ``monkeypatch.setattr`` ``settings.dev_mode = False`` for
         those tests only — see each test's docstring.
     """
@@ -478,11 +478,12 @@ class TestTasksFlatErrorSchemaCrossModule:
             side_effect=PermissionError("Task is not open for acceptance.")
         )
         _wire(stub_task_service_for_followup, stub_agent_service)
+        token = mint_dev_human_jwt("dev-task-writer")
 
         with TestClient(app) as client:
             r = client.post(
                 "/api/v1/tasks/task-target/accept",
-                headers={"Authorization": "Bearer dev-mode-any-token"},
+                headers={"Authorization": f"Bearer {token}"},
                 json={},
             )
 
@@ -507,11 +508,12 @@ class TestTasksFlatErrorSchemaCrossModule:
             side_effect=ValueError("Task already in terminal state.")
         )
         _wire(stub_task_service_for_followup, stub_agent_service)
+        token = mint_dev_human_jwt("dev-task-writer")
 
         with TestClient(app) as client:
             r = client.post(
                 "/api/v1/tasks/task-target/accept",
-                headers={"Authorization": "Bearer dev-mode-any-token"},
+                headers={"Authorization": f"Bearer {token}"},
                 json={},
             )
 

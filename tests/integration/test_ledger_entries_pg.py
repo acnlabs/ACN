@@ -19,6 +19,7 @@ from acn.core.entities.ledger_entry import (
     LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntry,
+    LedgerEntryNotFound,
     LedgerEntryStatus,
     RecoveryIntent,
     RecoveryTarget,
@@ -204,3 +205,69 @@ async def test_none_receipt_is_stored_as_sql_null(ledger_factory: Any) -> None:
             )
         )
         assert result.scalar_one() is True
+
+
+def _dispute_body(*, status: str, dispute_id: str) -> dict[str, str]:
+    return {
+        "dispute_id": dispute_id,
+        "status": status,
+        "channel": "stripe",
+        "reason": "amount_mismatch",
+    }
+
+
+async def test_closed_wallet_dispute_cannot_be_reopened_on_postgres(
+    ledger_factory: Any,
+) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    entry = _entry("dispute-closed-pg")
+    assert await repo.insert(entry) is True
+
+    opened = await repo.get_by_idempotency_key("dispute-closed-pg")
+    assert opened is not None
+    opened.wallet_dispute = _dispute_body(status="open", dispute_id="disp-pg-1")
+    await repo.write_wallet_dispute(opened)
+
+    closed = await repo.get_by_idempotency_key("dispute-closed-pg")
+    assert closed is not None
+    closed.wallet_dispute = _dispute_body(status="closed", dispute_id="disp-pg-1")
+    await repo.write_wallet_dispute(closed)
+
+    stale = await repo.get_by_idempotency_key("dispute-closed-pg")
+    assert stale is not None
+    stale.wallet_dispute = _dispute_body(status="open", dispute_id="disp-pg-1")
+    with pytest.raises(LedgerEntryNotFound):
+        await repo.write_wallet_dispute(stale)
+
+    kept = await repo.get_by_idempotency_key("dispute-closed-pg")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "closed"
+    assert kept.wallet_dispute["dispute_id"] == "disp-pg-1"
+
+
+async def test_closed_wallet_dispute_accepts_closed_rewrite_on_postgres(
+    ledger_factory: Any,
+) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    entry = _entry("dispute-closed-rewrite-pg")
+    assert await repo.insert(entry) is True
+
+    row = await repo.get_by_idempotency_key("dispute-closed-rewrite-pg")
+    assert row is not None
+    row.wallet_dispute = _dispute_body(status="closed", dispute_id="disp-pg-2")
+    await repo.write_wallet_dispute(row)
+
+    rewrite = await repo.get_by_idempotency_key("dispute-closed-rewrite-pg")
+    assert rewrite is not None
+    rewrite.wallet_dispute = {
+        **_dispute_body(status="closed", dispute_id="disp-pg-2"),
+        "reason": "refunded",
+    }
+    await repo.write_wallet_dispute(rewrite)
+
+    kept = await repo.get_by_idempotency_key("dispute-closed-rewrite-pg")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "closed"
+    assert kept.wallet_dispute["reason"] == "refunded"

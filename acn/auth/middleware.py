@@ -8,10 +8,10 @@ In production (dev_mode=False), Auth0 configuration is required for human
 callers. ACN-issued agent JWTs are verified offline against ACN's own
 signing key — no Auth0 dependency for agent-to-ACN traffic.
 
-In development (dev_mode=True), ``verify_token`` still uses a stub for
-general API convenience. Grant signing and other owner-JWT success
-paths must call ``verify_validated_token``, which selects a local HS256
-validator in dev mode and still rejects unverified Bearer strings.
+In development (dev_mode=True), ``verify_token`` resolves ``acn_*``
+agent API keys and otherwise requires a local HS256 human JWT. Raw
+Bearer strings are not treated as ``sub``. Production Auth0
+verification is unchanged.
 
 JWKS are cached in-memory with a configurable TTL (default 600s) to avoid
 hitting Auth0's endpoint on every request.
@@ -259,8 +259,8 @@ async def _resolve_agent_id_from_api_key(token: str | None) -> str | None:
 
     Lazy-imports the agent service to avoid a routes -> auth circular
     import (see file header for the same constraint on ``_peer_ip``).
-    Returns ``None`` on any failure — the caller falls back to the
-    pre-existing dev_mode behaviour (raw token as ``sub``).
+    Returns ``None`` on any failure — the caller then rejects an
+    unresolved ``acn_*`` key or validates a local human JWT.
     """
     if not token or not token.startswith("acn_"):
         return None
@@ -898,6 +898,41 @@ async def _verify_dev_human_jwt(
     return payload
 
 
+async def _verify_dev_mode_bearer(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> dict:
+    """DEV_MODE auth: ``acn_*`` API keys or a validated local human JWT.
+
+    Raw Bearer strings are rejected. Missing credentials are rejected.
+    """
+    if credentials is None:
+        _raise_auth_required(
+            request,
+            reason="bearer_missing",
+            message="Authorization header required.",
+        )
+
+    token = credentials.credentials
+    resolved = await _resolve_agent_id_from_api_key(token)
+    if resolved is not None:
+        return {
+            "sub": resolved,
+            "type": "agent",
+            "permissions": ["acn:read", "acn:write", "acn:admin"],
+        }
+    if token.startswith("acn_"):
+        _raise_auth_required(
+            request,
+            reason="api_key_invalid",
+            message="Invalid API key.",
+        )
+
+    payload = await _verify_dev_human_jwt(token, request=request)
+    payload["permissions"] = ["acn:read", "acn:write", "acn:admin"]
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # FastAPI dependency functions (public API, matches previous interface)
 # ---------------------------------------------------------------------------
@@ -928,26 +963,9 @@ async def verify_token(
     settings = _get_settings()
 
     if settings.dev_mode:
-        # In dev mode: accept any credential (API keys, stub tokens, etc.)
-        # as a convenience shortcut — no Auth0 verification. If the bearer
-        # is an actual ``acn_*`` agent API key, resolve it to that agent's
-        # UUID so downstream ACLs (subnet membership, task ownership, ...)
-        # keep working; otherwise fall back to the raw token string.
-        resolved = await _resolve_agent_id_from_api_key(
-            credentials.credentials if credentials is not None else None
-        )
-        if resolved is not None:
-            return {
-                "sub": resolved,
-                "type": "agent",
-                "permissions": ["acn:read", "acn:write", "acn:admin"],
-            }
-        sub = credentials.credentials if credentials is not None else "dev@clients"
-        return {
-            "sub": sub,
-            "type": "user",
-            "permissions": ["acn:read", "acn:write", "acn:admin"],
-        }
+        # Local HS256 human JWT, or a resolvable ``acn_*`` API key.
+        # Raw Bearer strings are not accepted as ``sub``.
+        return await _verify_dev_mode_bearer(request, credentials)
 
     if credentials is None:
         path, method = _request_path(request)
@@ -1098,25 +1116,37 @@ def require_internal_or_permission(permission: str):
     ) -> dict:
         settings = _get_settings()
 
-        # Dev mode: accept anything — but resolve ``acn_*`` API keys to the
-        # owning agent's UUID so UUID-keyed ACLs still work (see
-        # ``_resolve_agent_id_from_api_key`` for the why).
+        # Dev mode: internal token still works. Bearer must be a
+        # resolvable ``acn_*`` key or a validated local human JWT.
         if settings.dev_mode:
-            resolved = await _resolve_agent_id_from_api_key(
-                credentials.credentials if credentials is not None else None
-            )
-            if resolved is not None:
+            if (
+                x_internal_token
+                and settings.internal_api_token
+                and secrets.compare_digest(x_internal_token, settings.internal_api_token)
+            ):
                 return {
-                    "sub": resolved,
-                    "type": "agent",
+                    "sub": "backend@internal",
+                    "type": "internal",
                     "permissions": ["acn:read", "acn:write", "acn:admin"],
                 }
-            sub = credentials.credentials if credentials is not None else "dev@clients"
-            return {
-                "sub": sub,
-                "type": "user",
-                "permissions": ["acn:read", "acn:write", "acn:admin"],
-            }
+            payload = await _verify_dev_mode_bearer(request, credentials)
+            permissions: list[str] = payload.get("permissions", [])
+            if permission not in permissions:
+                path, method = _request_path(request)
+                record_auth_failure(
+                    reason="permission_denied",
+                    source_ip=_peer_ip(request),
+                    actor_id=payload.get("sub"),
+                    path=path,
+                    method=method,
+                    extra={"permission": permission},
+                )
+                raise ACNHTTPError(
+                    ErrorCode.MISSING_PERMISSION,
+                    403,
+                    message=f"Missing required permission: {permission}",
+                )
+            return payload
 
         # Internal token: trusted backend service call. Use constant-time
         # comparison to avoid timing-side-channel leaks of token contents.
@@ -1159,17 +1189,6 @@ async def get_subject(
     credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
 ) -> str:
     """FastAPI dependency: return the 'sub' claim from the JWT."""
-    settings = _get_settings()
-
-    if settings.dev_mode:
-        if credentials is None:
-            return "dev@clients"
-        # Resolve ``acn_*`` API keys to the owning agent's UUID so callers
-        # that key off ``get_subject`` (e.g. ownership checks) line up with
-        # the agent identity rather than the raw token value.
-        resolved = await _resolve_agent_id_from_api_key(credentials.credentials)
-        return resolved if resolved is not None else credentials.credentials
-
     payload = await verify_token(request, credentials)
     return payload.get("sub", "unknown")
 

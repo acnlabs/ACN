@@ -74,6 +74,17 @@ def require_org_auth(*, require_write: bool = True):
     ) -> dict:
         s = get_settings()
         if s.dev_mode:
+            if (
+                x_internal_token
+                and s.internal_api_token
+                and secrets.compare_digest(x_internal_token, s.internal_api_token)
+            ):
+                request.state.rate_limit_key = "internal:backend"
+                return {
+                    "sub": "backend@internal",
+                    "type": "internal",
+                    "permissions": ["acn:read", "acn:write", "acn:admin"],
+                }
             if credentials and credentials.credentials.startswith("acn_"):
                 agent = await agent_service.get_agent_by_api_key(
                     credentials.credentials
@@ -88,12 +99,19 @@ def require_org_auth(*, require_write: bool = True):
                         "type": "agent",
                         "permissions": ["acn:read", "acn:write"],
                     }
-            sub = credentials.credentials if credentials else "dev@clients"
-            request.state.rate_limit_key = f"dev:{sub}"
+                raise ACNHTTPError(
+                    ErrorCode.AUTHENTICATION_REQUIRED,
+                    401,
+                    details={"reason": "invalid_agent_api_key"},
+                )
+            payload = await verify_token(request, credentials)
+            request.state.rate_limit_key = f"jwt:{payload.get('sub', 'unknown')}"
             return {
-                "sub": sub,
+                "sub": payload.get("sub"),
                 "type": "human",
-                "permissions": ["acn:read", "acn:write", "acn:admin"],
+                "permissions": payload.get(
+                    "permissions", ["acn:read", "acn:write", "acn:admin"]
+                ),
             }
 
         if (
@@ -166,6 +184,18 @@ def resolve_org_reader():
     ) -> dict | None:
         s = get_settings()
         if s.dev_mode:
+            if not credentials and not x_internal_token:
+                return None
+            if (
+                x_internal_token
+                and s.internal_api_token
+                and secrets.compare_digest(x_internal_token, s.internal_api_token)
+            ):
+                return {
+                    "sub": "backend@internal",
+                    "type": "internal",
+                    "permissions": ["acn:read", "acn:write", "acn:admin"],
+                }
             if credentials and credentials.credentials.startswith("acn_"):
                 agent = await agent_service.get_agent_by_api_key(
                     credentials.credentials
@@ -179,11 +209,17 @@ def resolve_org_reader():
                         "type": "agent",
                         "permissions": ["acn:read", "acn:write"],
                     }
-            sub = credentials.credentials if credentials else "dev@clients"
+                return None
+            try:
+                payload = await verify_token(request, credentials)
+            except Exception:  # noqa: BLE001
+                return None
             return {
-                "sub": sub,
+                "sub": payload.get("sub"),
                 "type": "human",
-                "permissions": ["acn:read", "acn:write", "acn:admin"],
+                "permissions": payload.get(
+                    "permissions", ["acn:read", "acn:write", "acn:admin"]
+                ),
             }
 
         if (

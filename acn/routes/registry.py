@@ -5706,6 +5706,20 @@ async def _require_rotate_key_auth(
     s = get_settings()
 
     if s.dev_mode:
+        if (
+            x_internal_token
+            and s.internal_api_token
+            and secrets.compare_digest(x_internal_token, s.internal_api_token)
+        ):
+            creator_id = request.headers.get("x-creator-id")
+            request.state.rate_limit_key = (
+                f"internal:{creator_id}" if creator_id else "internal:backend"
+            )
+            return {
+                "sub": "backend@internal",
+                "type": "internal",
+                "permissions": ["acn:read", "acn:write", "acn:admin"],
+            }
         if credentials and credentials.credentials.startswith("acn_"):
             agent = await agent_service.get_agent_by_api_key(credentials.credentials)
             if agent:
@@ -5716,13 +5730,14 @@ async def _require_rotate_key_auth(
                     "agent_name": agent.name,
                     "permissions": ["acn:read", "acn:write", "acn:admin"],
                 }
-        sub = credentials.credentials if credentials else "dev@clients"
-        request.state.rate_limit_key = f"dev:{sub}"
-        return {
-            "sub": sub,
-            "type": "dev",
-            "permissions": ["acn:read", "acn:write", "acn:admin"],
-        }
+            raise ACNHTTPError(
+                ErrorCode.AUTHENTICATION_REQUIRED,
+                401,
+                details={"reason": "invalid_agent_api_key"},
+            )
+        payload = await verify_token(request, credentials)
+        request.state.rate_limit_key = f"jwt:{payload.get('sub', 'unknown')}"
+        return {**payload, "type": payload.get("type", "user")}
 
     if (
         x_internal_token

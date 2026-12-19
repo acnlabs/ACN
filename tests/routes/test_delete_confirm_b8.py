@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from acn.api import app
+from acn.auth.middleware import mint_dev_human_jwt
 from acn.core.exceptions import AgentNotFoundException, SubnetNotFoundException
 from acn.routes.dependencies import get_agent_service, get_subnet_service
 
@@ -174,10 +175,11 @@ class TestDeleteAgentConfirmGuard:
             "require_permission",
             lambda _perm: _fake_require_permission("agent-owner"),
         )
+        token = mint_dev_human_jwt("agent-owner")
         with TestClient(app) as client:
             r = client.delete(
                 "/api/v1/agents/agent-owner",
-                headers={"Authorization": "Bearer owner-key"},
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         assert r.status_code == 400, r.text
@@ -193,10 +195,11 @@ class TestDeleteAgentConfirmGuard:
             "require_permission",
             lambda _perm: _fake_require_permission("agent-owner"),
         )
+        token = mint_dev_human_jwt("agent-owner")
         with TestClient(app) as client:
             r = client.delete(
                 "/api/v1/agents/agent-owner?confirm=false",
-                headers={"Authorization": "Bearer owner-key"},
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         assert r.status_code == 400, r.text
@@ -211,10 +214,11 @@ class TestDeleteAgentConfirmGuard:
             "require_permission",
             lambda _perm: _fake_require_permission("agent-owner"),
         )
+        token = mint_dev_human_jwt("agent-owner")
         with TestClient(app) as client:
             r = client.delete(
                 "/api/v1/agents/agent-owner?confirm=true",
-                headers={"Authorization": "Bearer owner-key"},
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         assert r.status_code == 200, r.text
@@ -231,10 +235,11 @@ class TestDeleteAgentConfirmGuard:
             "require_permission",
             lambda _perm: _fake_require_permission("agent-owner"),
         )
+        token = mint_dev_human_jwt("agent-owner")
         with TestClient(app) as client:
             client.delete(
                 "/api/v1/agents/agent-owner",
-                headers={"Authorization": "Bearer owner-key"},
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         stub_agent_service.unregister_agent.assert_not_awaited()

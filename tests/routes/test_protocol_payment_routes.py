@@ -130,7 +130,8 @@ def _mpp_headers() -> tuple[dict[str, str], dict[str, str]]:
     }
     challenge = (
         f'Payment id="ch_spt_ok", realm="merchant.test", '
-        f'method="stripe", intent="charge", request="{_b64url(request)}"'
+        f'method="stripe", intent="charge", request="{_b64url(request)}", '
+        f'expires="2026-12-19T13:00:00Z"'
     )
     body = {
         "challenge": {
@@ -139,6 +140,7 @@ def _mpp_headers() -> tuple[dict[str, str], dict[str, str]]:
             "method": "stripe",
             "intent": "charge",
             "request": _b64url(request),
+            "expires": "2026-12-19T13:00:00Z",
         },
         "payload": {"spt": _MPP_SPT},
         "source": "did:pkh:eip155:1:0xabc",
@@ -637,6 +639,8 @@ def test_running_app_does_not_wire_fake_payment_authorities() -> None:
     assert "FakeAlipayChannel" not in source
     assert "FakeStripeAuthority" not in source
     assert "FakeOnChainNode" not in source
+    assert "FakeGooglePayChannel" not in source
     assert "UnavailableAlipayChannel" in source
     assert "UnavailableStripeAuthority" in source
     assert "UnavailableOnChainNode" in source
+    assert "UnavailableGooglePayChannel" in source
