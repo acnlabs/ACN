@@ -90,6 +90,15 @@ class NonDurableLedgerRepository(ILedgerRepository):
         del channel, session
         self._refuse()
 
+    async def list_by_payment_task_id(
+        self,
+        payment_task_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> list[LedgerEntry]:
+        del payment_task_id, session
+        self._refuse()
+
     async def list_by_idempotency_keys(
         self,
         keys: Sequence[str],

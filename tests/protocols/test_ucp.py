@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fakeredis import aioredis as fakeredis_async
 
-from acn.core.entities.ledger_entry import LedgerChannel, LedgerEntryStatus
+from acn.core.entities.ledger_entry import LedgerChannel, LedgerDirection, LedgerEntryStatus
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
 from acn.protocols.ucp import (
     PROTOCOL_DISPLAY_NAME,
@@ -471,3 +471,188 @@ async def test_after_sales_keeps_original_payment_id_and_confirmation_time() -> 
     assert stored.payment_confirmed_at == original_confirmed_at
     assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
     assert stored.task_metadata.get("after_sales_reference") == _REFUND_ID
+    assert stored.task_metadata.get("original_payment_idempotency_key") == "ucp-keep-pay"
+    assert stored.task_metadata.get("original_payment_id") == _PAY_ID
+    refund_row = await _repo.get_by_idempotency_key("ucp-keep-refund")
+    assert refund_row is not None
+    assert refund_row.direction is LedgerDirection.CREDIT
+    assert refund_row.payment_task_id == task.task_id
+
+
+def _completed_refund_order(**overrides: object) -> dict[str, object]:
+    payload = _order(
+        adjustments=[
+            {
+                "id": "adj_refund_1",
+                "type": "refund",
+                "occurred_at": "2026-12-19T12:00:00Z",
+                "status": "completed",
+                "totals": [{"type": "total", "amount": -2500}],
+            }
+        ]
+    )
+    payload.update(overrides)
+    return payload
+
+
+async def _pay_task(
+    protocol: UcpProtocol,
+    task: PaymentTask,
+    *,
+    idempotency_key: str,
+) -> None:
+    paid = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=task.task_id,
+        idempotency_key=idempotency_key,
+        payment_id=_PAY_ID,
+        human_completed=True,
+        now=_NOW,
+    )
+    assert paid.verdict == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_refund_against_unpaid_task_is_rejected() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed_refund(
+        GooglePayReceipt(
+            payment_id=_REFUND_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status="refund_completed",
+        )
+    )
+    protocol, _ledger, repo = _protocol(google_pay=google_pay, manager=manager)
+    with pytest.raises(UcpRejected, match="refund_requires_paid_task"):
+        await protocol.settle_after_sales(
+            order_payload=_completed_refund_order(),
+            payment_task_id=task.task_id,
+            idempotency_key="ucp-unpaid-refund",
+            refund_id=_REFUND_ID,
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.CREATED
+    assert stored.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stored.payment_id is None
+    assert await repo.get_by_idempotency_key("ucp-unpaid-refund") is None
+    assert repo.stored_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_refund_exceeding_remaining_amount_is_rejected() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=_PAY_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status=STATUS_SUCCEEDED,
+        )
+    )
+    google_pay.seed_refund(
+        GooglePayReceipt(
+            payment_id="gpay_refund_over",
+            amount="30.00",
+            currency=_CURRENCY,
+            status="refund_completed",
+        )
+    )
+    protocol, _ledger, repo = _protocol(google_pay=google_pay, manager=manager)
+    await _pay_task(protocol, task, idempotency_key="ucp-paid-over")
+    with pytest.raises(UcpRejected, match="refund_exceeds_remaining"):
+        await protocol.settle_after_sales(
+            order_payload=_order(
+                adjustments=[
+                    {
+                        "id": "adj_refund_over",
+                        "type": "refund",
+                        "occurred_at": "2026-12-19T12:00:00Z",
+                        "status": "completed",
+                        "totals": [{"type": "total", "amount": -3000}],
+                    }
+                ]
+            ),
+            payment_task_id=task.task_id,
+            idempotency_key="ucp-refund-over",
+            refund_id="gpay_refund_over",
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stored.payment_id == _PAY_ID
+    assert await repo.get_by_idempotency_key("ucp-refund-over") is None
+    original = await repo.get_by_idempotency_key("ucp-paid-over")
+    assert original is not None
+    assert original.status is LedgerEntryStatus.SUCCEEDED
+    assert original.direction is LedgerDirection.DEBIT
+
+
+@pytest.mark.asyncio
+async def test_refund_replay_is_not_treated_as_payment() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=_PAY_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status=STATUS_SUCCEEDED,
+        )
+    )
+    google_pay.seed_refund(
+        GooglePayReceipt(
+            payment_id=_REFUND_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status="refund_completed",
+        )
+    )
+    protocol, _ledger, repo = _protocol(google_pay=google_pay, manager=manager)
+    await _pay_task(protocol, task, idempotency_key="ucp-paid-replay")
+    confirmed = await manager.get_task(task.task_id)
+    assert confirmed is not None
+    original_payment_id = confirmed.payment_id
+    original_confirmed_at = confirmed.payment_confirmed_at
+    refunded = await protocol.settle_after_sales(
+        order_payload=_completed_refund_order(),
+        payment_task_id=task.task_id,
+        idempotency_key="ucp-refund-replay",
+        refund_id=_REFUND_ID,
+        now=_NOW,
+    )
+    assert refunded.verdict == "accepted"
+    refund_row = await repo.get_by_idempotency_key("ucp-refund-replay")
+    assert refund_row is not None
+    assert refund_row.direction is LedgerDirection.CREDIT
+    assert refund_row.status is LedgerEntryStatus.SUCCEEDED
+
+    with pytest.raises(UcpRejected, match="refund_entry_is_not_payment"):
+        await protocol.settle(
+            checkout_payload=_checkout(status="completed"),
+            payment_task_id=task.task_id,
+            idempotency_key="ucp-refund-replay",
+            payment_id=_PAY_ID,
+            human_completed=True,
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.payment_id == original_payment_id
+    assert stored.payment_confirmed_at == original_confirmed_at
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+    replayed = await repo.get_by_idempotency_key("ucp-refund-replay")
+    assert replayed is not None
+    assert replayed.direction is LedgerDirection.CREDIT
+    payment_row = await repo.get_by_idempotency_key("ucp-paid-replay")
+    assert payment_row is not None
+    assert payment_row.direction is LedgerDirection.DEBIT
+    assert repo.stored_count() == 2

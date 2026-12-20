@@ -225,6 +225,18 @@ class InMemoryLedgerRepository(ILedgerRepository):
         rows.sort(key=lambda row: row.created_at or datetime.min.replace(tzinfo=UTC))
         return [deepcopy(row) for row in rows]
 
+    async def list_by_payment_task_id(
+        self,
+        payment_task_id: str,
+        *,
+        session: object = None,
+    ) -> list[LedgerEntry]:
+        del session
+        task_id = payment_task_id.strip()
+        rows = [row for row in self._rows.values() if row.payment_task_id == task_id]
+        rows.sort(key=lambda row: row.created_at or datetime.min.replace(tzinfo=UTC))
+        return [deepcopy(row) for row in rows]
+
     async def list_by_idempotency_keys(
         self,
         keys: Sequence[str],
