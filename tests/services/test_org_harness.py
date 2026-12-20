@@ -423,6 +423,7 @@ class TestNotifyWebhookDualDelivery:
         webhook = AsyncMock()
         task_service.webhook = webhook
         mock_subnet_repo.find_by_id.return_value = _make_subnet(
+            harness_url="https://paperclip.example/acn",
             harness_secret="harness-key",
         )
         task = _make_task_with_harness()
@@ -439,7 +440,7 @@ class TestNotifyWebhookDualDelivery:
         webhook.send_to.assert_awaited_once()
         send_to_kwargs = webhook.send_to.await_args.kwargs
         assert send_to_kwargs["url"] == "https://paperclip.example/acn"
-        assert send_to_kwargs["secret"] is None
+        assert send_to_kwargs["secret"] == "harness-key"
         assert send_to_kwargs["event"] == WebhookEventType.TASK_ACCEPTED
 
     async def test_no_harness_url_skips_send_to(self, task_service):
@@ -462,6 +463,7 @@ class TestNotifyWebhookDualDelivery:
         webhook.send_to = AsyncMock(side_effect=httpx.ConnectError("conn refused"))
         task_service.webhook = webhook
         mock_subnet_repo.find_by_id.return_value = _make_subnet(
+            harness_url="https://paperclip.example/acn",
             harness_secret="harness-key",
         )
 
@@ -480,6 +482,10 @@ class TestNotifyWebhookDualDelivery:
         webhook.send_event = AsyncMock(side_effect=RuntimeError("platform webhook bug"))
         webhook.send_to = AsyncMock(return_value=True)
         task_service.webhook = webhook
+        task_service.subnet_repository.find_by_id.return_value = _make_subnet(
+            harness_url="https://paperclip.example/acn",
+            harness_secret="harness-key",
+        )
 
         task = _make_task_with_harness()
 
@@ -493,6 +499,35 @@ class TestNotifyWebhookDualDelivery:
         task = _make_task_with_harness()
         # Should not raise
         await task_service._notify_webhook(WebhookEventType.TASK_ACCEPTED, task)
+
+    async def test_skips_unsigned_delivery_when_subnet_missing(
+        self, task_service, mock_subnet_repo
+    ):
+        webhook = AsyncMock()
+        task_service.webhook = webhook
+        mock_subnet_repo.find_by_id.return_value = None
+        task = _make_task_with_harness()
+
+        await task_service._notify_webhook(WebhookEventType.TASK_ACCEPTED, task)
+
+        webhook.send_event.assert_awaited_once()
+        webhook.send_to.assert_not_awaited()
+
+    async def test_skips_delivery_when_stored_address_mismatches_subnet(
+        self, task_service, mock_subnet_repo
+    ):
+        webhook = AsyncMock()
+        task_service.webhook = webhook
+        mock_subnet_repo.find_by_id.return_value = _make_subnet(
+            harness_url="https://rotated.example/acn",
+            harness_secret="harness-key",
+        )
+        task = _make_task_with_harness()
+
+        await task_service._notify_webhook(WebhookEventType.TASK_ACCEPTED, task)
+
+        webhook.send_event.assert_awaited_once()
+        webhook.send_to.assert_not_awaited()
 
 
 # ============================================================================
@@ -640,6 +675,10 @@ class TestParticipationRejectedWebhook:
 
         webhook = AsyncMock()
         task_service.webhook = webhook
+        task_service.subnet_repository.find_by_id.return_value = _make_subnet(
+            harness_url="https://paperclip.example/acn",
+            harness_secret="harness-key",
+        )
         task = _make_task_with_harness()
         p = _make_participation(
             task_id=task.task_id,
@@ -661,9 +700,11 @@ class TestParticipationRejectedWebhook:
         assert data["resubmit_count"] == 1
         assert data["max_resubmit_attempts"] == task.max_resubmit_attempts
 
-        # Harness also receives the same payload
+        # Harness also receives the same payload, signed with the subnet secret
         webhook.send_to.assert_awaited_once()
-        assert webhook.send_to.await_args.kwargs["event"] == WebhookEventType.PARTICIPATION_REJECTED
+        send_to_kwargs = webhook.send_to.await_args.kwargs
+        assert send_to_kwargs["event"] == WebhookEventType.PARTICIPATION_REJECTED
+        assert send_to_kwargs["secret"] == "harness-key"
 
     async def test_no_webhook_service_is_noop(self, task_service):
         from acn.core.entities.task import ParticipationStatus
@@ -684,6 +725,10 @@ class TestParticipationRejectedWebhook:
         webhook.send_event = AsyncMock(return_value=True)
         webhook.send_to = AsyncMock(side_effect=RuntimeError("network error"))
         task_service.webhook = webhook
+        task_service.subnet_repository.find_by_id.return_value = _make_subnet(
+            harness_url="https://paperclip.example/acn",
+            harness_secret="harness-key",
+        )
 
         p = _make_participation(status=ParticipationStatus.REJECTED)
         task = _make_task_with_harness()

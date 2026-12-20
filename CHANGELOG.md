@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Legacy task dispatch: a stored `dispatch_address` now resolves the HMAC secret from the subnet record and sends only when that address still matches the subnet harness URL. Unresolved or mismatched targets are skipped instead of posting an unsigned callback.
+- Task create: a missing parent returns 404, and an illegal amount or parent cycle returns 422. Scientific-notation rewards are rejected by the request model.
+- Chinese directory homepage: `/skill.md` is served by the directory process, so the header Skill link resolves.
+- Build-network docs: start steps, the skill, and `env.network.example` now require `ACT2_GRANT_SIGNING_SECRET` with the other two secrets.
+
 ### Added
 
 - China acnlist mirror: `MIRROR_UPSTREAM` makes the directory process poll `GET /networks` on the writer and serve that list. It does not open the registry database, does not take the registry key, and does not accept `POST`, `PATCH`, or `DELETE`. Sequence numbers stay the writer's. The CN name is `https://acnlist.acnlabs.cn`, in the existing CN project. `acn.acnlabs.cn` stays the CN gateway.

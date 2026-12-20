@@ -17,10 +17,11 @@ import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from network_registry.catalog import NETWORKS, Network
@@ -30,6 +31,18 @@ from network_registry.store import Collision, Store
 
 _ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "testserver"})
+
+
+def skill_md_text() -> str:
+    """ACN skill document served at ``/skill.md`` on this directory host."""
+    here = Path(__file__).resolve()
+    for candidate in (
+        here.parents[2] / "skills" / "acn" / "SKILL.md",
+        here.parents[1] / "skills" / "acn" / "SKILL.md",
+    ):
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8")
+    raise FileNotFoundError("skills/acn/SKILL.md")
 
 
 def page_origin(request: Request) -> str:
@@ -194,6 +207,14 @@ def create_app(store: Store | None = None, mirror: Mirror | None = None) -> Fast
     def start_network() -> HTMLResponse:
         """Steps for starting another native ACN. Does not register it."""
         return HTMLResponse(render_start_network(lang))
+
+    @app.get("/skill.md", response_class=PlainTextResponse)
+    def skill_md() -> str:
+        """Serve the ACN skill so the Chinese homepage link resolves."""
+        try:
+            return skill_md_text()
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="skill.md not found") from None
 
     @app.get("/health")
     def health(request: Request) -> dict[str, str | bool | None]:

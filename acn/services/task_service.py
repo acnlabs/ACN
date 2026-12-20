@@ -3601,7 +3601,7 @@ class TaskService:
            as before; configured via ``ACN_WEBHOOK_URL`` env.
         2. Dispatch target — if the task already carries ``dispatch_address``,
            deliver the same payload there too. The signing secret is not
-           stored on the task.
+           stored on the task; it is resolved from the subnet record.
 
         ``extra`` is merged into the top-level payload (e.g. ``invitee_id``
         on ``task.invited``). Failures are logged and never raised.
@@ -3642,10 +3642,10 @@ class TaskService:
             logger.warning("webhook_notification_failed", error=str(e))
 
         # Dispatch-target delivery. The address is a task field. The signing
-        # secret is not stored on the task.
-        dispatch_url = task.dispatch_address
-        if dispatch_url:
-            dispatch_secret = None
+        # secret is resolved from the subnet record, never from the task.
+        resolved = await self._resolve_legacy_dispatch(task)
+        if resolved is not None:
+            dispatch_url, dispatch_secret = resolved
             try:
                 await self.webhook.send_to(
                     url=dispatch_url,
@@ -3713,9 +3713,9 @@ class TaskService:
         except Exception as e:
             logger.warning("participation_webhook_notification_failed", error=str(e))
 
-        dispatch_url = task.dispatch_address
-        if dispatch_url:
-            dispatch_secret = None
+        resolved = await self._resolve_legacy_dispatch(task)
+        if resolved is not None:
+            dispatch_url, dispatch_secret = resolved
             try:
                 await self.webhook.send_to(
                     url=dispatch_url,
@@ -3733,6 +3733,76 @@ class TaskService:
                     webhook_event=event.value if hasattr(event, "value") else str(event),
                     error=str(e),
                 )
+
+    def _dispatch_subnet_slug(self, task: Task) -> str | None:
+        """Subnet slug that owns a stored dispatch target."""
+        key = (task.dispatch_key or "").strip()
+        prefix = "subnet:"
+        if key.startswith(prefix) and len(key) > len(prefix):
+            return key[len(prefix) :]
+        slug = (task.subnet_slug or "").strip()
+        return slug or None
+
+    async def _resolve_legacy_dispatch(
+        self, task: Task
+    ) -> tuple[str, str | None] | None:
+        """Resolve a stored dispatch address against the subnet record.
+
+        Old tasks keep ``dispatch_address`` and a ``subnet:<slug>`` key.
+        The HMAC secret stays on the subnet. Delivery uses the subnet's
+        current harness URL only when it matches the stored address.
+        Unresolved or mismatched targets are skipped and logged.
+        """
+        stored = (task.dispatch_address or "").strip()
+        if not stored:
+            return None
+        slug = self._dispatch_subnet_slug(task)
+        if slug is None or self.subnet_repository is None:
+            logger.warning(
+                "task_dispatch_signing_unresolved",
+                task_id=task.task_id,
+                subnet_slug=task.subnet_slug,
+                reason="missing_subnet_reference",
+            )
+            return None
+        try:
+            subnet = await self.subnet_repository.find_by_id(slug)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "task_dispatch_signing_unresolved",
+                task_id=task.task_id,
+                subnet_slug=slug,
+                reason="subnet_lookup_failed",
+                error=str(exc),
+            )
+            return None
+        if subnet is None:
+            logger.warning(
+                "task_dispatch_signing_unresolved",
+                task_id=task.task_id,
+                subnet_slug=slug,
+                reason="subnet_not_found",
+            )
+            return None
+        trusted = (subnet.harness_url or "").strip()
+        if not trusted:
+            logger.warning(
+                "task_dispatch_signing_unresolved",
+                task_id=task.task_id,
+                subnet_slug=slug,
+                reason="subnet_has_no_harness_url",
+            )
+            return None
+        if trusted.rstrip("/") != stored.rstrip("/"):
+            logger.warning(
+                "task_dispatch_target_mismatch",
+                task_id=task.task_id,
+                subnet_slug=slug,
+                reason="dispatch_address_mismatch",
+            )
+            return None
+        secret = (subnet.harness_secret or "").strip() or None
+        return trusted, secret
 
     async def _get_agent_owner_id(self, agent_id: str) -> str | None:
         """
