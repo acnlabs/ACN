@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Single ACN skill entry for both layers.
 
-Social-agent operations (resolve, memory, permissions) call
+Social-module operations (resolve, memory, permissions) call
 ``acn.core.social``. Network operations (join, discover, message,
 invoke, economy) stay on the existing ``acn`` CLI. This script names
 them; it does not reimplement the network core.
@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,7 +32,11 @@ from acn.core.social.multi_tenant import (  # noqa: E402
     resolve_hop,
 )
 from acn.core.social.permissions import InMemoryPermissionStore, PermissionError  # noqa: E402
-from acn.core.social.persistence import SqliteSocialAgentStore, network_store  # noqa: E402
+from acn.core.social.persistence import (  # noqa: E402
+    SqliteSocialAgentStore,
+    network_store,
+    network_store_path,
+)
 
 CORE_COMMANDS = {
     "join": "acn join",
@@ -90,6 +96,19 @@ def resolve_subject(
 
 def _open(store: SocialAgentStore) -> tuple[TenantDirectory, InMemoryPermissionStore]:
     return TenantDirectory(store), InMemoryPermissionStore(store)
+
+
+@contextmanager
+def open_social_store(path: str | None = None) -> Iterator[SocialAgentStore]:
+    """Open the shared join ledger, or an explicit SQLite path."""
+    if path is None or Path(path) == network_store_path():
+        yield network_store()
+        return
+    store = SqliteSocialAgentStore(path)
+    try:
+        yield store
+    finally:
+        store.close()
 
 
 def define_subject_role(
@@ -167,35 +186,32 @@ def write_memory(
     chat_id: str | None = None,
     from_agent: str | None = None,
     kind: str = MemoryKind.FACT.value,
+    store_path: str | None = None,
 ) -> dict[str, str]:
-    """Write one fact or episode on the join ledger.
-
-    Uses the in-memory store acn join registers. Does not open SQLite.
-    """
-    store = network_store()
-    directory = TenantDirectory(store)
-    permissions = InMemoryPermissionStore(store)
-    memory = MemoryStore(permissions, store)
-    resolved = resolve_hop(
-        InboundHop(
-            agent_id=agent_id,
-            from_user=from_user,
-            chat_id=chat_id,
-            from_agent=from_agent,
+    """Write one fact or episode on the shared join ledger."""
+    with open_social_store(store_path) as store:
+        directory = TenantDirectory(store)
+        permissions = InMemoryPermissionStore(store)
+        memory = MemoryStore(permissions, store)
+        resolved = resolve_hop(
+            InboundHop(
+                agent_id=agent_id,
+                from_user=from_user,
+                chat_id=chat_id,
+                from_agent=from_agent,
+            )
         )
-    )
-    entry = memory.remember(
-        directory,
-        resolved.key,
-        content,
-        kind=MemoryKind(kind),
-    )
-    return {"entry_id": entry.entry_id, "kind": entry.kind.value, "content": entry.content}
+        entry = memory.remember(
+            directory,
+            resolved.key,
+            content,
+            kind=MemoryKind(kind),
+        )
+        return {"entry_id": entry.entry_id, "kind": entry.kind.value, "content": entry.content}
 
 
-def _add_subject_args(parser: argparse.ArgumentParser, *, store: bool) -> None:
-    if store:
-        parser.add_argument("--store", required=True)
+def _add_subject_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--store")
     parser.add_argument("--agent-id", required=True)
     parser.add_argument("--from-user")
     parser.add_argument("--chat-id")
@@ -229,20 +245,21 @@ def main(argv: list[str] | None = None) -> int:
     resolve_parser.add_argument("--from-agent")
 
     role_parser = sub.add_parser("define-role")
-    role_parser.add_argument("--store", required=True)
+    role_parser.add_argument("--store")
     role_parser.add_argument("--agent-id", required=True)
     role_parser.add_argument("--name", required=True)
     role_parser.add_argument("--capabilities", required=True)
 
     grant_parser = sub.add_parser("grant-role")
     grant_parser.add_argument("--role", required=True)
-    _add_subject_args(grant_parser, store=True)
+    _add_subject_args(grant_parser)
 
     check_parser = sub.add_parser("check")
     check_parser.add_argument("--action", required=True)
-    _add_subject_args(check_parser, store=True)
+    _add_subject_args(check_parser)
 
     memory_parser = sub.add_parser("remember")
+    memory_parser.add_argument("--store")
     memory_parser.add_argument("--agent-id", required=True)
     memory_parser.add_argument("--content", required=True)
     memory_parser.add_argument("--from-user")
@@ -267,9 +284,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif args.command == "define-role":
-            store = SqliteSocialAgentStore(args.store)
-            try:
-                names = [part.strip() for part in args.capabilities.split(",") if part.strip()]
+            names = [part.strip() for part in args.capabilities.split(",") if part.strip()]
+            with open_social_store(args.store) as store:
                 _print(
                     define_subject_role(
                         store,
@@ -278,20 +294,12 @@ def main(argv: list[str] | None = None) -> int:
                         capabilities=names,
                     )
                 )
-            finally:
-                store.close()
         elif args.command == "grant-role":
-            store = SqliteSocialAgentStore(args.store)
-            try:
+            with open_social_store(args.store) as store:
                 _print(grant_subject_role(store, role=args.role, **_subject_kwargs(args)))
-            finally:
-                store.close()
         elif args.command == "check":
-            store = SqliteSocialAgentStore(args.store)
-            try:
+            with open_social_store(args.store) as store:
                 _print(check_action(store, action=args.action, **_subject_kwargs(args)))
-            finally:
-                store.close()
         elif args.command == "remember":
             _print(
                 write_memory(
@@ -301,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
                     chat_id=args.chat_id,
                     from_agent=args.from_agent,
                     kind=args.kind,
+                    store_path=args.store,
                 )
             )
         elif args.command == "core":
