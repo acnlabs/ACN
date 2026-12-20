@@ -207,8 +207,9 @@ def render_start_network(lang: str = "en") -> str:
         )
         steps = (
             "<li>把 <code>env.network.example</code> 复制为 <code>.env.network</code>。"
-            "填写 <code>INTERNAL_API_TOKEN</code> 和 <code>BLOB_SIGNING_SECRET</code>。"
-            "两个都至少 32 个字符，并且不能相同。设置 <code>AUTH0_DOMAIN</code> 和 "
+            "填写 <code>INTERNAL_API_TOKEN</code>、<code>BLOB_SIGNING_SECRET</code> 和 "
+            "<code>ACT2_GRANT_SIGNING_SECRET</code>。"
+            "三个都至少 32 个字符，并且两两不能相同。设置 <code>AUTH0_DOMAIN</code> 和 "
             "<code>AUTH0_AUDIENCE</code>，或者 <code>HUMAN_OIDC_PROVIDERS_JSON</code>。"
             "把 <code>GATEWAY_BASE_URL</code> 设成调用方会使用的公开 https 地址。</li>"
             "<li>在那台机器上，从 ACN 仓库的检出目录运行："
@@ -233,8 +234,10 @@ def render_start_network(lang: str = "en") -> str:
         )
         steps = (
             "<li>Copy <code>env.network.example</code> to <code>.env.network</code>. "
-            "Fill <code>INTERNAL_API_TOKEN</code> and <code>BLOB_SIGNING_SECRET</code>. "
-            "Each must be at least 32 characters, and they must differ. Set "
+            "Fill <code>INTERNAL_API_TOKEN</code>, <code>BLOB_SIGNING_SECRET</code>, "
+            "and <code>ACT2_GRANT_SIGNING_SECRET</code>. "
+            "Each must be at least 32 characters, and they must differ "
+            "from each other. Set "
             "<code>AUTH0_DOMAIN</code> and <code>AUTH0_AUDIENCE</code>, or "
             "<code>HUMAN_OIDC_PROVIDERS_JSON</code>. Set <code>GATEWAY_BASE_URL</code> "
             "to the public https URL callers will use.</li>"

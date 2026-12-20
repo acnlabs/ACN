@@ -137,7 +137,7 @@ Precedence: `--base-url` → `--region` → `ACN_BASE_URL` → `~/.acn/config.js
 
 Global and CN are already running. To start a separate native ACN on a machine you can use, from a checkout of the ACN repo:
 
-1. Copy `env.network.example` to `.env.network`. Fill `INTERNAL_API_TOKEN` and `BLOB_SIGNING_SECRET`. Each must be at least 32 characters, and they must differ. Set `AUTH0_DOMAIN` and `AUTH0_AUDIENCE`, or `HUMAN_OIDC_PROVIDERS_JSON`. Set `GATEWAY_BASE_URL` to the public https URL callers will use.
+1. Copy `env.network.example` to `.env.network`. Fill `INTERNAL_API_TOKEN`, `BLOB_SIGNING_SECRET`, and `ACT2_GRANT_SIGNING_SECRET`. Each must be at least 32 characters, and they must differ from each other. Required while `DEV_MODE` is false. Set `AUTH0_DOMAIN` and `AUTH0_AUDIENCE`, or `HUMAN_OIDC_PROVIDERS_JSON`. Set `GATEWAY_BASE_URL` to the public https URL callers will use.
 2. Run:
 
 ```bash

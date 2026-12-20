@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 
 COPY pyproject.toml ./
 COPY network_registry ./network_registry
+COPY skills/acn/SKILL.md ./skills/acn/SKILL.md
 COPY entrypoint.sh /entrypoint.sh
 
 RUN python -m venv /app/.venv \

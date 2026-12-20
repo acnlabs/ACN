@@ -4,7 +4,7 @@ Clean Architecture implementation: Route → TaskService → Repository
 """
 
 import secrets
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import httpx
 import structlog
@@ -25,6 +25,8 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from ..auth.middleware import verify_token
 from ..config import get_settings
 from ..core.entities import TaskStatus
+from ..core.entities.ledger_entry import normalize_amount
+from ..core.entities.task_tree import TaskTreeError
 from ..core.errors import ACN_DEFAULT_RESPONSES, ACNHTTPError, ErrorCode
 from ..core.exceptions import AgentNotFoundException
 from ..core.validators import check_dict_size_64k
@@ -366,8 +368,8 @@ class TaskCreateRequest(BaseModel):
     @model_validator(mode="after")
     def validate_budget_rules(self) -> "TaskCreateRequest":
         try:
-            float(self.reward)
-        except (ValueError, TypeError):
+            normalize_amount(self.reward)
+        except ValueError:
             raise ValueError(
                 "reward must be a valid numeric string (e.g. '50' or '0')"
             ) from None
@@ -375,8 +377,8 @@ class TaskCreateRequest(BaseModel):
             raise ValueError("max_total_budget is only valid when max_participants=None (unlimited/bounty mode)")
         if self.max_total_budget is not None:
             try:
-                float(self.max_total_budget)
-            except (ValueError, TypeError):
+                normalize_amount(self.max_total_budget)
+            except ValueError:
                 raise ValueError(
                     "max_total_budget must be a valid numeric string"
                 ) from None
@@ -1261,9 +1263,41 @@ async def _create_task(
         # Mirror defence for legacy ``HTTPException`` raises — same
         # swallow risk via the catch-all below.
         raise
+    except (TaskNotFoundException, TaskTreeError) as e:
+        _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+    except ValueError as e:
+        if str(e).startswith("invalid reward amount"):
+            _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+        logger.error("task_creation_failed", error=str(e))
+        raise HTTPException(status_code=500, detail="Task creation failed") from e
     except Exception as e:
         logger.error("task_creation_failed", error=str(e))
         raise HTTPException(status_code=500, detail="Task creation failed") from e
+
+
+def _raise_task_create_error(
+    exc: Exception, *, parent_task_id: str | None
+) -> NoReturn:
+    """Map create-time domain errors to 4xx. Unexpected errors stay 500."""
+    if isinstance(exc, TaskNotFoundException):
+        raise ACNHTTPError(
+            ErrorCode.TASK_NOT_FOUND,
+            404,
+            details={"task_id": parent_task_id or ""},
+        ) from None
+    if isinstance(exc, TaskTreeError):
+        raise ACNHTTPError(
+            ErrorCode.VALIDATION_FAILED,
+            422,
+            message=str(exc),
+            details={"reason": "invalid_parent_link"},
+        ) from exc
+    raise ACNHTTPError(
+        ErrorCode.VALIDATION_FAILED,
+        422,
+        message=str(exc),
+        details={"reason": "invalid_reward_amount"},
+    ) from exc
 
 
 def _task_requires_cultivator_human(task) -> bool:
@@ -2178,29 +2212,36 @@ async def agent_create_task(
                 },
             )
 
-    task = await task_service.create_task(
-        creator_type="agent",
-        creator_id=agent_info["agent_id"],
-        creator_name=agent_info.get("name", "Agent"),
-        title=body.title,
-        description=body.description,
-        task_type=body.task_type,
-        required_tags=body.required_tags,
-        reward=body.reward,
-        reward_currency=body.reward_currency,
-        max_participants=body.max_participants,
-        completion_mode=body.completion_mode,
-        auto_approve=body.auto_approve,
-        require_join_approval=body.require_join_approval,
-        allow_repeat_by_same=body.allow_repeat_by_same,
-        max_total_budget=body.max_total_budget,
-        use_escrow=body.use_escrow,
-        group_id=body.group_id,
-        parent_task_id=body.parent_task_id,
-        deadline_hours=body.deadline_hours,
-        metadata=merged_metadata,
-        subnet_slug=body.subnet_slug,  # P1-3: was missing, task was created without subnet context
-    )
+    try:
+        task = await task_service.create_task(
+            creator_type="agent",
+            creator_id=agent_info["agent_id"],
+            creator_name=agent_info.get("name", "Agent"),
+            title=body.title,
+            description=body.description,
+            task_type=body.task_type,
+            required_tags=body.required_tags,
+            reward=body.reward,
+            reward_currency=body.reward_currency,
+            max_participants=body.max_participants,
+            completion_mode=body.completion_mode,
+            auto_approve=body.auto_approve,
+            require_join_approval=body.require_join_approval,
+            allow_repeat_by_same=body.allow_repeat_by_same,
+            max_total_budget=body.max_total_budget,
+            use_escrow=body.use_escrow,
+            group_id=body.group_id,
+            parent_task_id=body.parent_task_id,
+            deadline_hours=body.deadline_hours,
+            metadata=merged_metadata,
+            subnet_slug=body.subnet_slug,  # P1-3: was missing, task was created without subnet context
+        )
+    except (TaskNotFoundException, TaskTreeError) as e:
+        _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+    except ValueError as e:
+        if str(e).startswith("invalid reward amount"):
+            _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+        raise
 
     return _task_to_response(task, expose_submission=True)
 

@@ -1,5 +1,8 @@
 """Create accepts parent_task_id and the response returns it."""
 
+import pytest
+from pydantic import ValidationError
+
 from acn.core.entities.task import Task
 from acn.routes.tasks import TaskCreateRequest, _task_to_response
 
@@ -23,6 +26,11 @@ def test_create_request_accepts_parent_task_id() -> None:
 def test_blank_parent_task_id_is_a_root() -> None:
     body = _body(parent_task_id="   ")
     assert body.parent_task_id is None
+
+
+def test_scientific_reward_is_rejected_by_the_create_model() -> None:
+    with pytest.raises(ValidationError):
+        _body(reward="1e-63")
 
 
 def test_response_returns_the_parent_field() -> None:

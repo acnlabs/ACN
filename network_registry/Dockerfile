@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 
 COPY pyproject.toml uv.lock ./
 COPY network_registry ./network_registry
+COPY skills/acn/SKILL.md ./skills/acn/SKILL.md
 
 RUN uv sync --frozen --no-dev
 

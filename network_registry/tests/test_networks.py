@@ -501,6 +501,8 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
         page = client.get("/")
         start = client.get("/start")
         listed = client.get("/networks").json()["networks"]
+        skill = client.get("/skill.md")
+        api = client.get("/networks")
     body = page.text
     assert page.status_code == 200
     assert 'lang="zh-Hans"' in body
@@ -522,6 +524,9 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert ">代码</a>" in body
     assert 'href="http://testserver/skill.md"' in body
     assert ">Skill</a>" in body
+    assert skill.status_code == 200
+    assert "acn join" in skill.text
+    assert api.status_code == 200
     assert 'href="http://testserver/networks"' in body
     assert ">API</a>" in body
     assert "Copy join prompt" not in body
@@ -536,6 +541,9 @@ def test_chinese_page_keeps_names_commands_and_urls(tmp_path, monkeypatch) -> No
     assert "<title>创建网络 · ACN List</title>" in start.text
     assert "创建网络" in start.text
     assert "docker compose --env-file .env.network -p acn-one" in start.text
+    assert "ACT2_GRANT_SIGNING_SECRET" in start.text
+    assert "BLOB_SIGNING_SECRET" in start.text
+    assert "INTERNAL_API_TOKEN" in start.text
     assert "REGISTRY_KEY" not in start.text
     assert listed[0]["name"] == "ACN Global"
 
@@ -584,12 +592,14 @@ def test_start_steps_are_the_same_for_people_and_agents(client: TestClient) -> N
     assert "text/html" in page.headers["content-type"]
     assert "<title>Start another network · ACN List</title>" in page.text
     assert command in page.text
+    assert "ACT2_GRANT_SIGNING_SECRET" in page.text
     assert "REGISTRY_KEY" not in page.text
     assert "<form" not in page.text
     home = client.get("/")
     assert 'href="/start"' in home.text
     skill = (REPO / "skills" / "acn" / "SKILL.md").read_text()
     assert command in skill
+    assert "ACT2_GRANT_SIGNING_SECRET" in skill
     assert "REGISTRY_KEY" not in skill
     assert 'version: "1.0.22"' in skill
     assert "https://acnlist.acnlabs.dev/networks/acn-cn" in skill
