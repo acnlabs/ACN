@@ -139,9 +139,15 @@ class UcpProtocol:
         """Record discovery on the PaymentTask. Discovery is not payment."""
         del claimed_success
         discovery = self.parse_offer(discovery_payload)
+        current = await self._require_task(payment_task_id)
+        # Discovery writes catalog metadata only. A confirmed payment
+        # must not be downgraded back to pending.
+        status = current.status
+        if status is PaymentTaskStatus.CREATED:
+            status = PaymentTaskStatus.PAYMENT_PENDING
         task = await self._attach_event(
-            await self._require_task(payment_task_id),
-            status=PaymentTaskStatus.PAYMENT_PENDING,
+            current,
+            status=status,
             discovery=discovery,
             checkout=None,
             after_sales=None,
@@ -198,6 +204,7 @@ class UcpProtocol:
                 amount=checkout.amount,
                 currency=checkout.currency,
                 channel="google_pay",
+                order_id=checkout.checkout_id,
             )
         except OrderBindingRejected as exc:
             return await self._fail_without_success(
@@ -795,6 +802,7 @@ class UcpProtocol:
                 amount=task.amount,
                 currency=after_sales.currency,
                 channel="google_pay",
+                order_id=after_sales.checkout_id,
             )
         except OrderBindingRejected as exc:
             raise UcpRejected(str(exc)) from exc

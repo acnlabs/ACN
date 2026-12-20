@@ -47,19 +47,26 @@ def test_column_is_the_parent_link() -> None:
     assert task.parent_task_id == "root"
 
 
-def test_empty_column_ignores_leftover_metadata_parent() -> None:
+def test_empty_column_backfills_leftover_metadata_parent() -> None:
     task = _repo()._model_to_task(
         _row(
             parent_task_id=None,
             task_metadata={"parent_task_id": "root", "extra_metadata": {"note": "x"}},
         )
     )
-    assert task.parent_task_id is None
-    assert task.metadata == {"note": "x"}
+    assert task.parent_task_id == "root"
+    assert task.metadata["note"] == "x"
+    nested = _repo()._model_to_task(
+        _row(
+            parent_task_id=None,
+            task_metadata={"extra_metadata": {"parent_task_id": "root", "note": "x"}},
+        )
+    )
+    assert nested.parent_task_id == "root"
     blank = _repo()._model_to_task(
         _row(parent_task_id="", task_metadata={"parent_task_id": "root"})
     )
-    assert blank.parent_task_id is None
+    assert blank.parent_task_id == "root"
 
 
 def test_column_wins_over_legacy_metadata() -> None:
@@ -67,6 +74,22 @@ def test_column_wins_over_legacy_metadata() -> None:
         _row(parent_task_id="root", task_metadata={"parent_task_id": "old"})
     )
     assert task.parent_task_id == "root"
+
+
+def test_save_preserves_nested_parent_until_column_is_set() -> None:
+    task = Task(
+        task_id="child",
+        creator_type="human",
+        creator_id="owner",
+        creator_name="Owner",
+        title="Child",
+        description="A child task",
+        parent_task_id=None,
+        metadata={"parent_task_id": "root", "note": "x"},
+    )
+    row = _repo()._task_to_model(task)
+    assert row.parent_task_id is None
+    assert row.task_metadata["extra_metadata"]["parent_task_id"] == "root"
 
 
 def test_save_writes_the_column_and_leaves_metadata() -> None:
@@ -105,7 +128,7 @@ def test_redis_hash_field_wins() -> None:
     assert task.metadata == {"note": "x"}
 
 
-def test_missing_hash_field_ignores_leftover_metadata_parent() -> None:
+def test_missing_hash_field_backfills_leftover_metadata_parent() -> None:
     repo = RedisTaskRepository.__new__(RedisTaskRepository)
     task = repo._dict_to_task(
         {
@@ -119,7 +142,7 @@ def test_missing_hash_field_ignores_leftover_metadata_parent() -> None:
             "metadata": '{"parent_task_id": "root", "note": "x"}',
         }
     )
-    assert task.parent_task_id is None
+    assert task.parent_task_id == "root"
     assert task.metadata == {"note": "x"}
 
 
@@ -345,6 +368,89 @@ def test_migration_copies_parent_out_of_metadata() -> None:
         empty = rows["empty-meta"]
         assert empty.parent_task_id is None
         assert _meta(empty.metadata) == {}
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
+def _nested_migration():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "alembic"
+        / "versions"
+        / "c4d5e6f7a8b9_backfill_nested_parent_task_id.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_c4d5e6f7a8b9", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_nested_migration_copies_extra_metadata_parent() -> None:
+    engine = _postgres_engine()
+    schema = "acn_mig_c4d5e6f7a8b9"
+    migration = _nested_migration()
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            conn.execute(text(f'SET search_path TO "{schema}"'))
+            conn.execute(
+                text(
+                    "CREATE TABLE tasks ("
+                    "task_id text PRIMARY KEY, "
+                    "parent_task_id text, "
+                    "metadata jsonb)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO tasks (task_id, parent_task_id, metadata) VALUES "
+                    "(:task_id, :parent_task_id, CAST(:metadata AS jsonb))"
+                ),
+                [
+                    {
+                        "task_id": "nested-parent",
+                        "parent_task_id": None,
+                        "metadata": json.dumps(
+                            {
+                                "extra_metadata": {
+                                    "parent_task_id": "root",
+                                    "note": "x",
+                                }
+                            }
+                        ),
+                    },
+                    {
+                        "task_id": "already-set",
+                        "parent_task_id": "kept",
+                        "metadata": json.dumps(
+                            {"extra_metadata": {"parent_task_id": "ignored"}}
+                        ),
+                    },
+                ],
+            )
+            context = MigrationContext.configure(conn)
+            with Operations.context(context):
+                migration.upgrade()
+            rows = {
+                row.task_id: row
+                for row in conn.execute(
+                    text("SELECT task_id, parent_task_id, metadata FROM tasks")
+                )
+            }
+        copied = rows["nested-parent"]
+        assert copied.parent_task_id == "root"
+        copied_meta = _meta(copied.metadata)
+        assert copied_meta is not None
+        assert copied_meta["extra_metadata"] == {"note": "x"}
+        kept = rows["already-set"]
+        assert kept.parent_task_id == "kept"
+        kept_meta = _meta(kept.metadata)
+        assert kept_meta is not None
+        assert "parent_task_id" not in kept_meta.get("extra_metadata", {})
     finally:
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

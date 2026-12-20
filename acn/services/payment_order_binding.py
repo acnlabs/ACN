@@ -24,6 +24,29 @@ def amounts_match(left: str, right: str) -> bool:
         return False
 
 
+def _blank(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def stored_order_identity(task: PaymentTask) -> str | None:
+    """Return the server-side order id already bound to this payment task."""
+    metadata = task.task_metadata if isinstance(task.task_metadata, dict) else {}
+    for key in (
+        "checkout_session_id",
+        "checkout_id",
+        "order_id",
+        "challenge_id",
+        "delegation_id",
+    ):
+        found = _blank(metadata.get(key))
+        if found:
+            return found
+    return None
+
+
 def bind_to_payment_task(
     task: PaymentTask,
     *,
@@ -32,6 +55,10 @@ def bind_to_payment_task(
     channel: str | None = None,
     buyer: str | None = None,
     seller: str | None = None,
+    network: str | None = None,
+    recipient: str | None = None,
+    order_id: str | None = None,
+    enforce_order: bool = True,
 ) -> None:
     """Reject a mismatch against the stored payment task."""
     if not amounts_match(amount, task.amount):
@@ -44,6 +71,25 @@ def bind_to_payment_task(
         raise OrderBindingRejected("buyer_mismatch")
     if seller is not None and seller.strip() and seller.strip() != task.seller_agent:
         raise OrderBindingRejected("seller_mismatch")
+    stored_network = None
+    if task.network is not None:
+        stored_network = str(task.network.value).strip().lower()
+    offered_network = _blank(network)
+    if stored_network:
+        if not offered_network or offered_network.lower() != stored_network:
+            raise OrderBindingRejected("network_mismatch")
+    stored_recipient = _blank(task.recipient_wallet)
+    offered_recipient = _blank(recipient)
+    if stored_recipient:
+        if not offered_recipient or offered_recipient != stored_recipient:
+            raise OrderBindingRejected("recipient_mismatch")
+    stored_order = stored_order_identity(task)
+    offered_order = _blank(order_id)
+    if stored_order and enforce_order:
+        if not offered_order or offered_order != stored_order:
+            raise OrderBindingRejected("order_mismatch")
+    elif stored_order and offered_order and offered_order != stored_order:
+        raise OrderBindingRejected("order_mismatch")
     if channel is not None and task.payment_method is not None:
         method = str(task.payment_method.value).strip().lower()
         offered_channel = channel.strip().lower()
@@ -73,9 +119,21 @@ def bind_authority_receipt(
     amount: str,
     currency: str,
     channel: str | None = None,
+    network: str | None = None,
+    recipient: str | None = None,
+    order_id: str | None = None,
 ) -> None:
     """Reject an authority receipt that does not match the stored task."""
-    bind_to_payment_task(task, amount=amount, currency=currency, channel=channel)
+    bind_to_payment_task(
+        task,
+        amount=amount,
+        currency=currency,
+        channel=channel,
+        network=network,
+        recipient=recipient,
+        order_id=order_id,
+        enforce_order=False,
+    )
 
 
 def remaining_refundable_amount(*, original_amount: str, already_refunded: str) -> str:
@@ -110,6 +168,7 @@ def bind_refund_to_original_payment(
         amount=task.amount,
         currency=currency,
         channel=channel,
+        enforce_order=False,
     )
     try:
         offered = Decimal(normalize_amount(refund_amount))

@@ -32,7 +32,8 @@ from ..core.exceptions import AgentNotFoundException
 from ..core.validators import check_dict_size_64k
 from ..services import TaskNotFoundException, TaskService, TaskStatusConflict
 from ..services.board_access_client import check_private_board_access
-from ..services.task_service import EscrowClearFailed
+from ..services.task_parent import ParentTaskConflict, resolve_parent_task_id
+from ..services.task_service import EscrowClearFailed, EscrowSubmitFailed
 from .dependencies import (  # type: ignore[import-untyped]
     AgentApiKeyDep,
     InternalTokenDep,
@@ -1197,18 +1198,6 @@ async def _create_task(
                     },
                 )
 
-    if body.parent_task_id:
-        try:
-            parent = await task_service.get_task(body.parent_task_id)
-        except TaskNotFoundException:
-            raise ACNHTTPError(
-                ErrorCode.TASK_NOT_FOUND,
-                404,
-                details={"task_id": body.parent_task_id},
-            ) from None
-        if auth_type not in ("internal", "dev"):
-            await _assert_task_scope_access(task_service, parent, token_owner)
-
     # Merge ui_spec into metadata so it's stored and returned transparently
     merged_metadata = dict(body.metadata)
     if body.ui_spec is not None:
@@ -1216,6 +1205,28 @@ async def _create_task(
 
     if private_board_id:
         merged_metadata["board_id"] = private_board_id
+
+    try:
+        parent_task_id = resolve_parent_task_id(body.parent_task_id, merged_metadata)
+    except ParentTaskConflict:
+        raise ACNHTTPError(
+            ErrorCode.VALIDATION_FAILED,
+            422,
+            message="parent_task_id_conflict",
+            details={"reason": "parent_task_id_conflict"},
+        ) from None
+
+    if parent_task_id:
+        try:
+            parent = await task_service.get_task(parent_task_id)
+        except TaskNotFoundException:
+            raise ACNHTTPError(
+                ErrorCode.TASK_NOT_FOUND,
+                404,
+                details={"task_id": parent_task_id},
+            ) from None
+        if auth_type not in ("internal", "dev"):
+            await _assert_task_scope_access(task_service, parent, token_owner)
 
     try:
         task = await task_service.create_task(
@@ -1236,7 +1247,7 @@ async def _create_task(
             max_total_budget=body.max_total_budget,
             use_escrow=body.use_escrow,
             group_id=body.group_id,
-            parent_task_id=body.parent_task_id,
+            parent_task_id=parent_task_id,
             deadline_hours=body.deadline_hours,
             metadata=merged_metadata,
             subnet_slug=body.subnet_slug,
@@ -1264,10 +1275,10 @@ async def _create_task(
         # swallow risk via the catch-all below.
         raise
     except (TaskNotFoundException, TaskTreeError) as e:
-        _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+        _raise_task_create_error(e, parent_task_id=parent_task_id)
     except ValueError as e:
-        if str(e).startswith("invalid reward amount"):
-            _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+        if str(e).startswith("invalid reward amount") or str(e) == "parent_task_id_conflict":
+            _raise_task_create_error(e, parent_task_id=parent_task_id)
         logger.error("task_creation_failed", error=str(e))
         raise HTTPException(status_code=500, detail="Task creation failed") from e
     except Exception as e:
@@ -1291,6 +1302,13 @@ def _raise_task_create_error(
             422,
             message=str(exc),
             details={"reason": "invalid_parent_link"},
+        ) from exc
+    if str(exc) == "parent_task_id_conflict":
+        raise ACNHTTPError(
+            ErrorCode.VALIDATION_FAILED,
+            422,
+            message=str(exc),
+            details={"reason": "parent_task_id_conflict"},
         ) from exc
     raise ACNHTTPError(
         ErrorCode.VALIDATION_FAILED,
@@ -1476,6 +1494,20 @@ async def submit_task(
             ErrorCode.OWNERSHIP_MISMATCH,
             403,
             details={"task_id": task_id, "reason": "permission_denied"},
+        ) from e
+    except TaskStatusConflict as e:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(e),
+            details={"reason": "task_status_conflict"},
+        ) from e
+    except EscrowSubmitFailed as e:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(e),
+            details={"reason": "escrow_submit_failed"},
         ) from e
     except ValueError as e:
         raise ACNHTTPError(
@@ -2196,6 +2228,16 @@ async def agent_create_task(
     if body.ui_spec is not None:
         merged_metadata["ui_spec"] = body.ui_spec
 
+    try:
+        parent_task_id = resolve_parent_task_id(body.parent_task_id, merged_metadata)
+    except ParentTaskConflict:
+        raise ACNHTTPError(
+            ErrorCode.VALIDATION_FAILED,
+            422,
+            message="parent_task_id_conflict",
+            details={"reason": "parent_task_id_conflict"},
+        ) from None
+
     # Subnet membership gate for agent/create (same as POST /tasks).
     if body.subnet_slug:
         is_creator_member = await task_service.is_subnet_member(
@@ -2231,16 +2273,16 @@ async def agent_create_task(
             max_total_budget=body.max_total_budget,
             use_escrow=body.use_escrow,
             group_id=body.group_id,
-            parent_task_id=body.parent_task_id,
+            parent_task_id=parent_task_id,
             deadline_hours=body.deadline_hours,
             metadata=merged_metadata,
             subnet_slug=body.subnet_slug,  # P1-3: was missing, task was created without subnet context
         )
     except (TaskNotFoundException, TaskTreeError) as e:
-        _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+        _raise_task_create_error(e, parent_task_id=parent_task_id)
     except ValueError as e:
-        if str(e).startswith("invalid reward amount"):
-            _raise_task_create_error(e, parent_task_id=body.parent_task_id)
+        if str(e).startswith("invalid reward amount") or str(e) == "parent_task_id_conflict":
+            _raise_task_create_error(e, parent_task_id=parent_task_id)
         raise
 
     return _task_to_response(task, expose_submission=True)

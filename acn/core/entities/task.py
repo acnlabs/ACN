@@ -413,6 +413,7 @@ class Task:
         meta.pop("approved_exit", None)
         meta.pop("seat_release_offer", None)
         meta.pop("seat_release_offers", None)
+        meta.pop("seat_exit_assignment_id", None)
         meta["assignment_id"] = str(uuid4())
         self.metadata = meta
 
@@ -527,6 +528,12 @@ class Task:
         raw = meta.get("assignment_id")
         return raw if isinstance(raw, str) and raw else None
 
+    def seat_exit_assignment_id(self) -> str | None:
+        """Assignment currently occupied as exiting. None when no exit is held."""
+        meta = self.metadata if isinstance(self.metadata, dict) else {}
+        raw = meta.get("seat_exit_assignment_id")
+        return raw if isinstance(raw, str) and raw else None
+
     def assignment_is_approved_exit(self, assignment_id: str | None) -> bool:
         """True only when this retired assignment left with approval.
 
@@ -572,6 +579,7 @@ class Task:
             current = str(uuid4())
         meta.pop("assignment_id", None)
         meta.pop("approved_exit", None)
+        meta.pop("seat_exit_assignment_id", None)
         self.metadata = meta
         return current
 

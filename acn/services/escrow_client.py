@@ -154,6 +154,7 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         escrow_id: str,
         *,
         participation_id: str | None = None,
+        assignment_id: str | None = None,
     ) -> EscrowDetailResult:
         """Clear the assignee on the existing backend escrow row.
 
@@ -161,11 +162,15 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         seat has no submission, returns it to ``locked`` so a later accept
         can call ``set_assignee``. This does not lock a second row, release,
         or refund. A non-200 or a transport error fails closed.
+        ``assignment_id`` is sent so a retry of the same ACN seat can be
+        recognized; Backend may ignore unknown fields.
         """
         try:
             body: dict[str, str] = {}
             if participation_id:
                 body["participation_id"] = participation_id
+            if assignment_id:
+                body["assignment_id"] = assignment_id
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
                 response = await client.post(
                     f"{self.backend_url}/api/labs/escrow/v2/{escrow_id}/clear-assignee",

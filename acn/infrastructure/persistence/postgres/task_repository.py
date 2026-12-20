@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ....core.entities import Participation, Task, TaskStatus
 from ....core.entities.task import ParticipationStatus, dispatch_key_reference
 from ....core.interfaces import ITaskRepository
+from ....services.task_parent import backfill_parent_task_id
 from .models import ParticipationModel, TaskModel
 
 logger = structlog.get_logger()
@@ -156,7 +157,17 @@ class PostgresTaskRepository(ITaskRepository):
         max_participants = row.max_completions
         if max_participants is None and not row.is_multi_participant:
             max_participants = 1  # legacy single-participant tasks
-        bag = _stored_bag(meta.get("extra_metadata"))
+        raw_extra = meta.get("extra_metadata")
+        extra_dict = raw_extra if isinstance(raw_extra, dict) else {}
+        bag = _stored_bag(extra_dict)
+        parent_task_id = backfill_parent_task_id(
+            row.parent_task_id,
+            meta,
+            extra_dict,
+        )
+        if not row.parent_task_id and parent_task_id:
+            bag = dict(bag)
+            bag["parent_task_id"] = parent_task_id
         return Task(
             task_id=row.task_id,
             status=TaskStatus(row.status),
@@ -189,7 +200,7 @@ class PostgresTaskRepository(ITaskRepository):
             allow_repeat_by_same=_flag(row.allow_repeat_by_same),
             use_escrow=use_escrow,
             group_id=row.group_id or None,
-            parent_task_id=row.parent_task_id or None,
+            parent_task_id=parent_task_id,
             dispatch_address=row.dispatch_address or None,
             dispatch_key=row.dispatch_key or None,
             completed_count=row.completed_count,
@@ -214,6 +225,15 @@ class PostgresTaskRepository(ITaskRepository):
             "use_escrow": task.use_escrow,
             "extra_metadata": _stored_bag(task.metadata),
         }
+        extra_bag = extra_meta["extra_metadata"]
+        if not task.parent_task_id:
+            nested = None
+            if isinstance(task.metadata, dict):
+                nested = task.metadata.get("parent_task_id")
+            if isinstance(nested, str) and nested.strip():
+                extra_bag = dict(extra_bag)
+                extra_bag["parent_task_id"] = nested.strip()
+                extra_meta["extra_metadata"] = extra_bag
         if task.max_total_budget is not None:
             extra_meta["max_total_budget"] = task.max_total_budget
         # DB mode column: keep writing for legacy index; "assigned" if require_join_approval
@@ -381,6 +401,12 @@ class PostgresTaskRepository(ITaskRepository):
                     TaskModel.task_metadata["extra_metadata"]["assignment_id"].astext
                     == expected_assignment_id
                 )
+            if task.status == TaskStatus.SUBMITTED:
+                stmt = stmt.where(TaskModel.submitted_at.is_(None)).where(
+                    TaskModel.task_metadata["extra_metadata"][
+                        "seat_exit_assignment_id"
+                    ].astext.is_(None)
+                )
             result = await sess.execute(
                 stmt.values(
                     mode=model.mode,
@@ -455,6 +481,40 @@ class PostgresTaskRepository(ITaskRepository):
             row.task_metadata = meta
             return True
 
+    async def occupy_seat_exit(
+        self,
+        task_id: str,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+        require_offer: bool = True,
+    ) -> bool:
+        async with self._session_scope(None) as sess:
+            row = await sess.get(TaskModel, task_id, with_for_update=True)
+            if row is None:
+                return False
+            if row.status != TaskStatus.IN_PROGRESS.value or row.submitted_at is not None:
+                return False
+            meta = dict(row.task_metadata or {})
+            bag = dict(meta.get("extra_metadata") or {})
+            if bag.get("assignment_id") != expected_assignment_id:
+                return False
+            if require_offer:
+                offer = bag.get("seat_release_offer")
+                if not isinstance(offer, dict):
+                    return False
+                if offer.get("applicant_id") != applicant_id:
+                    return False
+                if offer.get("assignment_id") != expected_assignment_id:
+                    return False
+            held = bag.get("seat_exit_assignment_id")
+            if isinstance(held, str) and held and held != expected_assignment_id:
+                return False
+            bag["seat_exit_assignment_id"] = expected_assignment_id
+            meta["extra_metadata"] = bag
+            row.task_metadata = meta
+            return True
+
     async def consume_offer_and_reopen_seat(
         self,
         task_id: str,
@@ -484,6 +544,7 @@ class PostgresTaskRepository(ITaskRepository):
             bag.pop("assignment_id", None)
             bag.pop("seat_release_offer", None)
             bag.pop("approved_exit", None)
+            bag.pop("seat_exit_assignment_id", None)
             exits_raw = bag.get("approved_exits")
             exits = dict(exits_raw) if isinstance(exits_raw, dict) else {}
             exits[expected_assignment_id] = True

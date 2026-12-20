@@ -240,7 +240,11 @@ class MachinePaymentsProtocol:
         task = await self._require_task(payment_task_id)
         try:
             bind_to_payment_task(
-                task, amount=amount, currency=currency, channel="stripe"
+                task,
+                amount=amount,
+                currency=currency,
+                channel="stripe",
+                order_id=challenge.challenge_id,
             )
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
@@ -307,10 +311,17 @@ class MachinePaymentsProtocol:
         if not tx_hash:
             raise MachinePaymentRejected("missing_stablecoin_proof")
         amount, asset, recipient = _tempo_transfer(challenge.request)
+        network = _tempo_network(challenge.request)
         task = await self._require_task(payment_task_id)
         try:
             bind_to_payment_task(
-                task, amount=amount, currency=asset, channel="on_chain"
+                task,
+                amount=amount,
+                currency=asset,
+                channel="on_chain",
+                network=network,
+                recipient=recipient,
+                order_id=challenge.challenge_id,
             )
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
@@ -324,6 +335,8 @@ class MachinePaymentsProtocol:
                 amount=node_receipt.amount,
                 currency=node_receipt.asset,
                 channel="on_chain",
+                network=node_receipt.network,
+                recipient=node_receipt.recipient,
             )
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
@@ -542,6 +555,16 @@ def _tempo_transfer(request: Mapping[str, Any]) -> tuple[str, str, str]:
     if not recipient:
         raise MachinePaymentRejected("missing_recipient")
     return _ledger_amount(request, require_decimals=False), asset, recipient
+
+
+def _tempo_network(request: Mapping[str, Any]) -> str | None:
+    raw = request.get("network") or request.get("networkId")
+    if raw is None:
+        details = request.get("methodDetails")
+        if isinstance(details, Mapping):
+            raw = details.get("network") or details.get("networkId")
+    text = str(raw or "").strip()
+    return text or None
 
 
 def _ledger_amount(request: Mapping[str, Any], *, require_decimals: bool) -> str:

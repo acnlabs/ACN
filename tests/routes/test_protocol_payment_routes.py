@@ -30,7 +30,11 @@ from acn.services.google_pay_receipt import (
     GooglePayReceipt,
 )
 from acn.services.ledger_service import LedgerService
-from acn.services.stripe_receipt import FakeStripeAuthority, StripeReceipt
+from acn.services.stripe_receipt import (
+    FakeStripeAuthority,
+    StripeReceipt,
+    UnavailableStripeAuthority,
+)
 from tests.services._ledger_fakes import InMemoryLedgerRepository
 
 _ACP_TOKEN = "spt_acp_test_token"
@@ -630,6 +634,38 @@ def test_protocol_catalog_is_readable(client: TestClient) -> None:
     assert ucp.json()["human_in_the_loop"] is True
     mpp = client.get("/api/v1/protocols/mpp", headers=_AUTH)
     assert "Merchant Payment Processor" in mpp.json()["ap2_role_distinction"]
+
+
+@pytest.mark.asyncio
+async def test_acp_unavailable_stripe_returns_clear_error_and_keeps_status(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = UnavailableStripeAuthority()
+    ledger = LedgerService(InMemoryLedgerRepository(), stripe_authority=stripe)
+    protocol = AcpProtocol(
+        ledger=ledger, payment_tasks=manager, stripe_authority=stripe
+    )
+    _wire_auth()
+    _wire_runtime(monkeypatch, manager)
+    app.state.acp_protocol = protocol
+    response = client.post(
+        "/api/v1/protocols/acp/settle",
+        headers=_AUTH,
+        json={
+            "checkout_payload": _acp_checkout(status="ready_for_payment"),
+            "payment_task_id": task.task_id,
+            "idempotency_key": "acp-route-unavailable",
+            "human_confirmed": True,
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["details"]["reason"] == "stripe_authority_unavailable"
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.CREATED
 
 
 def test_running_app_does_not_wire_fake_payment_authorities() -> None:
