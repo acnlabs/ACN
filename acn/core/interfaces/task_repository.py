@@ -15,16 +15,18 @@ class ITaskRepository(ABC):
 
     Infrastructure layer provides concrete implementation (e.g., Redis).
 
-    Some write methods accept an optional ``session`` keyword (typed as
-    ``Any`` to avoid leaking SQLAlchemy into the core layer). It is the
-    transactional-outbox seam used by ``task_service.complete_task`` to
-    keep a CAS save and a settlement-outbox INSERT in the same ACID
-    transaction (saga v0.1). Behaviour by impl:
+    Some write methods, and ``find_by_board``, accept an optional
+    ``session`` keyword (typed as ``Any`` to avoid leaking SQLAlchemy
+    into the core layer). It is the transactional-outbox seam used by
+    ``task_service.complete_task`` to keep a CAS save and a
+    settlement-outbox INSERT in the same ACID transaction (saga v0.1).
+    Board reads use the same seam so a write and a subsequent board
+    query can share one connection. Behaviour by impl:
 
     * ``PostgresTaskRepository``: when ``session`` is passed, runs the
       query on that session and does NOT commit / open a new session.
-      When ``None``, opens its own session + commits, matching the
-      original behaviour.
+      When ``None``, writes open their own session + commit; board
+      reads open their own session and do not commit.
     * ``RedisTaskRepository``: ignores ``session`` entirely (Redis
       transactions and SQL sessions are different abstractions; the
       saga path in v0.1 only runs against PostgreSQL).
@@ -182,9 +184,19 @@ class ITaskRepository(ABC):
 
     @abstractmethod
     async def find_by_board(
-        self, board_id: str, limit: int = 100, *, offset: int = 0, status: TaskStatus | None = None
+        self,
+        board_id: str,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        status: TaskStatus | None = None,
+        session: Any | None = None,
     ) -> list[Task]:
-        """Find tasks by TaskBoard id (metadata hint; ACN candidate set only — SoT is backend board_tasks)"""
+        """Find tasks by TaskBoard id (metadata hint; ACN candidate set only — SoT is backend board_tasks)
+
+        ``session`` is optional — see class docstring. When supplied, the
+        read shares the caller's transaction.
+        """
         pass
 
     @abstractmethod

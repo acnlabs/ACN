@@ -133,6 +133,20 @@ class PostgresTaskRepository(ITaskRepository):
             yield own_session
             await own_session.commit()
 
+    @asynccontextmanager
+    async def _read_session_scope(self, session: Any | None):
+        """Yield the caller session, or a short-lived read session.
+
+        Reads never commit. When ``session`` is supplied, the query runs
+        on that connection so it can see writes from the same transaction
+        and does not open a nested transaction or a second connection.
+        """
+        if session is not None:
+            yield session
+            return
+        async with self._session_factory() as own_session:
+            yield own_session
+
     # ---- Task mapping -------------------------------------------------------
 
     def _model_to_task(self, row: TaskModel, active_count: int = 0) -> Task:
@@ -628,15 +642,32 @@ class PostgresTaskRepository(ITaskRepository):
         return await self._rows_to_tasks(rows)
 
     async def find_by_board(
-        self, board_id: str, limit: int = 100, *, offset: int = 0, status: TaskStatus | None = None
+        self,
+        board_id: str,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        status: TaskStatus | None = None,
+        session: Any | None = None,
     ) -> list[Task]:
-        """Filter by TaskBoard metadata hint (ACN 候选集；SoT 由 backend board_tasks 表保证)。"""
-        stmt = select(TaskModel).where(TaskModel.task_metadata["board_id"].astext == board_id)
+        """Filter by TaskBoard metadata hint (ACN 候选集；SoT 由 backend board_tasks 表保证)。
+
+        ``board_id`` lives at ``task_metadata.extra_metadata.board_id``,
+        matching ``_task_to_model``. When ``session`` is passed, the query
+        runs on that session so a write in the same transaction is visible.
+        """
+        stmt = select(TaskModel).where(
+            TaskModel.task_metadata["extra_metadata"]["board_id"].astext == board_id
+        )
         if status is not None:
             stmt = stmt.where(TaskModel.status == status.value)
-        stmt = stmt.order_by(TaskModel.created_at.desc(), TaskModel.task_id.desc()).offset(offset).limit(limit)
-        async with self._session_factory() as session:
-            result = await session.execute(stmt)
+        stmt = (
+            stmt.order_by(TaskModel.created_at.desc(), TaskModel.task_id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        async with self._read_session_scope(session) as sess:
+            result = await sess.execute(stmt)
             rows = result.scalars().all()
         return await self._rows_to_tasks(rows)
 
