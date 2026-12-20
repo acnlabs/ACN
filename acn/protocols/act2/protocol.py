@@ -41,6 +41,13 @@ from acn.services.alipay_receipt import (
     channel_receipt_from_alipay,
 )
 from acn.services.ledger_service import LedgerService
+from acn.services.payment_charge_guard import (
+    PaymentAlreadyCharged,
+    PaymentChargeOccupied,
+    occupy_payment_charge,
+    refuse_if_already_paid,
+    release_payment_charge,
+)
 from acn.services.payment_order_binding import (
     OrderBindingRejected,
     bind_authority_receipt,
@@ -163,6 +170,11 @@ class Act2Protocol:
         ):
             if stored.payment_task_id and stored.payment_task_id != payment_task_id:
                 raise Act2Rejected("idempotency_key_conflict")
+            task = await self._finalize_terminal_retry(
+                grant=grant,
+                stored=stored,
+                payment_task_id=payment_task_id,
+            )
             return Act2Settlement(
                 verdict=(
                     "accepted"
@@ -181,11 +193,19 @@ class Act2Protocol:
                 ),
             )
         try:
+            await refuse_if_already_paid(
+                self._ledger, task, idempotency_key=key
+            )
+        except PaymentAlreadyCharged as exc:
+            raise Act2Rejected(str(exc)) from exc
+        try:
             bind_to_payment_task(
                 task,
                 amount=amount,
                 currency=currency,
                 channel="alipay",
+                recipient=task.recipient_wallet,
+                order_id=grant.delegation_id,
             )
         except OrderBindingRejected as exc:
             return await self._fail_without_success(
@@ -240,6 +260,13 @@ class Act2Protocol:
             raise Act2Rejected("alipay_channel_required")
 
         try:
+            await occupy_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+        except PaymentChargeOccupied as exc:
+            raise Act2Rejected(str(exc)) from exc
+
+        try:
             charged = await self._alipay.charge_delegated(
                 amount=normalize_amount(amount),
                 currency=currency.strip().upper(),
@@ -253,6 +280,9 @@ class Act2Protocol:
             )
         except AlipayChargeRejected as exc:
             reason = str(exc) or "alipay_charge_rejected"
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             return await self._fail_without_success(
                 grant=grant,
                 payment_task_id=payment_task_id,
@@ -451,8 +481,14 @@ class Act2Protocol:
                 await self._grants.record_delegation_usage(
                     grant.delegation_id,
                     filled.amount,
+                    transaction_id=(
+                        filled.billing_transaction_id or filled.idempotency_key
+                    ),
                 )
         elif filled.status is LedgerEntryStatus.FAILED:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, receipt.idempotency_key
+            )
             task_status = PaymentTaskStatus.PAYMENT_FAILED
             verdict = "failed"
             reason = "authority_failed"
@@ -490,6 +526,32 @@ class Act2Protocol:
         if self._grants is None:
             return "0", 0
         return await self._grants.delegation_usage(delegation_id or "")
+
+    async def _finalize_terminal_retry(
+        self,
+        *,
+        grant: Act2Authorization,
+        stored: LedgerEntry,
+        payment_task_id: str,
+    ) -> PaymentTask:
+        """Re-enter usage and task status after a terminal ledger row."""
+        if stored.status is LedgerEntryStatus.SUCCEEDED:
+            if self._grants is not None and grant.delegation_id:
+                await self._grants.record_delegation_usage(
+                    grant.delegation_id,
+                    stored.amount,
+                    transaction_id=(
+                        stored.billing_transaction_id or stored.idempotency_key
+                    ),
+                )
+            return await self._attach_event(
+                await self._require_task(payment_task_id),
+                status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+                grant=grant,
+                verdict="accepted",
+                payment_ref=stored.billing_transaction_id,
+            )
+        return await self._require_task(payment_task_id)
 
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)

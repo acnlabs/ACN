@@ -36,6 +36,7 @@ from ..protocols.ap2.core import PLATFORM_CURRENCIES
 from .activity_service import ActivityService
 from .ledger_service import LedgerService, entry_for_settlement_event
 from .subnet_service import SubnetService
+from .task_parent import ParentTaskConflict, resolve_parent_task_id
 
 if TYPE_CHECKING:
     from .agent_service import AgentService
@@ -107,6 +108,15 @@ class EscrowClearFailed(Exception):
         self.task_id = task_id
         self.reason = reason
         super().__init__(f"Escrow assignee for task {task_id} was not cleared: {reason}")
+
+
+class EscrowSubmitFailed(Exception):
+    """Escrow submit did not succeed, so the ACN task must not stay submitted."""
+
+    def __init__(self, task_id: str, reason: str) -> None:
+        self.task_id = task_id
+        self.reason = reason
+        super().__init__(f"Escrow submit for task {task_id} failed: {reason}")
 
 
 def _snapshot_single_seat(task: Task) -> dict[str, Any]:
@@ -465,6 +475,17 @@ class TaskService:
 
         task_id = str(uuid4())
         inherited_board_id: str | None = None
+        metadata = dict(metadata) if metadata else {}
+        try:
+            parent_task_id = resolve_parent_task_id(parent_task_id, metadata)
+        except ParentTaskConflict as exc:
+            raise ValueError("parent_task_id_conflict") from exc
+        metadata.pop("parent_task_id", None)
+        extra = metadata.get("extra_metadata")
+        if isinstance(extra, dict) and "parent_task_id" in extra:
+            extra = dict(extra)
+            extra.pop("parent_task_id", None)
+            metadata["extra_metadata"] = extra
         if parent_task_id:
             await self._ensure_new_parent(task_id, parent_task_id)
             root = await self.resolve_root_task_id(parent_task_id)
@@ -514,7 +535,6 @@ class TaskService:
         else:
             total_budget = str(reward_float)
 
-        metadata = dict(metadata) if metadata else {}
         for stale_key in (
             "harness_url",
             "harness_secret",
@@ -1260,6 +1280,13 @@ class TaskService:
         if task.assignee_id != agent_id:
             raise PermissionError("Only the assigned solver can submit")
 
+        if task.seat_exit_assignment_id():
+            raise TaskStatusConflict(
+                task_id,
+                "in_progress without seat exit",
+                "seat_exit",
+            )
+
         if att_blob:
             self._hang_attestation_metadata(task, att_blob, agent_id=agent_id)
 
@@ -1268,6 +1295,11 @@ class TaskService:
         # task.submit() / task.resubmit(), and both reach the escrow call,
         # double-triggering submit_v2. CAS lets only one winner through.
         expected_status = task.status
+        prior_submission = task.submission
+        prior_artifacts = list(task.submission_artifacts or [])
+        prior_submitted_at = task.submitted_at
+        prior_resubmit_count = task.resubmit_count
+        live_assignment = task.live_assignment_id()
 
         if task.status == TaskStatus.REJECTED:
             if (
@@ -1281,20 +1313,38 @@ class TaskService:
         else:
             task.submit(submission, artifacts)
 
-        won = await self.repository.compare_and_save(task, expected_status=expected_status)
+        won = await self.repository.compare_and_save(
+            task,
+            expected_status=expected_status,
+            expected_assignment_id=live_assignment,
+        )
         if not won:
             logger.info(
                 "submit_task_lost_race",
                 task_id=task_id,
                 agent_id=agent_id,
             )
-            return await self.get_task(task_id)
+            latest = await self.get_task(task_id)
+            if latest.seat_exit_assignment_id():
+                raise TaskStatusConflict(
+                    task_id,
+                    "in_progress without seat exit",
+                    "seat_exit",
+                )
+            return latest
 
-        # Sync escrow status
+        # Sync escrow status. A failed sync must not leave ACN submitted
+        # while escrow is still in_progress or locked.
         if self.escrow and task.reward_currency.lower() in PLATFORM_CURRENCIES:
             try:
                 escrow_info = await self.escrow.get_by_task(task_id)
-                if escrow_info.success and escrow_info.escrow_id:
+                if not escrow_info.success:
+                    if "not found" not in (escrow_info.error or "").lower():
+                        raise EscrowSubmitFailed(
+                            task_id,
+                            escrow_info.error or "escrow lookup failed",
+                        )
+                elif escrow_info.escrow_id:
                     result = await self.escrow.submit_v2(escrow_info.escrow_id)
                     if result.success:
                         logger.info(
@@ -1304,13 +1354,32 @@ class TaskService:
                             auto_release_at=result.auto_release_at,
                         )
                     else:
-                        logger.warning(
-                            "escrow_submit_failed",
-                            task_id=task_id,
-                            error=result.error,
+                        raise EscrowSubmitFailed(
+                            task_id,
+                            result.error or "escrow submit failed",
                         )
+            except EscrowSubmitFailed:
+                await self._rollback_failed_submit(
+                    task,
+                    prior_status=expected_status,
+                    prior_submission=prior_submission,
+                    prior_artifacts=prior_artifacts,
+                    prior_submitted_at=prior_submitted_at,
+                    prior_resubmit_count=prior_resubmit_count,
+                    assignment_id=live_assignment,
+                )
+                raise
             except Exception as e:
-                logger.warning("escrow_submit_error", task_id=task_id, error=str(e))
+                await self._rollback_failed_submit(
+                    task,
+                    prior_status=expected_status,
+                    prior_submission=prior_submission,
+                    prior_artifacts=prior_artifacts,
+                    prior_submitted_at=prior_submitted_at,
+                    prior_resubmit_count=prior_resubmit_count,
+                    assignment_id=live_assignment,
+                )
+                raise EscrowSubmitFailed(task_id, str(e)) from e
 
         if self.activity and _shows_in_activity(task):
             await self.activity.record_task_submitted(
@@ -1767,15 +1836,41 @@ class TaskService:
             return task
         return None
 
+    async def _rollback_failed_submit(
+        self,
+        task: Task,
+        *,
+        prior_status: TaskStatus,
+        prior_submission: str | None,
+        prior_artifacts: list[dict],
+        prior_submitted_at: datetime | None,
+        prior_resubmit_count: int,
+        assignment_id: str | None,
+    ) -> None:
+        task.status = prior_status
+        task.submission = prior_submission
+        task.submission_artifacts = prior_artifacts
+        task.submitted_at = prior_submitted_at
+        task.resubmit_count = prior_resubmit_count
+        await self.repository.compare_and_save(
+            task,
+            expected_status=TaskStatus.SUBMITTED,
+            expected_assignment_id=assignment_id,
+        )
+
     async def _clear_escrow_seat(
         self,
         task: Task,
         participation_id: str | None,
+        *,
+        assignment_id: str | None = None,
     ) -> None:
         """Clear the leaver on the current escrow row, or fail closed.
 
         No escrow client, or no escrow row, means there is no assignee to
         clear. A lookup or clear failure aborts before any ACN write.
+        A retry for the same assignment is success when the row is already
+        locked with no assignee.
         """
         if self.escrow is None or task.reward_currency.lower() not in PLATFORM_CURRENCIES:
             return
@@ -1789,18 +1884,33 @@ class TaskService:
             raise EscrowClearFailed(task.task_id, info.error or "escrow lookup failed")
         if not info.escrow_id:
             return
+        if self._escrow_already_cleared(info):
+            return
         try:
             cleared = await self.escrow.clear_assignee(
                 info.escrow_id,
                 participation_id=participation_id,
+                assignment_id=assignment_id,
             )
         except Exception as exc:
             raise EscrowClearFailed(task.task_id, str(exc)) from exc
-        if not cleared.success:
-            raise EscrowClearFailed(
-                task.task_id,
-                cleared.error or "escrow assignee was not cleared",
-            )
+        if cleared.success or self._escrow_already_cleared(cleared):
+            return
+        try:
+            latest = await self.escrow.get_by_task(task.task_id)
+        except Exception as exc:
+            raise EscrowClearFailed(task.task_id, str(exc)) from exc
+        if latest.success and self._escrow_already_cleared(latest):
+            return
+        raise EscrowClearFailed(
+            task.task_id,
+            cleared.error or "escrow assignee was not cleared",
+        )
+
+    @staticmethod
+    def _escrow_already_cleared(info: object) -> bool:
+        status = str(getattr(info, "status", "") or "").strip().lower()
+        return status == "locked"
 
     async def _free_single_seat(
         self,
@@ -1827,7 +1937,22 @@ class TaskService:
         if task.status != TaskStatus.IN_PROGRESS:
             raise ValueError(f"Cannot free a seat in status: {task.status.value}")
 
-        await self._clear_escrow_seat(task, None)
+        applicant = task.assignee_id or ""
+        occupied = await self.repository.occupy_seat_exit(
+            task.task_id,
+            applicant_id=applicant,
+            expected_assignment_id=expected,
+            require_offer=approved_exit,
+        )
+        if not occupied:
+            latest = await self.get_task(task.task_id)
+            raise TaskStatusConflict(
+                task.task_id,
+                expected,
+                latest.live_assignment_id() or latest.status.value,
+            )
+
+        await self._clear_escrow_seat(task, None, assignment_id=expected)
 
         snap = _snapshot_single_seat(task)
         try:
@@ -2156,7 +2281,19 @@ class TaskService:
                     "in_progress without submission",
                     task.status.value,
                 )
-            await self._clear_escrow_seat(task, None)
+            occupied = await self.repository.occupy_seat_exit(
+                task_id,
+                applicant_id=pending["applicant_id"],
+                expected_assignment_id=live,
+            )
+            if not occupied:
+                latest = await self.get_task(task_id)
+                raise TaskStatusConflict(
+                    task_id,
+                    live,
+                    latest.live_assignment_id() or latest.status.value,
+                )
+            await self._clear_escrow_seat(task, None, assignment_id=live)
             retired = await self.repository.consume_offer_and_reopen_seat(
                 task_id,
                 applicant_id=pending["applicant_id"],

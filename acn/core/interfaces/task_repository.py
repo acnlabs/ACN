@@ -106,6 +106,25 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
+    async def occupy_seat_exit(
+        self,
+        task_id: str,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+        require_offer: bool = True,
+    ) -> bool:
+        """CAS-occupy a single seat as exiting before escrow is cleared.
+
+        Conditions: in-progress, not submitted, matching assignment, and
+        when ``require_offer`` is true a current offer bound to this
+        applicant and assignment. Writes ``seat_exit_assignment_id`` and
+        leaves status unchanged. A retry that already occupies the same
+        assignment succeeds. Returns False when a condition failed.
+        """
+        pass
+
+    @abstractmethod
     async def consume_offer_and_reopen_seat(
         self,
         task_id: str,

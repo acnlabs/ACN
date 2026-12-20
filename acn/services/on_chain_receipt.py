@@ -303,4 +303,6 @@ def channel_receipt_from_on_chain(
         channel_target_ref=on_chain_receipt.recipient,
         billing_transaction_id=on_chain_receipt.tx_hash,
         amount_unit=on_chain_receipt.asset,
+        network=on_chain_receipt.network,
+        transfer_index=on_chain_receipt.transfer_index,
     )

@@ -60,6 +60,7 @@ from ..protocols.ucp import (
     UcpSettlement,
     parse_after_sales,
 )
+from ..services.stripe_receipt import StripeReceiptRejected
 from .dependencies import AgentApiKeyDep, get_payment_tasks, limiter
 
 router = APIRouter(
@@ -308,6 +309,8 @@ async def settle_acp_checkout(
         )
     except _PROTOCOL_REJECTED as exc:
         raise _rejected(exc) from exc
+    except StripeReceiptRejected as exc:
+        raise _rejected(AcpRejected(str(exc) or "stripe_receipt_rejected")) from exc
     return _acp_settlement(result)
 
 

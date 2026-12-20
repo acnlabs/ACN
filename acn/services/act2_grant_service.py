@@ -83,6 +83,10 @@ def _usage_key(delegation_id: str) -> str:
     return f"acn:act2:delegation_usage:{delegation_id}"
 
 
+def _usage_tx_key(delegation_id: str) -> str:
+    return f"acn:act2:delegation_usage_tx:{delegation_id}"
+
+
 def resolve_grant_signing_secret(
     *,
     dedicated_secret: str | None,
@@ -261,7 +265,18 @@ class Act2GrantService:
             signed_at=signed.signed_at,
             signature=signature,
         )
-        await self._save(signed, now=moment)
+        saved = await self._cas_save(
+            signed,
+            expected_status=STATUS_PENDING_SIGNATURE,
+            now=moment,
+        )
+        if not saved:
+            latest = await self.get(grant_id)
+            if latest is not None and latest.status == STATUS_REVOKED:
+                raise Act2GrantRejected("grant_revoked")
+            if latest is not None and latest.signed:
+                raise Act2GrantRejected("grant_already_signed")
+            raise Act2GrantRejected("grant_sign_conflict")
         logger.info(
             "act2_grant_signed",
             grant_id=signed.grant_id,
@@ -319,7 +334,17 @@ class Act2GrantService:
                 revoked_at=revoked.revoked_at,
                 revoked_by=revoked.revoked_by,
             )
-        await self._save(revoked, now=moment)
+        saved = await self._cas_save(
+            revoked,
+            expected_status=grant.status,
+            now=moment,
+            allow_from_signed_or_pending=True,
+        )
+        if not saved:
+            latest = await self.get(grant_id)
+            if latest is not None and latest.status == STATUS_REVOKED:
+                return latest
+            raise Act2GrantRejected("grant_revoke_conflict")
         logger.info("act2_grant_revoked", grant_id=grant.grant_id)
         return revoked
 
@@ -398,8 +423,18 @@ class Act2GrantService:
             count = 0
         return spent, count
 
-    async def record_delegation_usage(self, delegation_id: str, amount: str) -> None:
-        """Increment server-side usage after a succeeded delegated charge."""
+    async def record_delegation_usage(
+        self,
+        delegation_id: str,
+        amount: str,
+        *,
+        transaction_id: str | None = None,
+    ) -> None:
+        """Increment server-side usage after a succeeded delegated charge.
+
+        ``transaction_id`` makes the increment idempotent: a retry of the
+        same channel trade does not add the amount twice.
+        """
         token = delegation_id.strip()
         if not token:
             return
@@ -408,11 +443,18 @@ class Act2GrantService:
         except (InvalidOperation, ValueError):
             return
         key = _usage_key(token)
+        tx = (transaction_id or "").strip()
+        tx_key = _usage_tx_key(token)
         ttl = MAX_TTL_SECONDS + int(_INSPECT_GRACE.total_seconds())
         while True:
             async with self._redis.pipeline(transaction=True) as pipe:
                 try:
-                    await pipe.watch(key)
+                    await pipe.watch(key, tx_key)
+                    if tx:
+                        already = await pipe.sismember(tx_key, tx)
+                        if already:
+                            await pipe.unwatch()
+                            return
                     raw = await pipe.hgetall(key)
                     spent_raw = raw.get("spent") if isinstance(raw, dict) else None
                     count_raw = raw.get("count") if isinstance(raw, dict) else None
@@ -433,6 +475,9 @@ class Act2GrantService:
                         mapping={"spent": new_spent, "count": str(count + 1)},
                     )
                     pipe.expire(key, ttl)
+                    if tx:
+                        pipe.sadd(tx_key, tx)
+                        pipe.expire(tx_key, ttl)
                     await pipe.execute()
                     return
                 except WatchError:
@@ -452,6 +497,48 @@ class Act2GrantService:
         if ttl < 1:
             ttl = 1
         await self._redis.set(_grant_key(grant.grant_id), _to_json(grant), ex=ttl)
+
+    async def _cas_save(
+        self,
+        grant: Act2UnattendedGrant,
+        *,
+        expected_status: str,
+        now: datetime,
+        allow_from_signed_or_pending: bool = False,
+    ) -> bool:
+        """Write the grant only when the stored status still matches."""
+        key = _grant_key(grant.grant_id)
+        ttl = int((grant.expires_at + _INSPECT_GRACE - now).total_seconds())
+        if ttl < 1:
+            ttl = 1
+        while True:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    current = _from_json(raw)
+                    if current.status == STATUS_REVOKED and grant.status != STATUS_REVOKED:
+                        await pipe.unwatch()
+                        return False
+                    if allow_from_signed_or_pending:
+                        if current.status not in {
+                            STATUS_PENDING_SIGNATURE,
+                            STATUS_SIGNED,
+                        }:
+                            await pipe.unwatch()
+                            return current.status == STATUS_REVOKED
+                    elif current.status != expected_status:
+                        await pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.set(key, _to_json(grant), ex=ttl)
+                    await pipe.execute()
+                    return True
+                except WatchError:
+                    continue
 
 
 def _to_json(grant: Act2UnattendedGrant) -> str:

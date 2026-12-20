@@ -130,12 +130,14 @@ class IEscrowProvider(ABC):
         escrow_id: str,
         *,
         participation_id: str | None = None,
+        assignment_id: str | None = None,
     ) -> EscrowDetailResult:
         """Clear the leaver on the existing escrow row.
 
         Does not lock a second row, refund, or release funds. A provider
         that cannot clear an in_progress assignee returns success=False
-        and leaves the row unchanged.
+        and leaves the row unchanged. ``assignment_id`` identifies the
+        ACN seat so a retry of the same leave is idempotent.
         """
         ...
 

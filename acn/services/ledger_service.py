@@ -762,11 +762,6 @@ class LedgerService:
             )
         expected = expected_google_pay_charge_from_receipt(receipt)
         payment_id = (expected.payment_id or "").strip()
-        authority_receipt = (
-            await self._google_pay_authority.retrieve_receipt(payment_id)
-            if payment_id
-            else None
-        )
         kind = (
             "refund"
             if receipt.direction is LedgerDirection.CREDIT
@@ -775,6 +770,12 @@ class LedgerService:
         if kind == "refund":
             authority_receipt = (
                 await self._google_pay_authority.retrieve_refund(payment_id)
+                if payment_id
+                else None
+            )
+        else:
+            authority_receipt = (
+                await self._google_pay_authority.retrieve_receipt(payment_id)
                 if payment_id
                 else None
             )

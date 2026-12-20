@@ -67,3 +67,34 @@ async def test_create_rejects_a_cycle():
             parent_task_id="b",
         )
     service.task_pool.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_backfills_nested_parent_and_rejects_conflict():
+    repo = AsyncMock()
+    parent = _task("root", None)
+    repo.find_by_id.side_effect = lambda task_id: parent if task_id == "root" else None
+    repo.save = AsyncMock()
+    service = _service(repo)
+    service.task_pool.add = AsyncMock()
+    created = await service.create_task(
+        creator_type="human",
+        creator_id="owner",
+        creator_name="Owner",
+        title="Child",
+        description="A child task",
+        reward="0",
+        metadata={"parent_task_id": "root"},
+    )
+    assert created.parent_task_id == "root"
+    with pytest.raises(ValueError, match="parent_task_id_conflict"):
+        await service.create_task(
+            creator_type="human",
+            creator_id="owner",
+            creator_name="Owner",
+            title="Child",
+            description="A child task",
+            reward="0",
+            parent_task_id="root",
+            metadata={"extra_metadata": {"parent_task_id": "other"}},
+        )

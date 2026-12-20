@@ -12,6 +12,7 @@ import redis.asyncio as redis  # type: ignore[import-untyped]
 from ....core.entities import Participation, ParticipationStatus, Task, TaskStatus
 from ....core.entities.task import dispatch_key_reference
 from ....core.interfaces import ITaskRepository
+from ....services.task_parent import backfill_parent_task_id
 
 # Cap for the per-user global participation index
 # `acn:user:{uid}:all_participations`. The read path (`find_participations_by_user`)
@@ -144,6 +145,16 @@ local task_key = KEYS[1]
 local current = redis.call('HGET', task_key, 'status')
 if not current then return 0 end
 if current ~= ARGV[1] then return 0 end
+if ARGV[2] == 'submitted' then
+    local raw = redis.call('HGET', task_key, 'metadata')
+    if raw and raw ~= '' then
+        local ok, loaded = pcall(cjson.decode, raw)
+        if ok and type(loaded) == 'table' then
+            local exiting = loaded['seat_exit_assignment_id']
+            if exiting and exiting ~= '' then return 0 end
+        end
+    end
+end
 redis.call('HSET', task_key, 'status', ARGV[2])
 return 1
 """
@@ -158,17 +169,21 @@ local task_key = KEYS[1]
 local current = redis.call('HGET', task_key, 'status')
 if not current then return 0 end
 if current ~= ARGV[1] then return 0 end
-if ARGV[2] ~= '' then
-    local raw = redis.call('HGET', task_key, 'metadata')
-    local metadata = {}
-    if raw and raw ~= '' then
-        local ok, loaded = pcall(cjson.decode, raw)
-        if ok and type(loaded) == 'table' then
-            metadata = loaded
-        end
+local raw = redis.call('HGET', task_key, 'metadata')
+local metadata = {}
+if raw and raw ~= '' then
+    local ok, loaded = pcall(cjson.decode, raw)
+    if ok and type(loaded) == 'table' then
+        metadata = loaded
     end
+end
+if ARGV[2] ~= '' then
     local live = metadata['assignment_id']
     if live ~= ARGV[2] then return 0 end
+end
+if ARGV[3] == 'submitted' then
+    local exiting = metadata['seat_exit_assignment_id']
+    if exiting and exiting ~= '' then return 0 end
 end
 redis.call('HSET', task_key, 'status', ARGV[3])
 redis.call('HSET', task_key, 'metadata', ARGV[4])
@@ -261,6 +276,7 @@ if offer['assignment_id'] ~= ARGV[2] then return 0 end
 metadata['assignment_id'] = nil
 metadata['seat_release_offer'] = nil
 metadata['approved_exit'] = nil
+metadata['seat_exit_assignment_id'] = nil
 local exits = metadata['approved_exits']
 if type(exits) ~= 'table' then exits = {} end
 exits[ARGV[2]] = true
@@ -269,6 +285,37 @@ redis.call('HSET', task_key, 'status', 'open')
 redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
 redis.call('HDEL', task_key, 'assignee_id', 'assignee_name', 'assignee_type', 'assigned_at')
 return ARGV[2]
+"""
+
+# Occupy a matching single-seat offer as exiting. Status stays in_progress.
+# ARGV[1] applicant id, ARGV[2] expected assignment id.
+LUA_OCCUPY_SEAT_EXIT = """
+local task_key = KEYS[1]
+local current = redis.call('HGET', task_key, 'status')
+if current ~= 'in_progress' then return 0 end
+local submitted = redis.call('HGET', task_key, 'submitted_at')
+if submitted and submitted ~= '' then return 0 end
+local raw = redis.call('HGET', task_key, 'metadata')
+local metadata = {}
+if raw and raw ~= '' then
+    local ok, loaded = pcall(cjson.decode, raw)
+    if ok and type(loaded) == 'table' then
+        metadata = loaded
+    end
+end
+local live = metadata['assignment_id']
+if live ~= ARGV[2] then return 0 end
+if ARGV[3] == '1' then
+    local offer = metadata['seat_release_offer']
+    if type(offer) ~= 'table' then return 0 end
+    if offer['applicant_id'] ~= ARGV[1] then return 0 end
+    if offer['assignment_id'] ~= ARGV[2] then return 0 end
+end
+local held = metadata['seat_exit_assignment_id']
+if held and held ~= '' and held ~= ARGV[2] then return 0 end
+metadata['seat_exit_assignment_id'] = ARGV[2]
+redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
+return 1
 """
 
 LUA_COMPLETE_PARTICIPATION = """
@@ -346,6 +393,7 @@ class RedisTaskRepository(ITaskRepository):
         self._cas_seat_script: Any | None = None
         self._patch_offer_script: Any | None = None
         self._consume_reopen_script: Any | None = None
+        self._occupy_exit_script: Any | None = None
 
     def _get_join_script(self) -> Any:
         if self._join_script is None:
@@ -383,6 +431,13 @@ class RedisTaskRepository(ITaskRepository):
                 LUA_CONSUME_REOPEN_SEAT
             )
         return self._consume_reopen_script
+
+    def _get_occupy_exit_script(self) -> Any:
+        if self._occupy_exit_script is None:
+            self._occupy_exit_script = self.redis.register_script(
+                LUA_OCCUPY_SEAT_EXIT
+            )
+        return self._occupy_exit_script
 
     async def save(self, task: Task, *, session: Any | None = None) -> None:
         """Save or update a task in Redis.
@@ -626,6 +681,25 @@ class RedisTaskRepository(ITaskRepository):
                 participation_id or "",
                 json.dumps(offer),
                 fill_assignment_id or "",
+            ],
+        )
+        return bool(won)
+
+    async def occupy_seat_exit(
+        self,
+        task_id: str,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+        require_offer: bool = True,
+    ) -> bool:
+        script = self._get_occupy_exit_script()
+        won = await script(
+            keys=[f"acn:task:{task_id}"],
+            args=[
+                applicant_id,
+                expected_assignment_id,
+                "1" if require_offer else "0",
             ],
         )
         return bool(won)
@@ -1284,15 +1358,22 @@ class RedisTaskRepository(ITaskRepository):
         metadata = data.get("metadata")
         legacy_address = None
         legacy_key = None
+        leftover_parent = None
         if isinstance(metadata, dict):
-            metadata.pop("parent_task_id", None)
+            leftover_parent = metadata.pop("parent_task_id", None)
             legacy_address = metadata.pop("dispatch_address", None) or metadata.pop(
                 "harness_url", None
             )
             legacy_key = metadata.pop("dispatch_key", None) or metadata.pop(
                 "harness_secret", None
             )
-        data["parent_task_id"] = data.get("parent_task_id") or None
+        nested_meta = dict(metadata) if isinstance(metadata, dict) else {}
+        if leftover_parent:
+            nested_meta["parent_task_id"] = leftover_parent
+        data["parent_task_id"] = backfill_parent_task_id(
+            data.get("parent_task_id"),
+            nested_meta or None,
+        )
         data["dispatch_address"] = data.get("dispatch_address") or legacy_address or None
         stored_key = data.get("dispatch_key") or None
         if isinstance(stored_key, str) and not stored_key.startswith("subnet:"):

@@ -408,11 +408,12 @@ async def test_receipt_amount_or_id_mismatch_rejected() -> None:
     protocol_id, _ledger_id, repo_id = _protocol(
         alipay=alipay_id, manager=manager, grants=grants_id
     )
+    id_task = await _seed_task(manager)
     id_mismatch = await protocol_id.settle(
         token_payload=_l2_token(delegation_id="dlg_l2_id"),
         amount=_AMOUNT,
         currency=_CURRENCY,
-        payment_task_id=task.task_id,
+        payment_task_id=id_task.task_id,
         idempotency_key="act2-id-mismatch",
         unattended_grant_id=grant_id_2,
         now=_NOW,

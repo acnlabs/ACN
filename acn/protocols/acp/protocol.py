@@ -28,6 +28,13 @@ from acn.core.entities.ledger_entry import (
 )
 from acn.protocols.ap2.core import PaymentTask, PaymentTaskManager, PaymentTaskStatus
 from acn.services.ledger_service import LedgerService
+from acn.services.payment_charge_guard import (
+    PaymentAlreadyCharged,
+    PaymentChargeOccupied,
+    occupy_payment_charge,
+    refuse_if_already_paid,
+    release_payment_charge,
+)
 from acn.services.payment_order_binding import (
     OrderBindingRejected,
     bind_authority_receipt,
@@ -38,6 +45,7 @@ from acn.services.stripe_receipt import (
     StripeReceiptAuthority,
     StripeReceiptRejected,
     StripeRequiresAction,
+    UnavailableStripeAuthority,
     channel_receipt_from_stripe,
 )
 
@@ -129,16 +137,30 @@ class AcpProtocol:
         checkout = self.parse(checkout_payload)
         task = await self._require_task(payment_task_id)
         try:
+            await refuse_if_already_paid(
+                self._ledger, task, idempotency_key=key
+            )
+        except PaymentAlreadyCharged as exc:
+            raise AcpRejected(str(exc)) from exc
+        try:
             bind_to_payment_task(
                 task,
                 amount=checkout.amount,
                 currency=checkout.currency,
                 channel="stripe",
+                order_id=checkout.order_id or checkout.checkout_session_id,
             )
         except OrderBindingRejected as exc:
+            failed_status = task.status
+            if task.status not in {
+                PaymentTaskStatus.PAYMENT_CONFIRMED,
+                PaymentTaskStatus.PAYMENT_RELEASED,
+                PaymentTaskStatus.TASK_COMPLETED,
+            }:
+                failed_status = PaymentTaskStatus.PAYMENT_FAILED
             failed = await self._attach_event(
                 task,
-                status=PaymentTaskStatus.PAYMENT_FAILED,
+                status=failed_status,
                 checkout=checkout,
                 verdict="failed",
             )
@@ -158,6 +180,18 @@ class AcpProtocol:
         if existing is not None:
             return existing
 
+        gate = human_checkout_pending_reason(
+            checkout,
+            human_confirmed=human_confirmed,
+        )
+        payment_ref = (payment_intent_id or charge_id or "").strip() or None
+        will_charge = gate is None or (gate == "retrieve_only" and bool(payment_ref))
+        if will_charge and (
+            self._stripe_authority is None
+            or isinstance(self._stripe_authority, UnavailableStripeAuthority)
+        ):
+            raise AcpRejected("stripe_authority_unavailable")
+
         await self._attach_event(
             task,
             status=PaymentTaskStatus.PAYMENT_PENDING,
@@ -165,11 +199,6 @@ class AcpProtocol:
             verdict="parsed",
         )
 
-        gate = human_checkout_pending_reason(
-            checkout,
-            human_confirmed=human_confirmed,
-        )
-        payment_ref = (payment_intent_id or charge_id or "").strip() or None
         if gate == "retrieve_only":
             if not payment_ref:
                 return await self._gate_outcome(
@@ -186,6 +215,13 @@ class AcpProtocol:
 
         if self._stripe_authority is None:
             raise AcpRejected("stripe_authority_required")
+
+        try:
+            await occupy_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+        except PaymentChargeOccupied as exc:
+            raise AcpRejected(str(exc)) from exc
 
         charge_key = checkout.checkout_session_id
         try:
@@ -204,6 +240,11 @@ class AcpProtocol:
                 payment_task_id=payment_task_id,
                 payment_ref=exc.receipt.payment_intent_id or exc.receipt.charge_id,
             )
+        except StripeReceiptRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+            raise AcpRejected(str(exc) or "stripe_charge_rejected") from exc
 
         try:
             bind_authority_receipt(
@@ -211,6 +252,7 @@ class AcpProtocol:
                 amount=charged.amount,
                 currency=charged.currency,
                 channel="stripe",
+                order_id=checkout.order_id or checkout.checkout_session_id,
             )
         except OrderBindingRejected as exc:
             failed = await self._attach_event(
