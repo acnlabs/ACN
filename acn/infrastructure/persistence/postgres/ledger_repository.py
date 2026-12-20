@@ -354,6 +354,23 @@ class PostgresLedgerRepository(ILedgerRepository):
             )
             return [_model_to_entry(row) for row in result.scalars().all()]
 
+    async def list_by_payment_task_id(
+        self,
+        payment_task_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> list[LedgerEntry]:
+        task_id = payment_task_id.strip()
+        if not task_id:
+            return []
+        async with self._session_scope(session) as sess:
+            result = await sess.execute(
+                select(LedgerEntryModel)
+                .where(LedgerEntryModel.payment_task_id == task_id)
+                .order_by(LedgerEntryModel.created_at.asc(), LedgerEntryModel.id.asc())
+            )
+            return [_model_to_entry(row) for row in result.scalars().all()]
+
     async def list_by_idempotency_keys(
         self,
         keys: Sequence[str],

@@ -115,6 +115,15 @@ class ILedgerRepository(ABC):
         """
 
     @abstractmethod
+    async def list_by_payment_task_id(
+        self,
+        payment_task_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> list[LedgerEntry]:
+        """Return rows booked to one payment task, oldest first."""
+
+    @abstractmethod
     async def list_by_idempotency_keys(
         self,
         keys: Sequence[str],

@@ -427,6 +427,28 @@ class LedgerService:
             idempotency_key, session=session
         )
 
+    async def get_by_channel_event_id(
+        self,
+        channel_event_id: str,
+        *,
+        session: Any | None = None,
+    ) -> LedgerEntry | None:
+        """Return the row that already consumed this channel event, if any."""
+        return await self._repository.get_by_channel_event_id(
+            channel_event_id, session=session
+        )
+
+    async def list_by_payment_task_id(
+        self,
+        payment_task_id: str,
+        *,
+        session: Any | None = None,
+    ) -> list[LedgerEntry]:
+        """Return ledger rows booked to one payment task."""
+        return await self._repository.list_by_payment_task_id(
+            payment_task_id, session=session
+        )
+
     async def book_settlement_success(
         self,
         *,

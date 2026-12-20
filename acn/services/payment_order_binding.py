@@ -76,3 +76,47 @@ def bind_authority_receipt(
 ) -> None:
     """Reject an authority receipt that does not match the stored task."""
     bind_to_payment_task(task, amount=amount, currency=currency, channel=channel)
+
+
+def remaining_refundable_amount(*, original_amount: str, already_refunded: str) -> str:
+    """Return original minus succeeded refunds. Never negative."""
+    try:
+        original = Decimal(normalize_amount(original_amount))
+        refunded = Decimal(normalize_amount(already_refunded))
+    except ValueError as exc:
+        raise OrderBindingRejected("amount_unreadable") from exc
+    remaining = original - refunded
+    if remaining < 0:
+        remaining = Decimal("0")
+    return normalize_amount(format(remaining, "f"))
+
+
+def bind_refund_to_original_payment(
+    task: PaymentTask,
+    *,
+    refund_amount: str,
+    currency: str,
+    remaining_amount: str,
+    channel: str | None = None,
+) -> None:
+    """Bind a refund to the paid order and cap it at remaining refundable.
+
+    Currency and channel still come from the stored payment task. The
+    refund amount may be a partial remainder; it must not exceed what
+    is still refundable on the original payment.
+    """
+    bind_to_payment_task(
+        task,
+        amount=task.amount,
+        currency=currency,
+        channel=channel,
+    )
+    try:
+        offered = Decimal(normalize_amount(refund_amount))
+        remaining = Decimal(normalize_amount(remaining_amount))
+    except ValueError as exc:
+        raise OrderBindingRejected("amount_unreadable") from exc
+    if offered <= 0:
+        raise OrderBindingRejected("refund_amount_invalid")
+    if offered > remaining:
+        raise OrderBindingRejected("refund_exceeds_remaining")
