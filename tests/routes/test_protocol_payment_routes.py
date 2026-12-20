@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -118,6 +119,10 @@ def _b64url(payload: dict[str, object] | str) -> str:
     return encoded.rstrip("=")
 
 
+def _mpp_expires() -> str:
+    return (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _mpp_headers() -> tuple[dict[str, str], dict[str, str]]:
     request = {
         "amount": "2500",
@@ -128,10 +133,11 @@ def _mpp_headers() -> tuple[dict[str, str], dict[str, str]]:
             "paymentMethodTypes": ["card"],
         },
     }
+    expires = _mpp_expires()
     challenge = (
         f'Payment id="ch_spt_ok", realm="merchant.test", '
         f'method="stripe", intent="charge", request="{_b64url(request)}", '
-        f'expires="2026-12-19T13:00:00Z"'
+        f'expires="{expires}"'
     )
     body = {
         "challenge": {
@@ -140,7 +146,7 @@ def _mpp_headers() -> tuple[dict[str, str], dict[str, str]]:
             "method": "stripe",
             "intent": "charge",
             "request": _b64url(request),
-            "expires": "2026-12-19T13:00:00Z",
+            "expires": expires,
         },
         "payload": {"spt": _MPP_SPT},
         "source": "did:pkh:eip155:1:0xabc",
@@ -423,8 +429,6 @@ async def test_act2_http_dual_grant_can_settle_with_local_fake(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from datetime import UTC, datetime
-
     manager = await _manager()
     task = await _seed_task(manager, currency="CNY")
     alipay = FakeAlipayChannel()
@@ -483,8 +487,6 @@ async def test_act2_http_self_report_cannot_succeed_without_channel_authority(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from datetime import UTC, datetime
-
     manager = await _manager()
     task = await _seed_task(manager, currency="CNY")
     closed = UnavailableAlipayChannel()
