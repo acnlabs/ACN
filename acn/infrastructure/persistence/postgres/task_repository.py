@@ -405,6 +405,112 @@ class PostgresTaskRepository(ITaskRepository):
             meta["extra_metadata"] = Task.metadata_with_approved_exit(bag, assignment_id)
             row.task_metadata = meta
 
+    async def patch_seat_release_offer(
+        self,
+        task_id: str,
+        *,
+        offer: dict,
+        expected_status: str,
+        expected_assignment_id: str | None = None,
+        participation_id: str | None = None,
+        fill_assignment_id: str | None = None,
+    ) -> bool:
+        async with self._session_scope(None) as sess:
+            row = await sess.get(TaskModel, task_id, with_for_update=True)
+            if row is None:
+                return False
+            if row.status != expected_status or row.submitted_at is not None:
+                return False
+            meta = dict(row.task_metadata or {})
+            bag = dict(meta.get("extra_metadata") or {})
+            if expected_assignment_id:
+                live = bag.get("assignment_id")
+                if (not isinstance(live, str) or not live) and fill_assignment_id:
+                    bag["assignment_id"] = fill_assignment_id
+                    live = fill_assignment_id
+                if live != expected_assignment_id:
+                    return False
+            if participation_id:
+                offers_raw = bag.get("seat_release_offers")
+                offers = dict(offers_raw) if isinstance(offers_raw, dict) else {}
+                offers[participation_id] = offer
+                bag["seat_release_offers"] = offers
+            else:
+                bag["seat_release_offer"] = offer
+            meta["extra_metadata"] = bag
+            row.task_metadata = meta
+            return True
+
+    async def consume_offer_and_reopen_seat(
+        self,
+        task_id: str,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+    ) -> str | None:
+        async with self._session_scope(None) as sess:
+            row = await sess.get(TaskModel, task_id, with_for_update=True)
+            if row is None:
+                return None
+            if row.status != TaskStatus.IN_PROGRESS.value or row.submitted_at is not None:
+                return None
+            meta = dict(row.task_metadata or {})
+            bag = dict(meta.get("extra_metadata") or {})
+            if bag.get("assignment_id") != expected_assignment_id:
+                return None
+            offer = bag.get("seat_release_offer")
+            if not isinstance(offer, dict):
+                return None
+            if offer.get("applicant_id") != applicant_id:
+                return None
+            if offer.get("assignment_id") != expected_assignment_id:
+                return None
+            if offer.get("task_id") not in (None, task_id):
+                return None
+            bag.pop("assignment_id", None)
+            bag.pop("seat_release_offer", None)
+            bag.pop("approved_exit", None)
+            exits_raw = bag.get("approved_exits")
+            exits = dict(exits_raw) if isinstance(exits_raw, dict) else {}
+            exits[expected_assignment_id] = True
+            bag["approved_exits"] = exits
+            meta["extra_metadata"] = bag
+            row.task_metadata = meta
+            row.status = TaskStatus.OPEN.value
+            row.assignee_id = None
+            row.assignee_name = None
+            row.assignee_type = None
+            row.assigned_at = None
+            return expected_assignment_id
+
+    async def clear_seat_release_offers(
+        self,
+        task_id: str,
+        *,
+        participation_id: str | None = None,
+        expected_assignment_id: str | None = None,
+    ) -> None:
+        async with self._session_scope(None) as sess:
+            row = await sess.get(TaskModel, task_id, with_for_update=True)
+            if row is None:
+                return
+            meta = dict(row.task_metadata or {})
+            bag = dict(meta.get("extra_metadata") or {})
+            if expected_assignment_id and bag.get("assignment_id") != expected_assignment_id:
+                return
+            if participation_id:
+                offers_raw = bag.get("seat_release_offers")
+                offers = dict(offers_raw) if isinstance(offers_raw, dict) else {}
+                offers.pop(participation_id, None)
+                if offers:
+                    bag["seat_release_offers"] = offers
+                else:
+                    bag.pop("seat_release_offers", None)
+            else:
+                bag.pop("seat_release_offer", None)
+            meta["extra_metadata"] = bag
+            row.task_metadata = meta
+
     async def find_by_id(self, task_id: str) -> Task | None:
         async with self._session_factory() as session:
             row = await session.get(TaskModel, task_id)

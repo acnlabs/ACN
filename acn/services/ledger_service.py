@@ -158,6 +158,8 @@ def entry_for_settlement_event(event: SettlementEvent) -> LedgerEntry | None:
         return None
     payment_raw = payload.get("payment_task_id")
     payment_task_id = str(payment_raw) if payment_raw else None
+    account_raw = payload.get("account_identifier") or payload.get("creator_id")
+    account_identifier = str(account_raw).strip() if account_raw else None
     entry = LedgerEntry(
         idempotency_key=event.event_id,
         channel=channel,
@@ -169,6 +171,7 @@ def entry_for_settlement_event(event: SettlementEvent) -> LedgerEntry | None:
         payment_task_id=payment_task_id,
         billing_transaction_id=None,
         task_id=event.task_id,
+        account_identifier=account_identifier or None,
     )
     ensure_insertable(entry)
     if len(entry.amount) > 64:

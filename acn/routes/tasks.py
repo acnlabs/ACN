@@ -336,6 +336,7 @@ class TaskCreateRequest(BaseModel):
     max_resubmit_attempts: int | None = Field(
         default=None,
         ge=1,
+        le=2147483647,
         description="Max times a participant can resubmit after rejection. None=unlimited. Useful for Harness grader loops.",
     )
 
@@ -469,6 +470,7 @@ class TaskListResponse(BaseModel):
     tasks: list[TaskResponse]
     total: int
     has_more: bool = False
+    next_offset: int | None = None
 
 
 class TaskHistoryItem(BaseModel):
@@ -627,6 +629,53 @@ async def _assert_private_board_access(subnet_slug: str | None, task_id: str, ca
             ):
                 return
     raise ACNHTTPError(ErrorCode.TASK_NOT_FOUND, 404, details={"task_id": task_id})
+
+
+async def _scope_slug_for_access(task_service: TaskService, task) -> str | None:
+    """Return the root board or subnet slug used for access checks."""
+    parent_id = getattr(task, "parent_task_id", None)
+    if isinstance(parent_id, str) and parent_id:
+        root = await task_service.resolve_root_task(task)
+    else:
+        root = task
+    slug = getattr(root, "subnet_slug", None)
+    return slug if isinstance(slug, str) else None
+
+
+async def _assert_task_scope_access(
+    task_service: TaskService,
+    task,
+    caller_id: str | None,
+) -> None:
+    """Authorize against the root task's board or subnet, not the child's own slug."""
+    slug = await _scope_slug_for_access(task_service, task)
+    task_id = getattr(task, "task_id", None)
+    task_id_text = task_id if isinstance(task_id, str) else ""
+    await _assert_private_board_access(slug, task_id_text, caller_id)
+    if slug and not slug.startswith("board:"):
+        if not caller_id:
+            raise ACNHTTPError(
+                ErrorCode.NOT_SUBNET_MEMBER,
+                403,
+                message="Authentication required to view this task.",
+                details={
+                    "task_id": task_id_text,
+                    "slug": slug,
+                    "reason": "anonymous_caller",
+                },
+            )
+        is_member = await task_service.is_subnet_member(slug, caller_id)
+        if not is_member:
+            raise ACNHTTPError(
+                ErrorCode.NOT_SUBNET_MEMBER,
+                403,
+                details={
+                    "task_id": task_id_text,
+                    "slug": slug,
+                    "agent_id": caller_id,
+                    "reason": "not_member",
+                },
+            )
 
 
 def _public_task_metadata(metadata: dict | None) -> dict:
@@ -892,7 +941,12 @@ async def list_tasks(
     # Parse tags
     tag_list = tags.split(",") if tags else None
 
-    tasks = await task_service.list_tasks(
+    if board_id:
+        await _assert_private_board_access(
+            f"board:{board_id}", board_id, requesting_agent_id
+        )
+
+    tasks, has_more, next_offset = await task_service.list_visible_page(
         mode=task_mode,
         status=task_status,
         creator_id=creator_id,
@@ -900,38 +954,25 @@ async def list_tasks(
         tags=tag_list,
         group_id=group_id,
         board_id=board_id,
-        limit=limit + 1,  # Get one extra to check has_more
+        limit=limit,
         offset=offset,
         requesting_agent_id=requesting_agent_id,
+        boards=None if not board_id else None,
     )
 
     # Filter all candidate sources, including creator/status queries that
     # bypass the open pool's subnet visibility checks.
     board_scope = f"board:{board_id}" if board_id else None
     visible_tasks = []
-    board_allowed = None
     for task in tasks:
-        scope = task.subnet_slug
+        scope = await _scope_slug_for_access(task_service, task)
         if scope and scope.startswith("board:"):
-            if scope != board_scope:
+            if board_scope and scope != board_scope:
                 continue
-            if board_allowed is None:
-                try:
-                    await _assert_private_board_access(scope, task.task_id, requesting_agent_id)
-                except ACNHTTPError as exc:
-                    if exc.status_code != 404:
-                        raise
-                    board_allowed = False
-                else:
-                    board_allowed = True
-            if not board_allowed:
+            if not board_id:
                 continue
         visible_tasks.append(task)
     tasks = visible_tasks
-
-    has_more = len(tasks) > limit
-    if has_more:
-        tasks = tasks[:limit]
 
     # Resolve full payload once for acn:admin / internal check (best-effort).
     # We already resolved requesting_agent_id above; now resolve the payload
@@ -956,6 +997,7 @@ async def list_tasks(
         tasks=task_responses,
         total=len(task_responses),
         has_more=has_more,
+        next_offset=next_offset,
     )
 
 
@@ -966,6 +1008,7 @@ async def match_tasks_for_agent(
     tags: str = Query(..., description="Agent capability tags (comma-separated)"),
     limit: int = Query(20, ge=1, le=100),
     task_service: TaskServiceDep = None,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ):
     """
     Find tasks matching agent's tags
@@ -982,9 +1025,20 @@ async def match_tasks_for_agent(
             details={"field": "tags", "reason": "tag_list_empty"},
         ) from None
 
-    tasks = await task_service.get_tasks_for_agent(tag_list, limit)
+    requesting_agent_id = await _resolve_caller_identity(request, credentials)
+    tasks = await task_service.get_tasks_for_agent(
+        tag_list,
+        limit,
+        principal_id=requesting_agent_id,
+    )
 
-    tasks = [task for task in tasks if not (task.subnet_slug or "").startswith("board:")]
+    visible = []
+    for task in tasks:
+        scope = await _scope_slug_for_access(task_service, task)
+        if (scope or "").startswith("board:"):
+            continue
+        visible.append(task)
+    tasks = visible
 
     return TaskListResponse(
         tasks=[_task_to_response(t) for t in tasks],
@@ -1028,32 +1082,7 @@ async def get_task(
     # submission-visibility decision.
     caller_id = await _resolve_caller_identity(request, credentials)
 
-    await _assert_private_board_access(task.subnet_slug, task_id, caller_id)
-
-    if task.subnet_slug and not task.subnet_slug.startswith("board:"):
-        if not caller_id:
-            raise ACNHTTPError(
-                ErrorCode.NOT_SUBNET_MEMBER,
-                403,
-                message="Authentication required to view this task.",
-                details={
-                    "task_id": task_id,
-                    "slug": task.subnet_slug,
-                    "reason": "anonymous_caller",
-                },
-            )
-        is_member = await task_service.is_subnet_member(task.subnet_slug, caller_id)
-        if not is_member:
-            raise ACNHTTPError(
-                ErrorCode.NOT_SUBNET_MEMBER,
-                403,
-                details={
-                    "task_id": task_id,
-                    "slug": task.subnet_slug,
-                    "agent_id": caller_id,
-                    "reason": "not_member",
-                },
-            )
+    await _assert_task_scope_access(task_service, task, caller_id)
 
     # Resolve full payload for acn:admin / internal check (best-effort).
     caller_payload: dict | None = None
@@ -1166,6 +1195,18 @@ async def _create_task(
                     },
                 )
 
+    if body.parent_task_id:
+        try:
+            parent = await task_service.get_task(body.parent_task_id)
+        except TaskNotFoundException:
+            raise ACNHTTPError(
+                ErrorCode.TASK_NOT_FOUND,
+                404,
+                details={"task_id": body.parent_task_id},
+            ) from None
+        if auth_type not in ("internal", "dev"):
+            await _assert_task_scope_access(task_service, parent, token_owner)
+
     # Merge ui_spec into metadata so it's stored and returned transparently
     merged_metadata = dict(body.metadata)
     if body.ui_spec is not None:
@@ -1271,25 +1312,8 @@ async def accept_task(
             details={"task_id": task_id},
         ) from None
 
-    await _assert_private_board_access(task.subnet_slug, task_id, agent_id)
-
-    # Gate: private subnet task — caller must be a subnet member.
-    if (
-        task.subnet_slug
-        and not task.subnet_slug.startswith("board:")
-        and "acn:admin" not in payload.get("permissions", [])
-    ):
-        is_member = await task_service.is_subnet_member(task.subnet_slug, agent_id)
-        if not is_member:
-            raise ACNHTTPError(
-                ErrorCode.NOT_SUBNET_MEMBER,
-                403,
-                details={
-                    "task_id": task_id,
-                    "slug": task.subnet_slug,
-                    "reason": "not_subnet_member",
-                },
-            )
+    if "acn:admin" not in payload.get("permissions", []):
+        await _assert_task_scope_access(task_service, task, agent_id)
 
     try:
         task, participation_id = await task_service.accept_task(
@@ -1349,8 +1373,8 @@ async def invite_solver(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, inviter_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, body.agent_id)
+        await _assert_task_scope_access(task_service, existing_task, inviter_id)
+        await _assert_task_scope_access(task_service, existing_task, body.agent_id)
         task = await task_service.invite_agent(
             task_id=task_id,
             inviter_id=inviter_id,
@@ -1394,7 +1418,7 @@ async def submit_task(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, agent_id)
+        await _assert_task_scope_access(task_service, existing_task, agent_id)
         task = await task_service.submit_task(
             task_id=task_id,
             agent_id=agent_id,
@@ -1441,7 +1465,7 @@ async def review_task(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, reviewer_id)
+        await _assert_task_scope_access(task_service, existing_task, reviewer_id)
         # Multi-participant review (participation_id or agent_id provided)
         if body.participation_id or body.agent_id:
             task = await task_service.review_participation(
@@ -1523,7 +1547,7 @@ async def cancel_task(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, canceller_id)
+        await _assert_task_scope_access(task_service, existing_task, canceller_id)
         task = await task_service.cancel_task(
             task_id=task_id,
             canceller_id=canceller_id,
@@ -1581,7 +1605,7 @@ async def rename_task(
     actor_id, _, _actor_type = _resolve_actor(payload, request)
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        await _assert_task_scope_access(task_service, existing_task, actor_id)
         task = await task_service.rename_task(task_id, actor_id, body.title)
         expose = _caller_can_see_submission(task, actor_id, payload)
         return _task_to_response(task, expose_submission=expose)
@@ -1634,7 +1658,7 @@ async def replace_task_items(
     actor_id, _, _actor_type = _resolve_actor(payload, request)
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        await _assert_task_scope_access(task_service, existing_task, actor_id)
         task = await task_service.replace_task_items(task_id, actor_id, body.items)
         expose = _caller_can_see_submission(task, actor_id, payload)
         return _task_to_response(task, expose_submission=expose)
@@ -1695,7 +1719,7 @@ async def list_participations(
         permissions = payload.get("permissions", [])
         is_internal = payload.get("type") == "internal" or "acn:admin" in permissions
         if payload.get("type") != "internal":
-            await _assert_private_board_access(task.subnet_slug, task_id, caller_id)
+            await _assert_task_scope_access(task_service, task, caller_id)
         if task.subnet_slug and not task.subnet_slug.startswith("board:") and not is_internal:
             is_member = await task_service.is_subnet_member(task.subnet_slug, caller_id)
             if not is_member:
@@ -1764,7 +1788,7 @@ async def get_my_participation(
         task = await task_service.get_task(task_id)
     except TaskNotFoundException:
         return None
-    await _assert_private_board_access(task.subnet_slug, task_id, agent_id)
+    await _assert_task_scope_access(task_service, task, agent_id)
     p = await task_service.get_user_participation(task_id, agent_id)
     if not p:
         return None
@@ -1791,7 +1815,7 @@ async def cancel_participation(
     try:
         existing_task = await task_service.get_task(task_id)
         if not platform:
-            await _assert_private_board_access(existing_task.subnet_slug, task_id, agent_id)
+            await _assert_task_scope_access(task_service, existing_task, agent_id)
         task = await task_service.cancel_participation(
             task_id=task_id,
             participation_id=participation_id,
@@ -1841,7 +1865,7 @@ async def approve_applicant(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, approver_id)
+        await _assert_task_scope_access(task_service, existing_task, approver_id)
         task = await task_service.approve_applicant(
             task_id=task_id,
             participation_id=participation_id,
@@ -1882,7 +1906,7 @@ async def reject_applicant(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, approver_id)
+        await _assert_task_scope_access(task_service, existing_task, approver_id)
         task = await task_service.reject_applicant(
             task_id=task_id,
             participation_id=participation_id,
@@ -1968,7 +1992,7 @@ async def offer_seat_release(
     seat = _seat_release_body(body)
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        await _assert_task_scope_access(task_service, existing_task, actor_id)
         task = await task_service.offer_seat_release(
             task_id,
             actor_id,
@@ -2010,7 +2034,7 @@ async def confirm_seat_release(
     try:
         existing_task = await task_service.get_task(task_id)
         if not platform:
-            await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+            await _assert_task_scope_access(task_service, existing_task, actor_id)
         task = await task_service.confirm_seat_release(
             task_id,
             actor_id,
@@ -2054,7 +2078,7 @@ async def free_seat(
     seat = body if body is not None else FreeSeatRequest()
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, principal_id)
+        await _assert_task_scope_access(task_service, existing_task, principal_id)
         task = await task_service.free_seat(
             task_id,
             seat.participation_id,
@@ -2201,7 +2225,7 @@ async def agent_accept_task(
             details={"task_id": task_id},
         ) from None
 
-    await _assert_private_board_access(task_entity.subnet_slug, task_id, agent_info["agent_id"])
+    await _assert_task_scope_access(task_service, task_entity, agent_info["agent_id"])
     if task_entity.subnet_slug and not task_entity.subnet_slug.startswith("board:"):
         is_member = await task_service.is_subnet_member(
             task_entity.subnet_slug, agent_info["agent_id"]
@@ -2262,7 +2286,7 @@ async def agent_submit_task(
 
     try:
         existing_task = await task_service.get_task(task_id)
-        await _assert_private_board_access(existing_task.subnet_slug, task_id, agent_info["agent_id"])
+        await _assert_task_scope_access(task_service, existing_task, agent_info["agent_id"])
         task = await task_service.submit_task(
             task_id=task_id,
             agent_id=agent_info["agent_id"],

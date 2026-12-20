@@ -84,6 +84,60 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
+    async def patch_seat_release_offer(
+        self,
+        task_id: str,
+        *,
+        offer: dict,
+        expected_status: str,
+        expected_assignment_id: str | None = None,
+        participation_id: str | None = None,
+        fill_assignment_id: str | None = None,
+    ) -> bool:
+        """Write only the seat-release offer fields.
+
+        Conditions: live assignment (when given), status, and no submission.
+        ``fill_assignment_id`` mints a missing single-seat assignment id in
+        the same write. Returns False when a condition no longer holds.
+        Must not rewrite submission, assignee, or status.
+        """
+        pass
+
+    @abstractmethod
+    async def consume_offer_and_reopen_seat(
+        self,
+        task_id: str,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+    ) -> str | None:
+        """Consume a matching single-seat offer and reopen the seat.
+
+        One transaction: verify assignment, in-progress, not submitted, and
+        a current offer bound to this applicant and assignment; then clear
+        the occupant, retire the assignment, record the approved exit, and
+        drop the offer. Returns the retired assignment id, or None when a
+        condition failed.
+        """
+        pass
+
+    @abstractmethod
+    async def clear_seat_release_offers(
+        self,
+        task_id: str,
+        *,
+        participation_id: str | None = None,
+        expected_assignment_id: str | None = None,
+    ) -> None:
+        """Drop stored seat-release offers without rewriting other fields.
+
+        ``participation_id`` clears one multi-seat offer. Otherwise clears
+        the single-seat offer, optionally only when the live assignment
+        still matches ``expected_assignment_id``.
+        """
+        pass
+
+    @abstractmethod
     async def find_by_id(self, task_id: str) -> Task | None:
         """Find task by ID"""
         pass

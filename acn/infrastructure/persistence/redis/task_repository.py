@@ -148,6 +148,129 @@ redis.call('HSET', task_key, 'status', ARGV[2])
 return 1
 """
 
+# Check status and assignment, then write seat fields in one step.
+# ARGV[1] expected status, ARGV[2] expected assignment id (empty = skip),
+# ARGV[3] new status, ARGV[4] metadata JSON,
+# ARGV[5] assignee_id, ARGV[6] assignee_name, ARGV[7] assignee_type,
+# ARGV[8] assigned_at. Empty assignee fields are deleted.
+LUA_CAS_SEAT = """
+local task_key = KEYS[1]
+local current = redis.call('HGET', task_key, 'status')
+if not current then return 0 end
+if current ~= ARGV[1] then return 0 end
+if ARGV[2] ~= '' then
+    local raw = redis.call('HGET', task_key, 'metadata')
+    local metadata = {}
+    if raw and raw ~= '' then
+        local ok, loaded = pcall(cjson.decode, raw)
+        if ok and type(loaded) == 'table' then
+            metadata = loaded
+        end
+    end
+    local live = metadata['assignment_id']
+    if live ~= ARGV[2] then return 0 end
+end
+redis.call('HSET', task_key, 'status', ARGV[3])
+redis.call('HSET', task_key, 'metadata', ARGV[4])
+if ARGV[5] == '' then
+    redis.call('HDEL', task_key, 'assignee_id', 'assignee_name', 'assignee_type', 'assigned_at')
+else
+    redis.call('HSET', task_key, 'assignee_id', ARGV[5])
+    if ARGV[6] ~= '' then
+        redis.call('HSET', task_key, 'assignee_name', ARGV[6])
+    else
+        redis.call('HDEL', task_key, 'assignee_name')
+    end
+    if ARGV[7] ~= '' then
+        redis.call('HSET', task_key, 'assignee_type', ARGV[7])
+    else
+        redis.call('HDEL', task_key, 'assignee_type')
+    end
+    if ARGV[8] ~= '' then
+        redis.call('HSET', task_key, 'assigned_at', ARGV[8])
+    else
+        redis.call('HDEL', task_key, 'assigned_at')
+    end
+end
+return 1
+"""
+
+# Patch only seat-release offer metadata.
+# ARGV[1] expected status, ARGV[2] expected assignment (empty skip),
+# ARGV[3] participation id (empty = single), ARGV[4] offer JSON,
+# ARGV[5] fill assignment id (empty skip).
+LUA_PATCH_SEAT_OFFER = """
+local task_key = KEYS[1]
+local current = redis.call('HGET', task_key, 'status')
+if not current then return 0 end
+if current ~= ARGV[1] then return 0 end
+local submitted = redis.call('HGET', task_key, 'submitted_at')
+if submitted and submitted ~= '' then return 0 end
+local raw = redis.call('HGET', task_key, 'metadata')
+local metadata = {}
+if raw and raw ~= '' then
+    local ok, loaded = pcall(cjson.decode, raw)
+    if ok and type(loaded) == 'table' then
+        metadata = loaded
+    end
+end
+if ARGV[2] ~= '' then
+    local live = metadata['assignment_id']
+    if (not live or live == '') and ARGV[5] ~= '' then
+        metadata['assignment_id'] = ARGV[5]
+        live = ARGV[5]
+    end
+    if live ~= ARGV[2] then return 0 end
+end
+local offer = cjson.decode(ARGV[4])
+if ARGV[3] == '' then
+    metadata['seat_release_offer'] = offer
+else
+    local offers = metadata['seat_release_offers']
+    if type(offers) ~= 'table' then offers = {} end
+    offers[ARGV[3]] = offer
+    metadata['seat_release_offers'] = offers
+end
+redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
+return 1
+"""
+
+# Consume a matching single-seat offer and reopen the seat.
+# ARGV[1] applicant id, ARGV[2] expected assignment id.
+# Returns retired assignment id, or 0 on conflict.
+LUA_CONSUME_REOPEN_SEAT = """
+local task_key = KEYS[1]
+local current = redis.call('HGET', task_key, 'status')
+if current ~= 'in_progress' then return 0 end
+local submitted = redis.call('HGET', task_key, 'submitted_at')
+if submitted and submitted ~= '' then return 0 end
+local raw = redis.call('HGET', task_key, 'metadata')
+local metadata = {}
+if raw and raw ~= '' then
+    local ok, loaded = pcall(cjson.decode, raw)
+    if ok and type(loaded) == 'table' then
+        metadata = loaded
+    end
+end
+local live = metadata['assignment_id']
+if live ~= ARGV[2] then return 0 end
+local offer = metadata['seat_release_offer']
+if type(offer) ~= 'table' then return 0 end
+if offer['applicant_id'] ~= ARGV[1] then return 0 end
+if offer['assignment_id'] ~= ARGV[2] then return 0 end
+metadata['assignment_id'] = nil
+metadata['seat_release_offer'] = nil
+metadata['approved_exit'] = nil
+local exits = metadata['approved_exits']
+if type(exits) ~= 'table' then exits = {} end
+exits[ARGV[2]] = true
+metadata['approved_exits'] = exits
+redis.call('HSET', task_key, 'status', 'open')
+redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
+redis.call('HDEL', task_key, 'assignee_id', 'assignee_name', 'assignee_type', 'assigned_at')
+return ARGV[2]
+"""
+
 LUA_COMPLETE_PARTICIPATION = """
 local participation_key = KEYS[1]
 local active_count_key = KEYS[2]
@@ -220,6 +343,9 @@ class RedisTaskRepository(ITaskRepository):
         self._cancel_script: Any | None = None
         self._complete_script: Any | None = None
         self._cas_status_script: Any | None = None
+        self._cas_seat_script: Any | None = None
+        self._patch_offer_script: Any | None = None
+        self._consume_reopen_script: Any | None = None
 
     def _get_join_script(self) -> Any:
         if self._join_script is None:
@@ -240,6 +366,23 @@ class RedisTaskRepository(ITaskRepository):
         if self._cas_status_script is None:
             self._cas_status_script = self.redis.register_script(LUA_CAS_TASK_STATUS)
         return self._cas_status_script
+
+    def _get_cas_seat_script(self) -> Any:
+        if self._cas_seat_script is None:
+            self._cas_seat_script = self.redis.register_script(LUA_CAS_SEAT)
+        return self._cas_seat_script
+
+    def _get_patch_offer_script(self) -> Any:
+        if self._patch_offer_script is None:
+            self._patch_offer_script = self.redis.register_script(LUA_PATCH_SEAT_OFFER)
+        return self._patch_offer_script
+
+    def _get_consume_reopen_script(self) -> Any:
+        if self._consume_reopen_script is None:
+            self._consume_reopen_script = self.redis.register_script(
+                LUA_CONSUME_REOPEN_SEAT
+            )
+        return self._consume_reopen_script
 
     async def save(self, task: Task, *, session: Any | None = None) -> None:
         """Save or update a task in Redis.
@@ -363,15 +506,33 @@ class RedisTaskRepository(ITaskRepository):
         del session  # unused; preserved for interface parity
         task_key = f"acn:task:{task.task_id}"
         if expected_assignment_id:
-            raw = await self.redis.hget(task_key, "metadata")
-            metadata = {}
-            if raw:
-                loaded = json.loads(raw) if isinstance(raw, str) else raw
-                if isinstance(loaded, dict):
-                    metadata = loaded
-            live = metadata.get("assignment_id")
-            if live != expected_assignment_id:
+            existing = await self.find_by_id(task.task_id)
+            metadata = self._metadata_for_store(task)
+            assigned_at = ""
+            if task.assigned_at is not None:
+                assigned_at = (
+                    task.assigned_at.isoformat()
+                    if hasattr(task.assigned_at, "isoformat")
+                    else str(task.assigned_at)
+                )
+            cas_seat = self._get_cas_seat_script()
+            won = await cas_seat(
+                keys=[task_key],
+                args=[
+                    expected_status.value,
+                    expected_assignment_id,
+                    task.status.value,
+                    json.dumps(metadata),
+                    task.assignee_id or "",
+                    task.assignee_name or "",
+                    task.assignee_type or "",
+                    assigned_at,
+                ],
+            )
+            if not won:
                 return False
+            await self._sync_task_indexes(task, existing)
+            return True
         cas = self._get_cas_status_script()
         won = await cas(
             keys=[task_key],
@@ -407,6 +568,124 @@ class RedisTaskRepository(ITaskRepository):
             if isinstance(loaded, dict):
                 metadata = loaded
         metadata = Task.metadata_with_approved_exit(metadata, assignment_id)
+        await self.redis.hset(task_key, mapping={"metadata": json.dumps(metadata)})
+
+    def _metadata_for_store(self, task: Task) -> dict:
+        metadata = dict(task.metadata) if isinstance(task.metadata, dict) else {}
+        for stale_key in (
+            "parent_task_id",
+            "harness_url",
+            "harness_secret",
+            "dispatch_address",
+            "dispatch_key",
+        ):
+            metadata.pop(stale_key, None)
+        return metadata
+
+    async def _sync_task_indexes(self, task: Task, existing: Task | None) -> None:
+        async with self.redis.pipeline(transaction=False) as pipe:
+            if task.status == TaskStatus.OPEN:
+                timestamp = task.created_at.timestamp()
+                pipe.zadd("acn:tasks:open", {task.task_id: timestamp})
+            else:
+                pipe.zrem("acn:tasks:open", task.task_id)
+            db_mode = "assigned" if task.require_join_approval else "open"
+            pipe.sadd(f"acn:tasks:by_mode:{db_mode}", task.task_id)
+            pipe.sadd(f"acn:tasks:by_status:{task.status.value}", task.task_id)
+            if existing and existing.status != task.status:
+                pipe.srem(f"acn:tasks:by_status:{existing.status.value}", task.task_id)
+            for skill in task.required_tags:
+                pipe.sadd(f"acn:tasks:by_tag:{skill}", task.task_id)
+            if existing:
+                for old_skill in existing.required_tags:
+                    if old_skill not in task.required_tags:
+                        pipe.srem(f"acn:tasks:by_tag:{old_skill}", task.task_id)
+            pipe.sadd(f"acn:tasks:by_creator:{task.creator_id}", task.task_id)
+            if task.assignee_id:
+                pipe.sadd(f"acn:tasks:by_assignee:{task.assignee_id}", task.task_id)
+            if existing and existing.assignee_id and existing.assignee_id != task.assignee_id:
+                pipe.srem(f"acn:tasks:by_assignee:{existing.assignee_id}", task.task_id)
+            await pipe.execute()
+
+    async def patch_seat_release_offer(
+        self,
+        task_id: str,
+        *,
+        offer: dict,
+        expected_status: str,
+        expected_assignment_id: str | None = None,
+        participation_id: str | None = None,
+        fill_assignment_id: str | None = None,
+    ) -> bool:
+        script = self._get_patch_offer_script()
+        won = await script(
+            keys=[f"acn:task:{task_id}"],
+            args=[
+                expected_status,
+                expected_assignment_id or "",
+                participation_id or "",
+                json.dumps(offer),
+                fill_assignment_id or "",
+            ],
+        )
+        return bool(won)
+
+    async def consume_offer_and_reopen_seat(
+        self,
+        task_id: str,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+    ) -> str | None:
+        existing = await self.find_by_id(task_id)
+        script = self._get_consume_reopen_script()
+        retired = await script(
+            keys=[f"acn:task:{task_id}"],
+            args=[applicant_id, expected_assignment_id],
+        )
+        if not retired:
+            return None
+        if isinstance(retired, bytes):
+            retired = retired.decode()
+        current = await self.find_by_id(task_id)
+        if current is not None:
+            await self._sync_task_indexes(current, existing)
+        return str(retired)
+
+    async def clear_seat_release_offers(
+        self,
+        task_id: str,
+        *,
+        participation_id: str | None = None,
+        expected_assignment_id: str | None = None,
+    ) -> None:
+        task_key = f"acn:task:{task_id}"
+        raw = await self.redis.hget(task_key, "metadata")
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        metadata: dict = {}
+        if isinstance(raw, str) and raw:
+            try:
+                loaded = json.loads(raw)
+            except json.JSONDecodeError:
+                loaded = {}
+            if isinstance(loaded, dict):
+                metadata = loaded
+        if expected_assignment_id:
+            live = metadata.get("assignment_id")
+            if live != expected_assignment_id:
+                return
+        if participation_id:
+            offers = metadata.get("seat_release_offers")
+            if isinstance(offers, dict):
+                offers = dict(offers)
+                offers.pop(participation_id, None)
+                if offers:
+                    metadata["seat_release_offers"] = offers
+                else:
+                    metadata.pop("seat_release_offers", None)
+        else:
+            metadata.pop("seat_release_offer", None)
         await self.redis.hset(task_key, mapping={"metadata": json.dumps(metadata)})
 
     async def find_by_id(self, task_id: str) -> Task | None:

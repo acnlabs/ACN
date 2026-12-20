@@ -411,6 +411,8 @@ class Task:
         # on retired ids and are not copied onto this one.
         meta = dict(self.metadata) if isinstance(self.metadata, dict) else {}
         meta.pop("approved_exit", None)
+        meta.pop("seat_release_offer", None)
+        meta.pop("seat_release_offers", None)
         meta["assignment_id"] = str(uuid4())
         self.metadata = meta
 

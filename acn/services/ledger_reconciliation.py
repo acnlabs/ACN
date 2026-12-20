@@ -228,10 +228,8 @@ class InMemoryLedgerEntryView:
             entry
             for entry in self._entries
             if entry.channel_type == channel_type
-            and (
-                not (entry.account_identifier or "").strip()
-                or entry.account_identifier == account_identifier
-            )
+            and (entry.account_identifier or "").strip()
+            and entry.account_identifier == account_identifier
         )
 
 
@@ -554,20 +552,8 @@ class LedgerReconciliationJob:
             flagged.extend(new_flagged)
             channel_runs.append(_channel_run(listing, period_text, due=True, skip_reason=None))
 
-        due_accounts = {
-            (run.channel_type, run.account_identifier)
-            for run in channel_runs
-            if run.due
-        }
-        for entry_id, entry in seen_unscoped.items():
-            if entry_id in claimed_unscoped:
-                continue
-            account = (entry.account_identifier or "").strip()
-            if account and (entry.channel_type, account) not in due_accounts:
-                continue
-            flagged.append(
-                await self._flag(entry.entry_id, entry.channel_type, "missing_on_channel", now)
-            )
+        # Old rows without a determined account stay unmatched and unsuspended.
+        del seen_unscoped
 
         logger.info(
             "ledger_reconciliation_run_finished",
@@ -821,10 +807,9 @@ class LedgerRepositoryEntryView:
         for row in rows:
             item = _projection(row)
             account = (row.account_identifier or "").strip()
-            if account and account != account_identifier:
+            if not account or account != account_identifier:
                 continue
-            if account:
-                item = replace(item, account_identifier=account)
+            item = replace(item, account_identifier=account)
             projected.append(item)
         return tuple(projected)
 
@@ -908,13 +893,7 @@ def _select_rows(
         if entry.channel_type != listing.channel_type or _has_account(entry):
             continue
         seen_unscoped[entry.entry_id] = entry
-        if entry.entry_id in claimed_unscoped:
-            continue
-        hit = next((key for key in _pairing_keys(entry) if key in authority_refs), None)
-        if hit is None:
-            continue
-        claimed_unscoped.add(entry.entry_id)
-        selected.append(replace(entry, channel_reference=hit))
+    del claimed_unscoped, authority_refs
     return selected
 
 

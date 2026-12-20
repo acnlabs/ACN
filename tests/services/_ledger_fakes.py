@@ -113,13 +113,22 @@ class InMemoryLedgerRepository(ILedgerRepository):
             and incoming.get("status") == "open"
         ):
             raise LedgerInvariantError("closed wallet dispute cannot be reopened")
-        self._rows[entry.idempotency_key] = deepcopy(entry)
+        if (
+            current is not None
+            and current.get("status") == "closed"
+            and incoming != current
+        ):
+            raise LedgerInvariantError("closed wallet dispute cannot be overwritten")
+        stored.wallet_dispute = deepcopy(entry.wallet_dispute)
+        stored.status = entry.status
+        stored.updated_at = entry.updated_at
 
     async def cas_open_wallet_dispute(
         self,
         entry: LedgerEntry,
         *,
         session: object = None,
+        expected_status: str | None = None,
     ) -> bool:
         del session
         stored = self._rows.get(entry.idempotency_key)
@@ -130,7 +139,40 @@ class InMemoryLedgerRepository(ILedgerRepository):
             raise LedgerInvariantError("CAS open requires an open wallet dispute")
         if stored.wallet_dispute is not None:
             return False
-        self._rows[entry.idempotency_key] = deepcopy(entry)
+        if expected_status is not None and stored.status.value != expected_status:
+            return False
+        if expected_status is None and entry.status is LedgerEntryStatus.SUSPENDED:
+            if stored.status not in {
+                LedgerEntryStatus.AWAITING_RECEIPT,
+                LedgerEntryStatus.RECEIPT_UNFILLED,
+            }:
+                return False
+        elif expected_status is None and stored.status is not entry.status:
+            return False
+        stored.wallet_dispute = deepcopy(entry.wallet_dispute)
+        stored.status = entry.status
+        stored.updated_at = entry.updated_at
+        return True
+
+    async def cas_close_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: object = None,
+    ) -> bool:
+        del session
+        stored = self._rows.get(entry.idempotency_key)
+        if stored is None:
+            raise LedgerEntryNotFound(entry.idempotency_key)
+        incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
+        if incoming is None or incoming.get("status") != "closed":
+            raise LedgerInvariantError("CAS close requires a closed wallet dispute")
+        current = stored.wallet_dispute if isinstance(stored.wallet_dispute, dict) else None
+        if current is None or current.get("status") != "open":
+            return False
+        stored.wallet_dispute = deepcopy(entry.wallet_dispute)
+        stored.status = entry.status
+        stored.updated_at = entry.updated_at
         return True
 
     async def list_pending_due(

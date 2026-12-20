@@ -112,6 +112,7 @@ def _make_task(
     # with the route layer's URL parameter naming, but the value is
     # written to the entity attribute the production code reads.
     t.subnet_slug = slug
+    t.parent_task_id = None
     t.max_resubmit_attempts = None
     return t
 
@@ -243,7 +244,9 @@ class TestSubmissionRedaction:
             _make_task(creator_id=_AGENT_A, submission="work-1"),
             _make_task(creator_id=_AGENT_B, submission="work-2"),
         ]
-        stub_task_service.list_tasks = AsyncMock(return_value=tasks)
+        stub_task_service.list_visible_page = AsyncMock(
+            return_value=(tasks, False, len(tasks))
+        )
 
         with TestClient(app) as client:
             r = client.get("/api/v1/tasks")
@@ -259,7 +262,9 @@ class TestSubmissionRedaction:
         tasks = [
             _make_task(creator_id=_AGENT_A, submission="alpha-work"),
         ]
-        stub_task_service.list_tasks = AsyncMock(return_value=tasks)
+        stub_task_service.list_visible_page = AsyncMock(
+            return_value=(tasks, False, len(tasks))
+        )
 
         with TestClient(app) as client:
             r = client.get("/api/v1/tasks", headers=_auth(_API_KEY_A))

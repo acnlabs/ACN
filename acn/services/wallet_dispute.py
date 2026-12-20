@@ -253,6 +253,17 @@ def _closed_at(record: WalletDisputeRecord) -> datetime | None:
     return record.closed_at
 
 
+def _same_close_result(
+    record: WalletDisputeRecord,
+    outcome: str,
+    funds_reversed: bool,
+) -> bool:
+    result = record.channel_result
+    if result is None:
+        return False
+    return result.reported_outcome == outcome and result.funds_reversed is funds_reversed
+
+
 def _closed_dispute_overwrite(stored: object, incoming: object) -> bool:
     """True when a stored closed dispute would be replaced by different content."""
     if not isinstance(stored, dict) or stored.get("status") != "closed":
@@ -428,52 +439,62 @@ class WalletDisputeService:
         why = _require_text(reason, "reason")
         source_value = _coerce_source(source)
         channel_value = _coerce_channel(channel)
-        row = await ledger.get_by_idempotency_key(entry)
-        if row is None:
-            raise WalletDisputeError(f"ledger entry not found: {entry}")
-        existing = _record_from_body(row.wallet_dispute)
-        if existing is not None:
-            if existing.status == "closed":
-                raise WalletDisputeError("closed dispute cannot be reopened")
-            await self._repair_split(existing, row)
-            logger.info(
-                "wallet_dispute_entry_already_open",
-                dispute_id=existing.dispute_id,
-                entry_id=entry,
-                reason=why,
+        opened_record: WalletDisputeRecord | None = None
+        real_task: str | None = None
+        for _attempt in range(2):
+            row = await ledger.get_by_idempotency_key(entry)
+            if row is None:
+                raise WalletDisputeError(f"ledger entry not found: {entry}")
+            existing = _record_from_body(row.wallet_dispute)
+            if existing is not None:
+                if existing.status == "closed":
+                    raise WalletDisputeError("closed dispute cannot be reopened")
+                await self._repair_split(existing, row)
+                logger.info(
+                    "wallet_dispute_entry_already_open",
+                    dispute_id=existing.dispute_id,
+                    entry_id=entry,
+                    reason=why,
+                )
+                return
+
+            real_task = await self._real_payment_task_for_entry(
+                entry, payment_task_id, row
             )
-            return
+            if real_task:
+                await self._reject_foreign_payment_dispute(real_task)
 
-        real_task = await self._real_payment_task_for_entry(entry, payment_task_id, row)
-        if real_task:
-            await self._reject_foreign_payment_dispute(real_task)
-
-        dispute_id = str(uuid4())
-        terminal = row.status.value in _TERMINAL_STATUSES
-        priors: dict[str, str] = {}
-        ledger_applied = False
-        if not terminal:
-            if row.status is LedgerEntryStatus.SUSPENDED:
-                raise WalletDisputeError(f"ledger entry is already suspended: {entry}")
-            prior = row.suspend(now=datetime.now(UTC))
-            priors[entry] = prior
-            ledger_applied = True
-        record = WalletDisputeRecord(
-            dispute_id=dispute_id,
-            payment_task_id=real_task,
-            status="open",
-            source=source_value,
-            channel=channel_value,
-            reason=why,
-            suspended_entry_ids=[entry],
-            suspended_from=priors,
-            entry_suspension=ENTRY_SUSPENDED if ledger_applied else ENTRY_RELEASED,
-            ledger_suspension_applied=ledger_applied,
-            opened_at=datetime.now(UTC),
-        )
-        row.wallet_dispute = record.model_dump(mode="json")
-        opened = await self._cas_open_row(row)
-        if not opened:
+            expected_status = row.status.value
+            dispute_id = str(uuid4())
+            terminal = row.status.value in _TERMINAL_STATUSES
+            priors: dict[str, str] = {}
+            ledger_applied = False
+            if not terminal:
+                if row.status is LedgerEntryStatus.SUSPENDED:
+                    raise WalletDisputeError(
+                        f"ledger entry is already suspended: {entry}"
+                    )
+                prior = row.suspend(now=datetime.now(UTC))
+                priors[entry] = prior
+                ledger_applied = True
+            record = WalletDisputeRecord(
+                dispute_id=dispute_id,
+                payment_task_id=real_task,
+                status="open",
+                source=source_value,
+                channel=channel_value,
+                reason=why,
+                suspended_entry_ids=[entry],
+                suspended_from=priors,
+                entry_suspension=ENTRY_SUSPENDED if ledger_applied else ENTRY_RELEASED,
+                ledger_suspension_applied=ledger_applied,
+                opened_at=datetime.now(UTC),
+            )
+            row.wallet_dispute = record.model_dump(mode="json")
+            opened = await self._cas_open_row(row, expected_status=expected_status)
+            if opened:
+                opened_record = record
+                break
             stored_existing = await self._load_entry_record(entry)
             if stored_existing is not None and stored_existing.status == "closed":
                 raise WalletDisputeError("closed dispute cannot be reopened")
@@ -488,7 +509,9 @@ class WalletDisputeService:
                     reason=why,
                 )
                 return
+        if opened_record is None:
             raise WalletDisputeError("dispute was not persisted on the ledger entry")
+        dispute_id = opened_record.dispute_id
         stored = await self._load_entry_record(entry)
         if stored is None or stored.dispute_id != dispute_id or stored.status != "open":
             raise WalletDisputeError("dispute was not persisted on the ledger entry")
@@ -570,12 +593,23 @@ class WalletDisputeService:
         if not resolved:
             raise WalletDisputeError("wallet dispute is not open")
         closed: WalletDisputeRecord | None = None
+        saw_closed = False
         for item in resolved:
             current = await self._load_entry_record(item)
-            if current is None or current.status != "open":
+            if current is None:
+                continue
+            if current.status == "closed":
+                saw_closed = True
+                if _same_close_result(current, outcome, funds_reversed):
+                    closed = current
+                    continue
+                raise WalletDisputeError("dispute close conflict")
+            if current.status != "open":
                 continue
             closed = await self._close_one(item, current, outcome, funds_reversed)
         if closed is None:
+            if saw_closed:
+                raise WalletDisputeError("dispute close conflict")
             raise WalletDisputeError("wallet dispute is not open")
         return closed
 
@@ -610,8 +644,14 @@ class WalletDisputeService:
                 raise WalletDisputeError(f"missing prior status for ledger entry {entry_id}")
             row.release_suspension(prior_status=prior, now=datetime.now(UTC))
         row.wallet_dispute = closed.model_dump(mode="json")
-        await self._write_row(row)
+        won = await self._cas_close_row(row)
         stored = await self._load_entry_record(entry_id)
+        if not won:
+            if stored is not None and stored.status == "closed":
+                if _same_close_result(stored, outcome, funds_reversed):
+                    return stored
+                raise WalletDisputeError("dispute close conflict")
+            raise WalletDisputeError("closed dispute was not persisted on the ledger entry")
         if stored is None or stored.status != "closed":
             raise WalletDisputeError("closed dispute was not persisted on the ledger entry")
         real_task = real_payment_task_id(current.payment_task_id)
@@ -726,14 +766,35 @@ class WalletDisputeService:
         except LedgerInvariantError as exc:
             raise WalletDisputeError(str(exc)) from exc
 
-    async def _cas_open_row(self, row: LedgerEntry) -> bool:
+    async def _cas_open_row(
+        self,
+        row: LedgerEntry,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
         ledger = self._require_ledger()
         cas_open = getattr(ledger, "cas_open_wallet_dispute", None)
         try:
             if callable(cas_open):
-                return bool(await cas_open(row))
+                return bool(await cas_open(row, expected_status=expected_status))
             await self._write_row(row)
             return True
+        except TypeError:
+            if callable(cas_open):
+                return bool(await cas_open(row))
+            raise
+        except LedgerInvariantError as exc:
+            raise WalletDisputeError(str(exc)) from exc
+
+    async def _cas_close_row(self, row: LedgerEntry) -> bool:
+        ledger = self._require_ledger()
+        cas_close = getattr(ledger, "cas_close_wallet_dispute", None)
+        try:
+            if callable(cas_close):
+                return bool(await cas_close(row))
+            await self._write_row(row)
+            stored = await self._load_entry_record(row.idempotency_key)
+            return stored is not None and stored.status == "closed"
         except LedgerInvariantError as exc:
             raise WalletDisputeError(str(exc)) from exc
 

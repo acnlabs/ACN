@@ -1,0 +1,140 @@
+"""Child tasks inherit root scope; lists page by scanned position."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from acn.core.entities.task import Task, TaskStatus
+from acn.services.task_service import TaskService
+
+
+def _task(
+    task_id: str,
+    *,
+    parent: str | None = None,
+    subnet_slug: str | None = None,
+    board_id: str | None = None,
+) -> Task:
+    task = Task(
+        task_id=task_id,
+        creator_type="human",
+        creator_id="owner",
+        creator_name="Owner",
+        title=task_id,
+        description=task_id,
+        parent_task_id=parent,
+        subnet_slug=subnet_slug,
+        status=TaskStatus.OPEN,
+    )
+    if board_id:
+        task.metadata = {"board_id": board_id}
+    return task
+
+
+def _service(repo: AsyncMock, pool: AsyncMock | None = None) -> TaskService:
+    return TaskService(
+        repository=repo,
+        task_pool=pool or AsyncMock(),
+        payment_manager=None,
+        webhook_service=None,
+        activity_service=None,
+        escrow_client=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_child_create_inherits_private_board_root_scope():
+    root = _task("root", subnet_slug="board:priv", board_id="priv")
+    repo = AsyncMock()
+    repo.find_by_id.side_effect = lambda task_id: root if task_id == "root" else None
+    pool = AsyncMock()
+    service = _service(repo, pool)
+    created = await service.create_task(
+        creator_type="human",
+        creator_id="owner",
+        creator_name="Owner",
+        title="child",
+        description="child",
+        parent_task_id="root",
+    )
+    assert created.subnet_slug == "board:priv"
+    assert created.metadata.get("board_id") == "priv"
+    pool.add.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_child_create_inherits_ordinary_subnet_scope():
+    root = _task("root", subnet_slug="acn-lab")
+    repo = AsyncMock()
+    repo.find_by_id.side_effect = lambda task_id: root if task_id == "root" else None
+    service = _service(repo)
+    created = await service.create_task(
+        creator_type="human",
+        creator_id="owner",
+        creator_name="Owner",
+        title="child",
+        description="child",
+        parent_task_id="root",
+    )
+    assert created.subnet_slug == "acn-lab"
+
+
+@pytest.mark.asyncio
+async def test_match_and_history_keep_public_tasks_without_boards():
+    public = _task("public")
+    repo = AsyncMock()
+    repo.find_by_id.return_value = None
+    repo.find_by_assignee.return_value = [public]
+    repo.find_participations_by_user.return_value = []
+    pool = AsyncMock()
+    pool.find_tasks_for_agent.return_value = [public]
+    service = _service(repo, pool)
+    matched = await service.get_tasks_for_agent(["python"], principal_id="agent-1")
+    assert [task.task_id for task in matched] == ["public"]
+    history = await service.get_agent_task_history("agent-1")
+    assert [item["task_id"] for item in history] == ["public"]
+
+
+@pytest.mark.asyncio
+async def test_list_page_scans_past_hidden_rows_and_advances_by_scan():
+    hidden = [
+        _task(f"priv-{index}", subnet_slug="board:priv", board_id="priv")
+        for index in range(3)
+    ]
+    visible = [_task("pub-a"), _task("pub-b")]
+    pool = AsyncMock()
+
+    async def _open(*, mode, tags, limit, offset, requesting_agent_id):
+        rows = hidden + visible
+        return rows[offset : offset + limit]
+
+    pool.get_open_tasks.side_effect = _open
+    repo = AsyncMock()
+    repo.find_by_id.return_value = None
+    service = _service(repo, pool)
+    page, has_more, next_offset = await service.list_visible_page(
+        limit=2,
+        offset=0,
+        requesting_agent_id="stranger",
+    )
+    assert [task.task_id for task in page] == ["pub-a", "pub-b"]
+    assert next_offset == 5
+    assert has_more is False
+
+    first, more, cursor = await service.list_visible_page(
+        limit=1,
+        offset=0,
+        requesting_agent_id="stranger",
+    )
+    assert [task.task_id for task in first] == ["pub-a"]
+    assert cursor == 4
+    assert more is True
+    second, _, cursor2 = await service.list_visible_page(
+        limit=1,
+        offset=cursor,
+        requesting_agent_id="stranger",
+    )
+    assert [task.task_id for task in second] == ["pub-b"]
+    assert cursor2 == 5
