@@ -816,14 +816,22 @@ class RedisTaskRepository(ITaskRepository):
         return tasks
 
     async def find_by_board(
-        self, board_id: str, limit: int = 100, *, offset: int = 0, status: TaskStatus | None = None
+        self,
+        board_id: str,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        status: TaskStatus | None = None,
+        session: Any | None = None,
     ) -> list[Task]:
         """Find tasks by TaskBoard id (metadata hint; scan-based, suitable for small data sets).
 
         SoT 由 backend board_tasks 表保证；此处仅提供 ACN 候选集。
         用全状态 by_status 索引取并集（与 PG 版语义一致——不限 open），
         再按 metadata.board_id 过滤、created_at 倒序截断。
+        ``session`` is ignored; Redis has no SQL transaction.
         """
+        del session
         statuses = (status,) if status is not None else TaskStatus
         status_keys = [f"acn:tasks:by_status:{state.value}" for state in statuses]
         raw_ids = await self.redis.sunion(*status_keys)
