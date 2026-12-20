@@ -141,8 +141,11 @@ class ILedgerRepository(ABC):
     ) -> None:
         """Persist hang state and ``wallet_dispute`` together.
 
-        Refuse to write ``status=open`` over a stored closed dispute.
-        A close must land even when ``dispute_id`` is unchanged.
+        Update only dispute fields and status. Preserve receipt,
+        channel event id, and other settlement columns from the stored
+        row. Refuse to write ``status=open`` over a stored closed
+        dispute. A close must land even when ``dispute_id`` is
+        unchanged, and only from ``open``.
         """
 
     @abstractmethod
@@ -151,10 +154,26 @@ class ILedgerRepository(ABC):
         entry: LedgerEntry,
         *,
         session: AsyncSession | None = None,
+        expected_status: str | None = None,
     ) -> bool:
         """Open a dispute only while ``wallet_dispute`` is still empty.
 
-        Return True when this call wrote the hang and the open body.
-        Return False when another writer already stored a dispute.
-        Last-write-wins is not allowed on the open path.
+        ``expected_status`` is the status observed before the hang.
+        The write must not replace receipt, event id, or a later
+        terminal status. Return True when this call wrote the hang
+        and the open body. Return False on conflict so the caller
+        can reload.
+        """
+
+    @abstractmethod
+    async def cas_close_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        """Close a dispute only while the stored body is still ``open``.
+
+        Return True when this call wrote the closed body. Return False
+        when another writer already closed or the row moved.
         """

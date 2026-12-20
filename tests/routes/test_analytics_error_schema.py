@@ -300,11 +300,20 @@ def test_public_feed_filters_historical_private_task_events(monkeypatch, stub_ac
         {"event_id": "public", "task_id": "public-task"},
         {"event_id": "unrelated"},
     ]
-    task_service = SimpleNamespace(get_task=AsyncMock(side_effect=[
-        SimpleNamespace(subnet_slug="private-subnet"),
-        TaskNotFoundException("deleted"),
-        SimpleNamespace(subnet_slug=None),
-    ]))
+
+    async def resolve_root_task(task: object) -> object:
+        return task
+
+    task_service = SimpleNamespace(
+        get_task=AsyncMock(
+            side_effect=[
+                SimpleNamespace(subnet_slug="private-subnet"),
+                TaskNotFoundException("deleted"),
+                SimpleNamespace(subnet_slug=None),
+            ]
+        ),
+        resolve_root_task=resolve_root_task,
+    )
     monkeypatch.setattr("acn.routes.analytics.get_task_service", lambda: task_service)
 
     response = TestClient(app).get("/api/v1/analytics/activities")

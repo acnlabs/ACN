@@ -602,6 +602,7 @@ class TestTasksContract:
     def stub_task_service(self):
         svc = AsyncMock()
         svc.list_tasks = AsyncMock(return_value=[])
+        svc.list_visible_page = AsyncMock(return_value=([], False, 0))
         svc.get_task = AsyncMock(return_value=None)
         return svc
 
@@ -614,7 +615,7 @@ class TestTasksContract:
         app.dependency_overrides.clear()
 
         assert r.status_code == 200
-        stub_task_service.list_tasks.assert_awaited_once()
+        stub_task_service.list_visible_page.assert_awaited_once()
 
 
 # ─────────────────────────────────────────────

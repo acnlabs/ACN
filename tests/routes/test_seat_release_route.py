@@ -92,9 +92,50 @@ def _wire(monkeypatch, *, task: Task | None = None):
     async def _save(*_args, **_kwargs):
         return True
 
+    async def _patch_offer(task_id, **kwargs):
+        offer = kwargs["offer"]
+        meta = dict(occupied.metadata) if isinstance(occupied.metadata, dict) else {}
+        fill = kwargs.get("fill_assignment_id")
+        if fill and not meta.get("assignment_id"):
+            meta["assignment_id"] = fill
+        participation_id = kwargs.get("participation_id")
+        if participation_id:
+            offers = dict(meta.get("seat_release_offers") or {})
+            offers[participation_id] = offer
+            meta["seat_release_offers"] = offers
+        else:
+            meta["seat_release_offer"] = offer
+        occupied.metadata = meta
+        return True
+
+    async def _consume(task_id, **kwargs):
+        occupied.reopen()
+        occupied.remember_approved_exit(kwargs["expected_assignment_id"])
+        meta = dict(occupied.metadata) if isinstance(occupied.metadata, dict) else {}
+        meta.pop("seat_release_offer", None)
+        occupied.metadata = meta
+        return kwargs["expected_assignment_id"]
+
+    async def _clear_offers(task_id, **kwargs):
+        meta = dict(occupied.metadata) if isinstance(occupied.metadata, dict) else {}
+        participation_id = kwargs.get("participation_id")
+        if participation_id:
+            offers = dict(meta.get("seat_release_offers") or {})
+            offers.pop(participation_id, None)
+            if offers:
+                meta["seat_release_offers"] = offers
+            else:
+                meta.pop("seat_release_offers", None)
+        else:
+            meta.pop("seat_release_offer", None)
+        occupied.metadata = meta
+
     repo.find_by_id.return_value = occupied
     repo.save.side_effect = _save
     repo.compare_and_save.side_effect = _save
+    repo.patch_seat_release_offer.side_effect = _patch_offer
+    repo.consume_offer_and_reopen_seat.side_effect = _consume
+    repo.clear_seat_release_offers.side_effect = _clear_offers
     pool.has_agent_completed.return_value = False
     service = TaskService(repository=repo, task_pool=pool, escrow_client=escrow)
 
@@ -126,7 +167,10 @@ def test_offer_does_not_free_the_seat(monkeypatch):
     body = response.json()
     assert body["status"] == "in_progress"
     assert body["assignee_id"] == "agent-old"
-    assert body["metadata"]["seat_release_offer"] == "agent-old"
+    offer = body["metadata"]["seat_release_offer"]
+    assert offer["applicant_id"] == "agent-old"
+    assert offer["task_id"] == "task-001"
+    assert offer["assignment_id"] == "asg-old"
     assert body["reward"] == "50"
     assert wired.task.status == TaskStatus.IN_PROGRESS
     assert wired.task.assignee_id == "agent-old"

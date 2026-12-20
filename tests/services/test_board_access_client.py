@@ -107,6 +107,7 @@ async def test_private_task_list_requires_matching_board_and_current_grant(
     from starlette.requests import Request
 
     from acn.core.entities.task import Task
+    from acn.core.errors import ACNHTTPError
     from acn.routes import tasks
 
     monkeypatch.setattr(tasks, "_resolve_caller_identity", AsyncMock(return_value="agent-1"))
@@ -118,7 +119,7 @@ async def test_private_task_list_requires_matching_board_and_current_grant(
         (b"x-internal-token", b"test-token" if trusted else b"invalid-token"),
     ]
     service = AsyncMock()
-    service.list_tasks.return_value = [
+    listed = [
         Task(
             task_id="task-1",
             creator_type="human",
@@ -129,21 +130,33 @@ async def test_private_task_list_requires_matching_board_and_current_grant(
             subnet_slug="board:tb_test",
         ),
     ]
-    response = await unwrap(tasks.list_tasks)(
-        Request({"type": "http", "headers": headers}),
-        mode=None,
-        status=None,
-        tags=None,
-        creator_id=None,
-        assignee_id=None,
-        group_id=None,
-        board_id=board_id,
-        limit=20,
-        offset=0,
-        task_service=service,
-        credentials=None,
-    )
-    assert [task.task_id for task in response.tasks] == expected
+    service.list_visible_page.return_value = (listed, False, len(listed))
+    kwargs = {
+        "mode": None,
+        "status": None,
+        "tags": None,
+        "creator_id": None,
+        "assignee_id": None,
+        "group_id": None,
+        "board_id": board_id,
+        "limit": 20,
+        "offset": 0,
+        "task_service": service,
+        "credentials": None,
+    }
+    if board_id == "tb_test" and not grant:
+        with pytest.raises(ACNHTTPError) as denied:
+            await unwrap(tasks.list_tasks)(
+                Request({"type": "http", "headers": headers}),
+                **kwargs,
+            )
+        assert denied.value.status_code == 404
+    else:
+        response = await unwrap(tasks.list_tasks)(
+            Request({"type": "http", "headers": headers}),
+            **kwargs,
+        )
+        assert [task.task_id for task in response.tasks] == expected
     if board_id == "tb_test":
         assert check.await_args.args[-1] == ("forwarded-agent" if trusted else "agent-1")
 

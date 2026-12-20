@@ -400,6 +400,8 @@ class TestTasksFlatErrorSchemaCrossModule:
         disambiguates anonymous vs non-member callers for the SDK.
         """
         target = MagicMock()
+        target.task_id = "task-target"
+        target.parent_task_id = None
         target.subnet_slug = "subnet-private"
         target.creator_id = "user-1"
         stub_task_service_for_followup.get_task = AsyncMock(return_value=target)
@@ -431,6 +433,8 @@ class TestTasksFlatErrorSchemaCrossModule:
         private-subnet gate's second branch fires.
         """
         target = MagicMock()
+        target.task_id = "task-target"
+        target.parent_task_id = None
         target.subnet_slug = "subnet-private"
         target.creator_id = "user-1"
         stub_task_service_for_followup.get_task = AsyncMock(return_value=target)

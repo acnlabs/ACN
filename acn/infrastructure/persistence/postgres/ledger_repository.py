@@ -212,42 +212,103 @@ class PostgresLedgerRepository(ILedgerRepository):
     ) -> None:
         incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
         incoming_status = incoming.get("status") if incoming is not None else None
-        values = _entry_insert_values(entry)
-        values.pop("idempotency_key", None)
-        values.pop("created_at", None)
+        values = {
+            "wallet_dispute": entry.wallet_dispute,
+            "status": entry.status.value,
+            "updated_at": entry.updated_at,
+        }
         async with self._session_scope(session) as sess:
-            stmt = (
-                update(LedgerEntryModel)
+            current = await sess.execute(
+                select(LedgerEntryModel)
                 .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
-                .where(
+                .with_for_update()
+            )
+            stored = current.scalar_one_or_none()
+            if stored is None:
+                raise LedgerEntryNotFound(entry.idempotency_key)
+            if closed_wallet_dispute_overwrite(stored.wallet_dispute, entry.wallet_dispute):
+                raise LedgerInvariantError("closed wallet dispute cannot be overwritten")
+            stmt = update(LedgerEntryModel).where(
+                LedgerEntryModel.idempotency_key == entry.idempotency_key
+            )
+            if incoming_status == "closed":
+                stmt = stmt.where(LedgerEntryModel.wallet_dispute["status"].astext == "open")
+            else:
+                stmt = stmt.where(
                     or_(
                         LedgerEntryModel.wallet_dispute.is_(None),
                         LedgerEntryModel.wallet_dispute["status"].astext != "closed",
-                        incoming_status == "closed",
                     )
                 )
-            )
             result = await sess.execute(stmt.values(**values))
             if result.rowcount != 1:
-                raise LedgerEntryNotFound(entry.idempotency_key)
+                raise LedgerInvariantError("wallet dispute write lost the race")
 
     async def cas_open_wallet_dispute(
         self,
         entry: LedgerEntry,
         *,
         session: AsyncSession | None = None,
+        expected_status: str | None = None,
     ) -> bool:
         incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
         if incoming is None or incoming.get("status") != "open":
             raise LedgerInvariantError("CAS open requires an open wallet dispute")
-        values = _entry_insert_values(entry)
-        values.pop("idempotency_key", None)
-        values.pop("created_at", None)
+        values = {
+            "wallet_dispute": entry.wallet_dispute,
+            "status": entry.status.value,
+            "updated_at": entry.updated_at,
+        }
         async with self._session_scope(session) as sess:
             stmt = (
                 update(LedgerEntryModel)
                 .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
                 .where(LedgerEntryModel.wallet_dispute.is_(None))
+            )
+            if expected_status is not None:
+                stmt = stmt.where(LedgerEntryModel.status == expected_status)
+            elif entry.status is LedgerEntryStatus.SUSPENDED:
+                stmt = stmt.where(
+                    LedgerEntryModel.status.in_(
+                        (
+                            LedgerEntryStatus.AWAITING_RECEIPT.value,
+                            LedgerEntryStatus.RECEIPT_UNFILLED.value,
+                        )
+                    )
+                )
+            else:
+                stmt = stmt.where(LedgerEntryModel.status == entry.status.value)
+            result = await sess.execute(stmt.values(**values))
+            if result.rowcount == 1:
+                return True
+            existing = await sess.execute(
+                select(LedgerEntryModel).where(
+                    LedgerEntryModel.idempotency_key == entry.idempotency_key
+                )
+            )
+            if existing.scalar_one_or_none() is None:
+                raise LedgerEntryNotFound(entry.idempotency_key)
+            return False
+
+    async def cas_close_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
+        if incoming is None or incoming.get("status") != "closed":
+            raise LedgerInvariantError("CAS close requires a closed wallet dispute")
+        values = {
+            "wallet_dispute": entry.wallet_dispute,
+            "status": entry.status.value,
+            "updated_at": entry.updated_at,
+        }
+        async with self._session_scope(session) as sess:
+            stmt = (
+                update(LedgerEntryModel)
+                .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
+                .where(LedgerEntryModel.wallet_dispute["status"].astext == "open")
             )
             result = await sess.execute(stmt.values(**values))
             if result.rowcount == 1:

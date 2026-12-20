@@ -73,6 +73,17 @@ def _shows_in_activity(task: object) -> bool:
     return not (isinstance(slug, str) and slug.startswith("board:"))
 
 
+def _settlement_account_identifier(task: Task) -> str | None:
+    """Bind the paying account on the settlement ledger row."""
+    metadata = task.metadata if isinstance(task.metadata, dict) else {}
+    for key in ("account_identifier", "channel_account"):
+        raw = metadata.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    creator = (task.creator_id or "").strip()
+    return creator or None
+
+
 class TaskNotFoundException(Exception):
     """Task not found"""
 
@@ -447,14 +458,35 @@ class TaskService:
         Returns:
             Created task
         """
+        if max_resubmit_attempts is not None and (
+            max_resubmit_attempts < 1 or max_resubmit_attempts > 2147483647
+        ):
+            raise ValueError("max_resubmit_attempts is outside the database range")
+
         task_id = str(uuid4())
+        inherited_board_id: str | None = None
         if parent_task_id:
             await self._ensure_new_parent(task_id, parent_task_id)
+            root = await self.resolve_root_task_id(parent_task_id)
+            inherited_board_id = _task_board_id(root)
+            if root.subnet_slug:
+                if subnet_slug and subnet_slug != root.subnet_slug:
+                    raise ValueError("Child task scope must match the root")
+                if (
+                    private_board_id
+                    and root.subnet_slug != f"board:{private_board_id}"
+                ):
+                    raise ValueError("Child task scope must match the root")
+                subnet_slug = root.subnet_slug
+                if root.subnet_slug.startswith("board:"):
+                    private_board_id = root.subnet_slug.removeprefix("board:")
+            elif inherited_board_id:
+                private_board_id = private_board_id or inherited_board_id
 
-        if subnet_slug and subnet_slug.startswith("board:"):
+        if subnet_slug and subnet_slug.startswith("board:") and not parent_task_id:
             raise ValueError("Reserved task scope")
         if private_board_id:
-            if subnet_slug is not None:
+            if subnet_slug is not None and not subnet_slug.startswith("board:"):
                 raise ValueError("Private board tasks cannot use a subnet")
             subnet_slug = f"board:{private_board_id}"
 
@@ -490,6 +522,8 @@ class TaskService:
             "dispatch_key",
         ):
             metadata.pop(stale_key, None)
+        if inherited_board_id and not metadata.get("board_id"):
+            metadata["board_id"] = inherited_board_id
 
         task = Task(
             task_id=task_id,
@@ -520,6 +554,7 @@ class TaskService:
         )
 
         # Escrow lock: explicit opt-in only
+        locked_escrow_id: str | None = None
         if self.escrow and use_escrow and float(total_budget) > 0:
             logger.info(
                 "escrow_lock_attempt",
@@ -540,6 +575,7 @@ class TaskService:
             )
             if not result.success:
                 raise ValueError(f"Failed to lock budget: {result.error}")
+            locked_escrow_id = result.escrow_id
             logger.info(
                 "escrow_locked_for_task",
                 task_id=task_id,
@@ -568,7 +604,30 @@ class TaskService:
                 except Exception as e:
                     logger.error("failed_to_create_payment_task", error=str(e))
 
-        await self.task_pool.add(task)
+        try:
+            await self.task_pool.add(task)
+        except Exception:
+            if locked_escrow_id and self.escrow is not None:
+                try:
+                    refunded = await self.escrow.refund_v2(
+                        locked_escrow_id,
+                        reason="task create failed after escrow lock",
+                    )
+                    if not refunded.success:
+                        logger.error(
+                            "escrow_compensate_failed",
+                            task_id=task_id,
+                            escrow_id=locked_escrow_id,
+                            error=refunded.error,
+                        )
+                except Exception as refund_exc:
+                    logger.error(
+                        "escrow_compensate_error",
+                        task_id=task_id,
+                        escrow_id=locked_escrow_id,
+                        error=str(refund_exc),
+                    )
+            raise
         await self._notify_webhook(WebhookEventType.TASK_CREATED, task)
 
         if self.activity and _shows_in_activity(task):
@@ -607,6 +666,43 @@ class TaskService:
             links[found.task_id] = found.parent_task_id
             current_id = found.parent_task_id
         ensure_parent_link(links, child_id=child_id, parent_id=parent_id)
+
+    async def resolve_root_task_id(self, task_id: str) -> Task:
+        """Return the root task for ``task_id``, or the task itself."""
+        current = await self.get_task(task_id)
+        seen: set[str] = set()
+        while current.parent_task_id:
+            if current.task_id in seen:
+                raise ValueError("Task parent chain cycles")
+            seen.add(current.task_id)
+            current = await self.get_task(current.parent_task_id)
+        return current
+
+    async def resolve_root_task(self, task: Task) -> Task:
+        """Return the root of ``task``. A missing parent fails closed."""
+        if not task.parent_task_id:
+            return task
+        return await self.resolve_root_task_id(task.parent_task_id)
+
+    async def tasks_with_ancestors(self, tasks: list[Task]) -> list[Task]:
+        """Return ``tasks`` plus every missing ancestor needed to resolve roots."""
+        by_id = {task.task_id: task for task in tasks}
+        pending = [
+            task.parent_task_id
+            for task in tasks
+            if task.parent_task_id and task.parent_task_id not in by_id
+        ]
+        while pending:
+            parent_id = pending.pop()
+            if not parent_id or parent_id in by_id:
+                continue
+            found = await self.repository.find_by_id(parent_id)
+            if found is None or not isinstance(found, Task):
+                continue
+            by_id[found.task_id] = found
+            if found.parent_task_id and found.parent_task_id not in by_id:
+                pending.append(found.parent_task_id)
+        return list(by_id.values())
 
     async def get_task(self, task_id: str) -> Task:
         """
@@ -650,13 +746,15 @@ class TaskService:
             raise PermissionError("Creator cannot accept their own task")
 
         # ---- Subnet access control ----
-        if task.subnet_slug and task.subnet_slug.startswith("board:"):
-            if task.subnet_slug != authorized_board_scope:
+        root = await self.resolve_root_task(task)
+        scope = root.subnet_slug
+        if scope and scope.startswith("board:"):
+            if authorized_board_scope != scope:
                 raise PermissionError("Private board access required")
-        elif task.subnet_slug:
+        elif scope:
             if not self.subnet_repository:
                 raise PermissionError("Subnet access control not configured")
-            subnet = await self.subnet_repository.find_by_id(task.subnet_slug)
+            subnet = await self.subnet_repository.find_by_id(scope)
             if not subnet:
                 raise PermissionError("Task subnet not found or deleted")
             if agent_id not in (subnet.member_agent_ids or set()):
@@ -1233,7 +1331,14 @@ class TaskService:
 
         if task.auto_approve:
             logger.info("auto_approving_task", task_id=task_id)
-            task = await self._auto_complete_task(task)
+            if self._saga_enabled:
+                task = await self.complete_task(
+                    task_id,
+                    "system:auto",
+                    "Auto-approved on submission",
+                )
+            else:
+                task = await self._auto_complete_task(task)
 
         return task
 
@@ -1374,30 +1479,12 @@ class TaskService:
         # Record completion
         await self.task_pool.record_completion(task.task_id, p.participant_id)
 
-        # Distribute reward
-        reward_moved = False
-        if task.reward_currency.lower() in PLATFORM_CURRENCIES and float(task.reward) > 0:
-            reward_result = await self._distribute_reward(
-                task=task,
-                amount=float(task.reward),
-                description=f"Auto-reward for task: {task.title} (participation {p.participation_id})",
-                participant_id=p.participant_id,
-            )
-            if self._escrow_money_moved(reward_result):
-                reward_moved = True
-                logger.info(
-                    "auto_reward_distributed_participation",
-                    task_id=task.task_id,
-                    participation_id=p.participation_id,
-                    agent_amount=reward_result.get("agent_amount"),
-                    acn_amount=reward_result.get("acn_amount"),
-                    provider_amount=reward_result.get("provider_amount"),
-                )
-        await self._write_completion_ledger(
+        await self._settle_participation(
             task,
+            p,
+            approver_id="system:auto",
+            notes="Auto-approved on submission",
             trigger=f"auto_complete:{p.participation_id}",
-            assignee_id=p.participant_id,
-            succeeded=reward_moved,
         )
 
         # 批准事件（auto_approve 路径）：与人工审批路径对称，驱动 backend XP 等下游
@@ -1449,12 +1536,26 @@ class TaskService:
             p = await self.repository.find_participation_by_user_and_task(
                 task_id, agent_id, active_only=False
             )
-            if not p or p.status != ParticipationStatus.SUBMITTED:
+            if not p or p.status not in {
+                ParticipationStatus.SUBMITTED,
+                ParticipationStatus.COMPLETED,
+            }:
                 raise ValueError("No submitted participation found for this agent")
         else:
             raise ValueError("Either participation_id or agent_id is required")
 
         if approved:
+            if p.status == ParticipationStatus.COMPLETED:
+                await self._settle_participation(
+                    task,
+                    p,
+                    approver_id=approver_id,
+                    notes=notes,
+                    trigger=f"review_pass:{p.participation_id}",
+                )
+                return task
+            if p.status != ParticipationStatus.SUBMITTED:
+                raise ValueError("Participation is not submitted")
             new_count = await self.task_pool.complete_participation(
                 participation_id=p.participation_id,
                 task_id=task_id,
@@ -1464,21 +1565,12 @@ class TaskService:
 
             await self.task_pool.record_completion(task_id, p.participant_id)
 
-            # Distribute per-completion reward
-            reward_moved = False
-            if task.reward_currency.lower() in PLATFORM_CURRENCIES and float(task.reward) > 0:
-                reward_result = await self._distribute_reward(
-                    task=task,
-                    amount=float(task.reward),
-                    description=f"Reward for task: {task.title} (participation {p.participation_id})",
-                    participant_id=p.participant_id,
-                )
-                reward_moved = self._escrow_money_moved(reward_result)
-            await self._write_completion_ledger(
+            await self._settle_participation(
                 task,
+                p,
+                approver_id=approver_id,
+                notes=notes,
                 trigger=f"review_pass:{p.participation_id}",
-                assignee_id=p.participant_id,
-                succeeded=reward_moved,
             )
 
             if self.activity and _shows_in_activity(task):
@@ -1591,6 +1683,10 @@ class TaskService:
             if "expected status" in str(exc):
                 raise TaskStatusConflict(task_id, expected_status, "changed") from exc
             raise
+
+        await self.repository.clear_seat_release_offers(
+            task_id, participation_id=participation_id
+        )
 
         logger.info(
             "participation_cancelled_by_user",
@@ -1750,6 +1846,8 @@ class TaskService:
             _restore_single_seat(task, snap)
             raise TaskStatusConflict(task.task_id, TaskStatus.IN_PROGRESS.value, "changed")
 
+        await self.repository.clear_seat_release_offers(task.task_id)
+
         logger.info(
             "seat_freed",
             task_id=task.task_id,
@@ -1802,6 +1900,9 @@ class TaskService:
             # the status and assignee fields, back over the row.
             task.remember_approved_exit(participation_id)
             await self.repository.record_approved_exit(task.task_id, participation_id)
+        await self.repository.clear_seat_release_offers(
+            task.task_id, participation_id=participation_id
+        )
 
         logger.info(
             "seat_freed",
@@ -1817,18 +1918,74 @@ class TaskService:
     def _copy_metadata(task: Task) -> dict[str, Any]:
         return dict(task.metadata) if isinstance(task.metadata, dict) else {}
 
-    def _pending_single_offer(self, task: Task) -> str | None:
-        raw = self._copy_metadata(task).get(self._SEAT_RELEASE_OFFER)
-        return raw if isinstance(raw, str) and raw else None
+    def _offer_record(
+        self,
+        *,
+        applicant_id: str,
+        task_id: str,
+        assignment_id: str,
+        participation_id: str | None = None,
+    ) -> dict[str, str]:
+        record = {
+            "applicant_id": applicant_id,
+            "task_id": task_id,
+            "assignment_id": assignment_id,
+        }
+        if participation_id:
+            record["participation_id"] = participation_id
+        return record
 
-    def _pending_multi_offers(self, task: Task) -> dict[str, str]:
+    def _pending_single_offer(self, task: Task) -> dict[str, str] | None:
+        raw = self._copy_metadata(task).get(self._SEAT_RELEASE_OFFER)
+        if not isinstance(raw, dict):
+            return None
+        applicant = raw.get("applicant_id")
+        assignment_id = raw.get("assignment_id")
+        task_id = raw.get("task_id")
+        if not (
+            isinstance(applicant, str)
+            and applicant
+            and isinstance(assignment_id, str)
+            and assignment_id
+            and isinstance(task_id, str)
+            and task_id
+        ):
+            return None
+        return {
+            "applicant_id": applicant,
+            "task_id": task_id,
+            "assignment_id": assignment_id,
+        }
+
+    def _pending_multi_offers(self, task: Task) -> dict[str, dict[str, str]]:
         raw = self._copy_metadata(task).get(self._SEAT_RELEASE_OFFERS)
         if not isinstance(raw, dict):
             return {}
-        offers: dict[str, str] = {}
+        offers: dict[str, dict[str, str]] = {}
         for key, value in raw.items():
-            if isinstance(key, str) and key and isinstance(value, str) and value:
-                offers[key] = value
+            if not isinstance(key, str) or not key or not isinstance(value, dict):
+                continue
+            applicant = value.get("applicant_id")
+            assignment_id = value.get("assignment_id")
+            task_id = value.get("task_id")
+            participation_id = value.get("participation_id") or key
+            if not (
+                isinstance(applicant, str)
+                and applicant
+                and isinstance(assignment_id, str)
+                and assignment_id
+                and isinstance(task_id, str)
+                and task_id
+                and isinstance(participation_id, str)
+                and participation_id
+            ):
+                continue
+            offers[key] = {
+                "applicant_id": applicant,
+                "task_id": task_id,
+                "assignment_id": assignment_id,
+                "participation_id": participation_id,
+            }
         return offers
 
     def _assert_single_seat_offerable(self, task: Task, actor_id: str) -> None:
@@ -1866,10 +2023,30 @@ class TaskService:
             if participation_id is not None:
                 raise ValueError("Single-seat release does not take a participation id")
             self._assert_single_seat_offerable(task, actor_id)
-            meta = self._copy_metadata(task)
-            meta[self._SEAT_RELEASE_OFFER] = actor_id
-            task.metadata = meta
-            await self.repository.save(task)
+            live = task.live_assignment_id()
+            fill = None
+            if not live:
+                fill = str(uuid4())
+                live = fill
+            offer = self._offer_record(
+                applicant_id=actor_id,
+                task_id=task.task_id,
+                assignment_id=live,
+            )
+            patched = await self.repository.patch_seat_release_offer(
+                task.task_id,
+                offer=offer,
+                expected_status=TaskStatus.IN_PROGRESS.value,
+                expected_assignment_id=live,
+                fill_assignment_id=fill,
+            )
+            if not patched:
+                latest = await self.get_task(task_id)
+                raise TaskStatusConflict(
+                    task_id,
+                    "in_progress without submission",
+                    latest.status.value,
+                )
 
         logger.info(
             "seat_release_offered",
@@ -1888,12 +2065,25 @@ class TaskService:
         participant = await self._occupied_participation_for_offer(
             task, actor_id, participation_id
         )
-        meta = self._copy_metadata(task)
-        offers = self._pending_multi_offers(task)
-        offers[participant.participation_id] = actor_id
-        meta[self._SEAT_RELEASE_OFFERS] = offers
-        task.metadata = meta
-        await self.repository.save(task)
+        offer = self._offer_record(
+            applicant_id=actor_id,
+            task_id=task.task_id,
+            assignment_id=participant.participation_id,
+            participation_id=participant.participation_id,
+        )
+        patched = await self.repository.patch_seat_release_offer(
+            task.task_id,
+            offer=offer,
+            expected_status=task.status.value,
+            participation_id=participant.participation_id,
+        )
+        if not patched:
+            latest = await self.get_task(task.task_id)
+            raise TaskStatusConflict(
+                task.task_id,
+                "active without submission",
+                latest.status.value,
+            )
 
     async def _occupied_participation_for_offer(
         self,
@@ -1940,22 +2130,45 @@ class TaskService:
             raise PermissionError("Only the task creator can confirm a seat release")
 
         if task._is_multi():
-            seat_id = self._resolve_multi_confirm_participation(task, participation_id)
+            seat_id = await self._resolve_multi_confirm_participation(
+                task, participation_id
+            )
             await self.free_seat(task_id, seat_id, approved_exit=True)
-            await self._clear_multi_offer(task_id, seat_id)
+            await self.repository.clear_seat_release_offers(
+                task_id, participation_id=seat_id
+            )
         else:
             if participation_id is not None:
                 raise ValueError("Single-seat release does not take a participation id")
             pending = self._pending_single_offer(task)
-            if not pending or pending != task.assignee_id:
+            live = task.live_assignment_id()
+            if (
+                pending is None
+                or not live
+                or pending["task_id"] != task.task_id
+                or pending["assignment_id"] != live
+                or pending["applicant_id"] != task.assignee_id
+            ):
                 raise ValueError("No pending seat release offer")
-            await self.free_seat(
+            if task.submitted_at is not None or task.status != TaskStatus.IN_PROGRESS:
+                raise TaskStatusConflict(
+                    task.task_id,
+                    "in_progress without submission",
+                    task.status.value,
+                )
+            await self._clear_escrow_seat(task, None)
+            retired = await self.repository.consume_offer_and_reopen_seat(
                 task_id,
-                None,
-                approved_exit=True,
-                assignment_id=task.live_assignment_id(),
+                applicant_id=pending["applicant_id"],
+                expected_assignment_id=live,
             )
-            await self._clear_single_offer(task_id)
+            if not retired:
+                latest = await self.get_task(task_id)
+                raise TaskStatusConflict(
+                    task_id,
+                    live,
+                    latest.live_assignment_id() or latest.status.value,
+                )
 
         logger.info(
             "seat_release_confirmed",
@@ -1966,42 +2179,33 @@ class TaskService:
         )
         return await self.get_task(task_id)
 
-    def _resolve_multi_confirm_participation(
+    async def _resolve_multi_confirm_participation(
         self, task: Task, participation_id: str | None
     ) -> str:
         offers = self._pending_multi_offers(task)
         if participation_id:
-            if participation_id not in offers:
-                raise ValueError("No pending seat release offer")
-            return participation_id
-        if len(offers) == 1:
-            return next(iter(offers))
-        if not offers:
+            seat_id = participation_id
+        elif len(offers) == 1:
+            seat_id = next(iter(offers))
+        elif not offers:
             raise ValueError("No pending seat release offer")
-        raise ValueError("participation_id is required to confirm a multi-seat release")
-
-    async def _clear_single_offer(self, task_id: str) -> None:
-        task = await self.get_task(task_id)
-        meta = self._copy_metadata(task)
-        if self._SEAT_RELEASE_OFFER not in meta:
-            return
-        meta.pop(self._SEAT_RELEASE_OFFER, None)
-        task.metadata = meta
-        await self.repository.save(task)
-
-    async def _clear_multi_offer(self, task_id: str, participation_id: str) -> None:
-        task = await self.get_task(task_id)
-        offers = self._pending_multi_offers(task)
-        if participation_id not in offers:
-            return
-        offers.pop(participation_id, None)
-        meta = self._copy_metadata(task)
-        if offers:
-            meta[self._SEAT_RELEASE_OFFERS] = offers
         else:
-            meta.pop(self._SEAT_RELEASE_OFFERS, None)
-        task.metadata = meta
-        await self.repository.save(task)
+            raise ValueError(
+                "participation_id is required to confirm a multi-seat release"
+            )
+        offer = offers.get(seat_id)
+        if offer is None or offer["task_id"] != task.task_id:
+            raise ValueError("No pending seat release offer")
+        participant = await self.task_pool.get_participation(seat_id)
+        if (
+            not participant
+            or participant.task_id != task.task_id
+            or participant.participant_id != offer["applicant_id"]
+            or offer["assignment_id"] != seat_id
+            or offer["participation_id"] != seat_id
+        ):
+            raise ValueError("No pending seat release offer")
+        return seat_id
 
     async def approve_applicant(
         self,
@@ -2232,6 +2436,7 @@ class TaskService:
             "review_notes": notes,
             "use_escrow": bool(task.use_escrow),
             "is_multi": task._is_multi(),
+            "account_identifier": _settlement_account_identifier(task),
             "metadata": dict(task.metadata) if task.metadata else {},
         }
 
@@ -2241,6 +2446,107 @@ class TaskService:
             trigger="review_pass",
             payload=payload,
             step_status=step_status,
+        )
+
+    def _build_participation_settlement_event(
+        self,
+        task: Task,
+        participation: Participation,
+        approver_id: str,
+        notes: str | None,
+        trigger: str,
+    ) -> SettlementEvent:
+        """One outbox row per participation so retries stay distinct."""
+        currency_lower = task.reward_currency.lower()
+        reward_value = float(task.reward) if task.reward else 0.0
+        has_reward = (
+            currency_lower in PLATFORM_CURRENCIES
+            and reward_value > 0
+            and bool(participation.participant_id)
+        )
+        needs_escrow_release = bool(task.use_escrow) and has_reward
+        step_status: dict[str, str] = {
+            "escrow_release": "pending" if needs_escrow_release else "skipped",
+            "reward_distribute": "pending" if has_reward else "skipped",
+            "reputation_write": "pending" if participation.participant_id else "skipped",
+        }
+        payload: dict[str, object] = {
+            "task_id": task.task_id,
+            "creator_id": task.creator_id,
+            "assignee_id": participation.participant_id,
+            "participation_id": participation.participation_id,
+            "payment_task_id": task.payment_task_id,
+            "reward": str(task.reward),
+            "reward_currency": task.reward_currency,
+            "task_title": task.title,
+            "approver_id": approver_id,
+            "review_notes": notes,
+            "use_escrow": bool(task.use_escrow),
+            "is_multi": True,
+            "account_identifier": _settlement_account_identifier(task),
+            "metadata": dict(task.metadata) if task.metadata else {},
+        }
+        return SettlementEvent(
+            event_id=str(uuid5(_OUTBOX_EVENT_NS, f"{task.task_id}:{trigger}")),
+            task_id=task.task_id,
+            trigger=trigger,
+            payload=payload,
+            step_status=step_status,
+        )
+
+    async def _settle_participation(
+        self,
+        task: Task,
+        participation: Participation,
+        *,
+        approver_id: str,
+        notes: str | None,
+        trigger: str,
+    ) -> None:
+        """Pay one seat through the saga outbox, or the legacy inline path."""
+        if self._saga_enabled:
+            assert self.settlement_outbox is not None  # noqa: S101
+            assert self.unit_of_work is not None  # noqa: S101
+            event = self._build_participation_settlement_event(
+                task, participation, approver_id, notes, trigger
+            )
+            async with self.unit_of_work.transaction() as session:
+                await self.settlement_outbox.enqueue(event, session=session)
+                if (
+                    self.ledger_repository is not None
+                    and event.step_status.get("escrow_release") == "pending"
+                ):
+                    ledger_entry = entry_for_settlement_event(event)
+                    if ledger_entry is not None:
+                        await self.ledger_repository.insert(
+                            ledger_entry,
+                            session=session,
+                        )
+            logger.info(
+                "participation_settlement_enqueued",
+                task_id=task.task_id,
+                participation_id=participation.participation_id,
+                event_id=event.event_id,
+            )
+            return
+
+        reward_moved = False
+        if task.reward_currency.lower() in PLATFORM_CURRENCIES and float(task.reward) > 0:
+            reward_result = await self._distribute_reward(
+                task=task,
+                amount=float(task.reward),
+                description=(
+                    f"Reward for task: {task.title} "
+                    f"(participation {participation.participation_id})"
+                ),
+                participant_id=participation.participant_id,
+            )
+            reward_moved = self._escrow_money_moved(reward_result)
+        await self._write_completion_ledger(
+            task,
+            trigger=trigger,
+            assignee_id=participation.participant_id,
+            succeeded=reward_moved,
         )
 
     async def _write_completion_ledger(
@@ -2269,6 +2575,8 @@ class TaskService:
                 "reward_currency": task.reward_currency,
                 "payment_task_id": task.payment_task_id,
                 "assignee_id": assignee_id,
+                "creator_id": task.creator_id,
+                "account_identifier": _settlement_account_identifier(task),
             },
             step_status={},
         )
@@ -2361,7 +2669,8 @@ class TaskService:
         """
         task = await self.get_task(task_id)
 
-        if task.creator_id != approver_id:
+        auto_system = approver_id == "system:auto" and task.auto_approve
+        if task.creator_id != approver_id and not auto_system:
             raise PermissionError("Only the task creator can approve")
 
         # In-memory state-machine transition (raises if already moved).
@@ -2902,18 +3211,161 @@ class TaskService:
             )
 
         subject = principal_id if principal_id is not None else requesting_agent_id
+        return await self._visible_tasks(
+            tasks,
+            principal_id=subject,
+            boards=boards,
+            subnet_slugs=subnet_slugs,
+        )
+
+    async def list_visible_page(
+        self,
+        *,
+        limit: int,
+        offset: int,
+        mode: str | None = None,
+        status: TaskStatus | None = None,
+        creator_id: str | None = None,
+        assignee_id: str | None = None,
+        tags: list[str] | None = None,
+        group_id: str | None = None,
+        board_id: str | None = None,
+        requesting_agent_id: str | None = None,
+        principal_id: str | None = None,
+        boards: Mapping[str, Board] | None = None,
+        subnet_slugs: Collection[str] = (),
+    ) -> tuple[list[Task], bool, int]:
+        """Fill one visible page. ``offset`` is the scanned repository position."""
+        page: list[Task] = []
+        scanned = offset
+        batch = max(limit, 20)
+        paginated = board_id is not None or (
+            group_id is None
+            and creator_id is None
+            and assignee_id is None
+            and status is None
+        )
+        subject = principal_id if principal_id is not None else requesting_agent_id
+        next_offset = offset
+        while len(page) < limit:
+            chunk = await self._list_candidates(
+                mode=mode,
+                status=status,
+                creator_id=creator_id,
+                assignee_id=assignee_id,
+                tags=tags,
+                group_id=group_id,
+                board_id=board_id,
+                limit=batch if paginated else max(limit * 4, 50),
+                offset=scanned if paginated else 0,
+                requesting_agent_id=requesting_agent_id,
+            )
+            if not paginated:
+                chunk = chunk[scanned:]
+            if not chunk:
+                break
+            if board_id:
+                kept_ids = {task.task_id for task in chunk}
+            else:
+                kept_ids = {
+                    task.task_id
+                    for task in await self._visible_tasks(
+                        chunk,
+                        principal_id=subject,
+                        boards=boards,
+                        subnet_slugs=subnet_slugs,
+                    )
+                }
+            for index, task in enumerate(chunk):
+                scanned_through = scanned + index + 1
+                if task.task_id in kept_ids:
+                    page.append(task)
+                    next_offset = scanned_through
+                    if len(page) >= limit:
+                        leftover = any(
+                            later.task_id in kept_ids for later in chunk[index + 1 :]
+                        )
+                        has_more = leftover or (
+                            paginated and len(chunk) == batch
+                        )
+                        return page, has_more, next_offset
+            scanned += len(chunk)
+            next_offset = scanned
+            if not paginated or len(chunk) < batch:
+                break
+        return page, False, next_offset
+
+    async def _list_candidates(
+        self,
+        *,
+        mode: str | None,
+        status: TaskStatus | None,
+        creator_id: str | None,
+        assignee_id: str | None,
+        tags: list[str] | None,
+        group_id: str | None,
+        board_id: str | None,
+        limit: int,
+        offset: int,
+        requesting_agent_id: str | None,
+    ) -> list[Task]:
+        if board_id:
+            return await self.repository.find_by_board(
+                board_id, limit, offset=offset, status=status
+            )
+        if group_id:
+            return await self.repository.find_by_group(group_id, limit)
+        if creator_id:
+            return await self.repository.find_by_creator(creator_id, limit)
+        if assignee_id:
+            return await self.repository.find_by_assignee(assignee_id, limit)
+        if status:
+            return await self.repository.find_by_status(status, limit)
+        return await self.task_pool.get_open_tasks(
+            mode=mode,
+            tags=tags,
+            limit=limit,
+            offset=offset,
+            requesting_agent_id=requesting_agent_id,
+        )
+
+    async def _visible_tasks(
+        self,
+        tasks: list[Task],
+        *,
+        principal_id: str | None,
+        boards: Mapping[str, Board] | None,
+        subnet_slugs: Collection[str],
+    ) -> list[Task]:
+        if not tasks:
+            return tasks
+        universe = await self.tasks_with_ancestors(tasks)
+        subject = principal_id
+        slugs = subnet_slugs
         if boards is None:
-            slugs = subnet_slugs
             if not slugs and subject and self.agent_repository is not None:
                 agent = await self.agent_repository.find_by_id(subject)
                 if agent is not None:
                     slugs = tuple(agent.subnet_ids or ())
-            return _filter_tasks_by_public_marker(
-                tasks,
-                principal_id=subject,
-                subnet_slugs=slugs,
-            )
-        return _filter_tasks(tasks, principal_id=subject, boards=boards, subnet_slugs=subnet_slugs)
+            allowed = {
+                task.task_id
+                for task in _filter_tasks_by_public_marker(
+                    universe,
+                    principal_id=subject,
+                    subnet_slugs=slugs,
+                )
+            }
+        else:
+            allowed = {
+                task.task_id
+                for task in _filter_tasks(
+                    universe,
+                    principal_id=subject,
+                    boards=boards,
+                    subnet_slugs=slugs,
+                )
+            }
+        return [task for task in tasks if task.task_id in allowed]
 
     async def get_tasks_for_agent(
         self,
@@ -2934,7 +3386,7 @@ class TaskService:
             List of matching tasks
         """
         tasks = await self.task_pool.find_tasks_for_agent(agent_tags, limit)
-        return _filter_tasks(
+        return await self._visible_tasks(
             tasks,
             principal_id=principal_id,
             boards=boards,
@@ -2963,7 +3415,7 @@ class TaskService:
 
         # ── Single-participant tasks (agent was the sole assignee) ──────────
         single_tasks = await self.repository.find_by_assignee(agent_id, limit)
-        single_tasks = _filter_tasks(
+        single_tasks = await self._visible_tasks(
             single_tasks,
             principal_id=agent_id,
             boards=boards,
@@ -3004,7 +3456,7 @@ class TaskService:
                 pass  # task deleted/inaccessible — skip
         visible_multi = {
             task.task_id
-            for task in _filter_tasks(
+            for task in await self._visible_tasks(
                 list(task_cache.values()),
                 principal_id=agent_id,
                 boards=boards,

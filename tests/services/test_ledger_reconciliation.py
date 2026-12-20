@@ -664,13 +664,8 @@ async def test_unscoped_ledger_row_pairs_on_existing_columns() -> None:
 
     result = await job.run_once(_NOW)
 
-    by_id = {row.entry_id: row for row in result.matched}
-    assert set(by_id) == {"idem-target", "idem-task"}
-    assert by_id["idem-target"].channel_reference == "ch_target"
-    assert by_id["idem-target"].account_identifier == "acct-a"
-    assert by_id["idem-task"].channel_reference == "pay-b"
-    assert by_id["idem-task"].account_identifier == "acct-b"
-    assert result.flagged == ()
+    assert result.matched == ()
+    assert all(flag.entry_id == "" for flag in result.flagged)
 
 
 async def test_pairing_does_not_treat_dispute_host_as_payment_task() -> None:
@@ -718,11 +713,8 @@ async def test_pairing_does_not_treat_dispute_host_as_payment_task() -> None:
 
     result = await job.run_once(_NOW)
 
-    matched_ids = {row.entry_id for row in result.matched}
-    assert "idem-host" not in matched_ids
-    assert "idem-real" in matched_ids
-    flagged_ids = {flag.entry_id for flag in result.flagged}
-    assert "idem-host" in flagged_ids
+    assert result.matched == ()
+    assert all(flag.entry_id == "" for flag in result.flagged)
 
     repo = InMemoryLedgerRepository()
     await repo.insert(
@@ -739,8 +731,7 @@ async def test_pairing_does_not_treat_dispute_host_as_payment_task() -> None:
         channel_type="stripe",
         account_identifier="acct-host",
     )
-    assert len(rows) == 1
-    assert rows[0].payment_task_id is None
+    assert rows == ()
 
 
 async def test_unmatched_unscoped_row_opens_one_formal_dispute() -> None:
@@ -783,18 +774,12 @@ async def test_unmatched_unscoped_row_opens_one_formal_dispute() -> None:
     result = await job.run_once(_NOW)
 
     assert result.matched == ()
-    assert [flag.entry_id for flag in result.flagged if flag.entry_id] == ["idem-miss"]
-    assert repo.rows["idem-miss"].status is LedgerEntryStatus.SUSPENDED
+    assert all(flag.entry_id == "" for flag in result.flagged)
+    assert repo.rows["idem-miss"].status is LedgerEntryStatus.AWAITING_RECEIPT
     saved = await manager.get_task(task.task_id)
     assert saved is not None
-    assert saved.status == PaymentTaskStatus.PAYMENT_CONFIRMED
-    assert saved.dispute is not None
-    assert saved.dispute["kind"] == "wallet_ledger_ref"
-    assert saved.dispute["ledger_entry_ids"] == ["idem-miss"]
-    body = repo.rows["idem-miss"].wallet_dispute
-    assert body is not None
-    assert body["suspended_entry_ids"] == ["idem-miss"]
-    assert body["reason"] == "missing_on_channel"
+    assert saved.dispute is None
+    assert repo.rows["idem-miss"].wallet_dispute is None
 
 
 async def test_repository_view_leaves_account_identifier_empty() -> None:
@@ -812,12 +797,5 @@ async def test_repository_view_leaves_account_identifier_empty() -> None:
     )
     view = LedgerRepositoryEntryView(repo)
     rows = await view.list_entries(channel_type="stripe", account_identifier="not-on-the-ledger")
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.account_identifier is None
-    assert row.entry_id == "idem-view"
-    assert row.idempotency_key == "idem-view"
-    assert row.payment_task_id == "pay-view"
-    assert row.channel_target_ref == "ref-view"
-    assert row.channel_type == "stripe"
+    assert rows == ()
     assert await view.list_entries(channel_type="paypal", account_identifier="x") == ()

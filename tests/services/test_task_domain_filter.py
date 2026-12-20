@@ -97,11 +97,12 @@ async def test_get_tasks_for_agent_follows_the_parent_board():
 
 
 @pytest.mark.asyncio
-async def test_history_drops_a_task_with_no_board():
+async def test_history_keeps_a_public_task_with_no_board():
     repo = AsyncMock()
     repo.find_by_assignee.return_value = [_task("loose")]
     repo.find_participations_by_user.return_value = []
+    repo.find_by_id.return_value = None
     service = _service(AsyncMock())
     service.repository = repo
     history = await service.get_agent_task_history("agent-1")
-    assert history == []
+    assert [item["task_id"] for item in history] == ["loose"]

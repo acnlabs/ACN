@@ -222,12 +222,14 @@ async def list_activities(
         if related_task_id:
             if related_task_id not in public_tasks:
                 try:
-                    task = await get_task_service().get_task(related_task_id)
+                    task_service = get_task_service()
+                    task = await task_service.get_task(related_task_id)
+                    root = await task_service.resolve_root_task(task)
                 except TaskNotFoundException:
                     # A deleted task's visibility can no longer be verified.
                     public_tasks[related_task_id] = False
                 else:
-                    public_tasks[related_task_id] = not task.subnet_slug
+                    public_tasks[related_task_id] = not root.subnet_slug
             if not public_tasks[related_task_id]:
                 continue
         try:

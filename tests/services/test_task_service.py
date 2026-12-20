@@ -1081,6 +1081,15 @@ class _CountRecordingRepository:
         if current in ("active", "submitted"):
             self.count = max(0, self.count - 1)
 
+    async def clear_seat_release_offers(
+        self,
+        task_id: str,
+        *,
+        participation_id: str | None = None,
+        expected_assignment_id: str | None = None,
+    ) -> None:
+        del task_id, participation_id, expected_assignment_id
+
 
 async def test_approved_exit_keeps_the_decremented_seat_count():
     repo = _CountRecordingRepository(count=2)
