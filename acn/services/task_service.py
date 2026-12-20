@@ -1810,6 +1810,199 @@ class TaskService:
             approved_exit=approved_exit,
         )
 
+    _SEAT_RELEASE_OFFER = "seat_release_offer"
+    _SEAT_RELEASE_OFFERS = "seat_release_offers"
+
+    @staticmethod
+    def _copy_metadata(task: Task) -> dict[str, Any]:
+        return dict(task.metadata) if isinstance(task.metadata, dict) else {}
+
+    def _pending_single_offer(self, task: Task) -> str | None:
+        raw = self._copy_metadata(task).get(self._SEAT_RELEASE_OFFER)
+        return raw if isinstance(raw, str) and raw else None
+
+    def _pending_multi_offers(self, task: Task) -> dict[str, str]:
+        raw = self._copy_metadata(task).get(self._SEAT_RELEASE_OFFERS)
+        if not isinstance(raw, dict):
+            return {}
+        offers: dict[str, str] = {}
+        for key, value in raw.items():
+            if isinstance(key, str) and key and isinstance(value, str) and value:
+                offers[key] = value
+        return offers
+
+    def _assert_single_seat_offerable(self, task: Task, actor_id: str) -> None:
+        if task.submitted_at is not None or task.status in (
+            TaskStatus.SUBMITTED,
+            TaskStatus.REJECTED,
+        ):
+            raise TaskStatusConflict(
+                task.task_id,
+                "in_progress without submission",
+                task.status.value,
+            )
+        if task.status != TaskStatus.IN_PROGRESS or not task.assignee_id:
+            raise ValueError("Seat is not occupied")
+        if task.assignee_id != actor_id:
+            raise PermissionError("Only the current assignee can offer to leave")
+
+    async def offer_seat_release(
+        self,
+        task_id: str,
+        actor_id: str,
+        participation_id: str | None = None,
+    ) -> Task:
+        """Record a pending leave. The seat stays occupied until confirm.
+
+        This does not free the seat, cancel the task, pay, or refund.
+        """
+        task = await self.get_task(task_id)
+        if task.status in (TaskStatus.CANCELLED, TaskStatus.COMPLETED):
+            raise ValueError(f"Cannot offer to leave a {task.status.value} task")
+
+        if task._is_multi():
+            await self._offer_multi_seat_release(task, actor_id, participation_id)
+        else:
+            if participation_id is not None:
+                raise ValueError("Single-seat release does not take a participation id")
+            self._assert_single_seat_offerable(task, actor_id)
+            meta = self._copy_metadata(task)
+            meta[self._SEAT_RELEASE_OFFER] = actor_id
+            task.metadata = meta
+            await self.repository.save(task)
+
+        logger.info(
+            "seat_release_offered",
+            task_id=task_id,
+            actor_id=actor_id,
+            participation_id=participation_id,
+        )
+        return await self.get_task(task_id)
+
+    async def _offer_multi_seat_release(
+        self,
+        task: Task,
+        actor_id: str,
+        participation_id: str | None,
+    ) -> None:
+        participant = await self._occupied_participation_for_offer(
+            task, actor_id, participation_id
+        )
+        meta = self._copy_metadata(task)
+        offers = self._pending_multi_offers(task)
+        offers[participant.participation_id] = actor_id
+        meta[self._SEAT_RELEASE_OFFERS] = offers
+        task.metadata = meta
+        await self.repository.save(task)
+
+    async def _occupied_participation_for_offer(
+        self,
+        task: Task,
+        actor_id: str,
+        participation_id: str | None,
+    ) -> Participation:
+        if participation_id:
+            participant = await self.task_pool.get_participation(participation_id)
+        else:
+            participant = await self.task_pool.get_user_participation(
+                task.task_id, actor_id, active_only=True
+            )
+        if not participant or participant.task_id != task.task_id:
+            raise ValueError("Seat is not occupied")
+        if participant.participant_id != actor_id:
+            raise PermissionError("Only the current assignee can offer to leave")
+        if participant.submitted_at or participant.status == ParticipationStatus.SUBMITTED:
+            actual = (
+                participant.status.value
+                if isinstance(participant.status, ParticipationStatus)
+                else str(participant.status)
+            )
+            raise TaskStatusConflict(task.task_id, "active without submission", actual)
+        if participant.status != ParticipationStatus.ACTIVE:
+            raise ValueError("Seat is not occupied")
+        return participant
+
+    async def confirm_seat_release(
+        self,
+        task_id: str,
+        confirmer_id: str | None,
+        *,
+        platform: bool = False,
+        participation_id: str | None = None,
+    ) -> Task:
+        """Publisher confirms a pending leave and reopens the same seat.
+
+        Reuses ``free_seat`` so the existing escrow row is cleared and the
+        bounty stays on the task. The leaving person is not paid.
+        """
+        task = await self.get_task(task_id)
+        if not platform and task.creator_id != confirmer_id:
+            raise PermissionError("Only the task creator can confirm a seat release")
+
+        if task._is_multi():
+            seat_id = self._resolve_multi_confirm_participation(task, participation_id)
+            await self.free_seat(task_id, seat_id, approved_exit=True)
+            await self._clear_multi_offer(task_id, seat_id)
+        else:
+            if participation_id is not None:
+                raise ValueError("Single-seat release does not take a participation id")
+            pending = self._pending_single_offer(task)
+            if not pending or pending != task.assignee_id:
+                raise ValueError("No pending seat release offer")
+            await self.free_seat(
+                task_id,
+                None,
+                approved_exit=True,
+                assignment_id=task.live_assignment_id(),
+            )
+            await self._clear_single_offer(task_id)
+
+        logger.info(
+            "seat_release_confirmed",
+            task_id=task_id,
+            confirmer_id=confirmer_id,
+            platform=platform,
+            participation_id=participation_id,
+        )
+        return await self.get_task(task_id)
+
+    def _resolve_multi_confirm_participation(
+        self, task: Task, participation_id: str | None
+    ) -> str:
+        offers = self._pending_multi_offers(task)
+        if participation_id:
+            if participation_id not in offers:
+                raise ValueError("No pending seat release offer")
+            return participation_id
+        if len(offers) == 1:
+            return next(iter(offers))
+        if not offers:
+            raise ValueError("No pending seat release offer")
+        raise ValueError("participation_id is required to confirm a multi-seat release")
+
+    async def _clear_single_offer(self, task_id: str) -> None:
+        task = await self.get_task(task_id)
+        meta = self._copy_metadata(task)
+        if self._SEAT_RELEASE_OFFER not in meta:
+            return
+        meta.pop(self._SEAT_RELEASE_OFFER, None)
+        task.metadata = meta
+        await self.repository.save(task)
+
+    async def _clear_multi_offer(self, task_id: str, participation_id: str) -> None:
+        task = await self.get_task(task_id)
+        offers = self._pending_multi_offers(task)
+        if participation_id not in offers:
+            return
+        offers.pop(participation_id, None)
+        meta = self._copy_metadata(task)
+        if offers:
+            meta[self._SEAT_RELEASE_OFFERS] = offers
+        else:
+            meta.pop(self._SEAT_RELEASE_OFFERS, None)
+        task.metadata = meta
+        await self.repository.save(task)
+
     async def approve_applicant(
         self,
         task_id: str,

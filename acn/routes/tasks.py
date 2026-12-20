@@ -594,6 +594,21 @@ class FreeSeatRequest(BaseModel):
     )
 
 
+class SeatReleaseRequest(BaseModel):
+    """Optional body for the two-step leave flow.
+
+    Labs posts with no body. Multi-seat callers may name the participation.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    participation_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Participation to leave. Optional when the caller holds one seat.",
+    )
+
+
 # Keys snapshotted onto task.metadata for delivery — never return to API clients.
 _TASK_METADATA_REDACT_KEYS = frozenset({"harness_secret"})
 
@@ -1892,6 +1907,127 @@ async def reject_applicant(
             400,
             details={"task_id": task_id, "reason": "invalid_request"},
         ) from e
+
+
+def _seat_release_body(body: SeatReleaseRequest | None) -> SeatReleaseRequest:
+    return body if body is not None else SeatReleaseRequest()
+
+
+def _raise_seat_release_error(task_id: str, exc: Exception) -> None:
+    if isinstance(exc, TaskNotFoundException):
+        raise ACNHTTPError(
+            ErrorCode.TASK_NOT_FOUND,
+            404,
+            details={"task_id": task_id},
+        ) from None
+    if isinstance(exc, PermissionError):
+        raise ACNHTTPError(
+            ErrorCode.OWNERSHIP_MISMATCH,
+            403,
+            details={"task_id": task_id, "reason": "permission_denied"},
+        ) from exc
+    if isinstance(exc, TaskStatusConflict):
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(exc),
+            details={"reason": "task_status_conflict"},
+        ) from exc
+    if isinstance(exc, EscrowClearFailed):
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(exc),
+            details={"reason": "escrow_clear_failed"},
+        ) from exc
+    if isinstance(exc, ValueError):
+        raise ACNHTTPError(
+            ErrorCode.INVALID_REQUEST,
+            400,
+            message=str(exc),
+            details={"task_id": task_id, "reason": "invalid_request"},
+        ) from exc
+    raise exc
+
+
+@router.post("/{task_id}/seat-release", response_model=TaskResponse)
+@limiter.limit("30/minute")
+async def offer_seat_release(
+    request: Request,
+    task_id: TaskIdPath,
+    body: Annotated[SeatReleaseRequest | None, Body()] = None,
+    payload: dict = Depends(require_task_write_auth()),
+    task_service: TaskServiceDep = None,
+) -> TaskResponse:
+    """Assignee offers to leave. The seat stays occupied until confirm.
+
+    Records ``metadata.seat_release_offer``. Does not free the seat,
+    cancel the task, pay, or refund.
+    """
+    actor_id, _, _ = _resolve_actor(payload, request)
+    seat = _seat_release_body(body)
+    try:
+        existing_task = await task_service.get_task(task_id)
+        await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        task = await task_service.offer_seat_release(
+            task_id,
+            actor_id,
+            seat.participation_id,
+        )
+        expose = _caller_can_see_submission(task, actor_id, payload)
+        return _task_to_response(task, expose_submission=expose)
+    except (
+        TaskNotFoundException,
+        PermissionError,
+        TaskStatusConflict,
+        EscrowClearFailed,
+        ValueError,
+    ) as exc:
+        _raise_seat_release_error(task_id, exc)
+        raise
+
+
+@router.post("/{task_id}/seat-release/confirm", response_model=TaskResponse)
+@limiter.limit("30/minute")
+async def confirm_seat_release(
+    request: Request,
+    task_id: TaskIdPath,
+    body: Annotated[SeatReleaseRequest | None, Body()] = None,
+    payload: dict = Depends(require_task_write_auth()),
+    task_service: TaskServiceDep = None,
+) -> TaskResponse:
+    """Publisher confirms a pending leave and reopens the same seat.
+
+    Labs forwards this call with the internal token only. A trusted
+    internal caller without ``X-Creator-Id`` is accepted because Labs
+    already verified the publisher. Any identified caller must be the
+    task creator. Confirm fails when there is no pending offer. The
+    existing ``free_seat`` path clears the assignee; money is not moved.
+    """
+    actor_id, _, _ = _resolve_actor(payload, request)
+    platform = payload.get("type") == "internal" and not request.headers.get("x-creator-id")
+    seat = _seat_release_body(body)
+    try:
+        existing_task = await task_service.get_task(task_id)
+        if not platform:
+            await _assert_private_board_access(existing_task.subnet_slug, task_id, actor_id)
+        task = await task_service.confirm_seat_release(
+            task_id,
+            actor_id,
+            platform=platform,
+            participation_id=seat.participation_id,
+        )
+        expose = _caller_can_see_submission(task, actor_id, payload)
+        return _task_to_response(task, expose_submission=expose)
+    except (
+        TaskNotFoundException,
+        PermissionError,
+        TaskStatusConflict,
+        EscrowClearFailed,
+        ValueError,
+    ) as exc:
+        _raise_seat_release_error(task_id, exc)
+        raise
 
 
 # ========== Internal Endpoints ==========
