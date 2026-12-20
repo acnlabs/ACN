@@ -749,8 +749,7 @@ class TaskService:
         root = await self.resolve_root_task(task)
         scope = root.subnet_slug
         if scope and scope.startswith("board:"):
-            allowed = authorized_board_scope or task.subnet_slug
-            if scope != allowed:
+            if authorized_board_scope != scope:
                 raise PermissionError("Private board access required")
         elif scope:
             if not self.subnet_repository:

@@ -103,4 +103,13 @@ def test_close_wallet_dispute_http_books_channel_result(
         headers={"X-Internal-Token": _INTERNAL},
         json={"reported_outcome": "refunded", "funds_reversed": True},
     )
-    assert again.status_code == 409
+    assert again.status_code == 200, again.text
+    assert again.json()["status"] == "closed"
+    assert again.json()["channel_result"]["reported_outcome"] == "refunded"
+
+    conflict = dispute_client.post(
+        "/api/v1/wallet-disputes/le-http-close/close",
+        headers={"X-Internal-Token": _INTERNAL},
+        json={"reported_outcome": "not_refunded", "funds_reversed": False},
+    )
+    assert conflict.status_code == 409
