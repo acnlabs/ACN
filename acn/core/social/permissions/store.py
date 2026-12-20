@@ -1,9 +1,10 @@
-"""In-memory permission slices, one per ``TenantKey``.
+"""Permission slices, one per ``TenantKey``.
 
 Role definitions are keyed by landlord ``agent_id``. Grants live on the
 subject's key. Every call opens the tenant scope first, so a subject who
 has left cannot be granted or checked. Leaving does not delete grants.
-Revoke does.
+Revoke does. Grant and revoke rewrite the saved row in one store step so
+a concurrent add cannot restore a capability that was just revoked.
 """
 
 from __future__ import annotations
@@ -43,34 +44,62 @@ class InMemoryPermissionStore:
         role_name = require_name(role, "role")
         if self._store.get_role(active.agent_id, role_name) is None:
             raise UnknownRole(role_name)
-        current = self._row(active)
-        return self._save(active, roles=current.roles | {role_name}, capabilities=current.capabilities)
+
+        def add_role(current: SubjectGrants) -> SubjectGrants:
+            return SubjectGrants(
+                key=active,
+                roles=current.roles | {role_name},
+                capabilities=current.capabilities,
+            )
+
+        return self._store.mutate_grants(active, add_role)
 
     def grant_capability(
         self, directory: TenantDirectory, key: TenantKey, capability: str
     ) -> SubjectGrants:
         active = self._open(directory, key)
         cap = require_name(capability, "capability")
-        current = self._row(active)
-        return self._save(active, roles=current.roles, capabilities=current.capabilities | {cap})
+
+        def add_capability(current: SubjectGrants) -> SubjectGrants:
+            return SubjectGrants(
+                key=active,
+                roles=current.roles,
+                capabilities=current.capabilities | {cap},
+            )
+
+        return self._store.mutate_grants(active, add_capability)
 
     def revoke_role(self, directory: TenantDirectory, key: TenantKey, role: str) -> SubjectGrants:
         active = self._open(directory, key)
         role_name = require_name(role, "role")
-        current = self._row(active)
-        if role_name not in current.roles:
-            raise PermissionNotHeld(role_name)
-        return self._save(active, roles=current.roles - {role_name}, capabilities=current.capabilities)
+
+        def drop_role(current: SubjectGrants) -> SubjectGrants:
+            if role_name not in current.roles:
+                raise PermissionNotHeld(role_name)
+            return SubjectGrants(
+                key=active,
+                roles=current.roles - {role_name},
+                capabilities=current.capabilities,
+            )
+
+        return self._store.mutate_grants(active, drop_role)
 
     def revoke_capability(
         self, directory: TenantDirectory, key: TenantKey, capability: str
     ) -> SubjectGrants:
         active = self._open(directory, key)
         cap = require_name(capability, "capability")
-        current = self._row(active)
-        if cap not in current.capabilities:
-            raise PermissionNotHeld(cap)
-        return self._save(active, roles=current.roles, capabilities=current.capabilities - {cap})
+
+        def drop_capability(current: SubjectGrants) -> SubjectGrants:
+            if cap not in current.capabilities:
+                raise PermissionNotHeld(cap)
+            return SubjectGrants(
+                key=active,
+                roles=current.roles,
+                capabilities=current.capabilities - {cap},
+            )
+
+        return self._store.mutate_grants(active, drop_capability)
 
     def check(self, directory: TenantDirectory, key: TenantKey, action: str) -> bool:
         active = self._open(directory, key)
@@ -91,13 +120,6 @@ class InMemoryPermissionStore:
         if saved is None:
             return SubjectGrants(key=key, roles=frozenset(), capabilities=frozenset())
         return saved
-
-    def _save(
-        self, key: TenantKey, *, roles: frozenset[str], capabilities: frozenset[str]
-    ) -> SubjectGrants:
-        row = SubjectGrants(key=key, roles=roles, capabilities=capabilities)
-        self._store.put_grants(row)
-        return row
 
     def _effective(self, key: TenantKey) -> frozenset[str]:
         row = self._row(key)

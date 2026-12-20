@@ -3,9 +3,11 @@
 Each ``TenantKey`` has its own list. A call reads or writes only the key
 it opens. The subject must be an active member; opening the scope checks
 that. Leaving blocks access and keeps the slice. Forgetting deletes items.
-The store is in-process and does not write the agent record.
+Writes go through the shared store and do not write the agent record.
 A fact write requires ``memory.fact``. An episode write requires
 ``memory.episode``. Recall does not check those actions.
+Remember, forget, and forget-all rewrite the slice in one store step so
+a concurrent add cannot restore content that was just cleared.
 """
 
 from __future__ import annotations
@@ -58,7 +60,11 @@ class MemoryStore:
             content=require_content(content),
             created_at=datetime.now(UTC),
         )
-        self._store.put_memory(active, self._store.get_memory(active) + (entry,))
+
+        def append(rows: tuple[MemoryEntry, ...]) -> tuple[MemoryEntry, ...]:
+            return rows + (entry,)
+
+        self._store.mutate_memory(active, append)
         return entry
 
     def recall(
@@ -78,15 +84,18 @@ class MemoryStore:
 
     def forget(self, directory: TenantDirectory, key: TenantKey, entry_id: str) -> None:
         active = self._open(directory, key)
-        rows = self._store.get_memory(active)
-        kept = tuple(entry for entry in rows if entry.entry_id != entry_id)
-        if len(kept) == len(rows):
-            raise MemoryNotFound(entry_id)
-        self._store.put_memory(active, kept)
+
+        def drop_one(rows: tuple[MemoryEntry, ...]) -> tuple[MemoryEntry, ...]:
+            kept = tuple(entry for entry in rows if entry.entry_id != entry_id)
+            if len(kept) == len(rows):
+                raise MemoryNotFound(entry_id)
+            return kept
+
+        self._store.mutate_memory(active, drop_one)
 
     def forget_all(self, directory: TenantDirectory, key: TenantKey) -> None:
         active = self._open(directory, key)
-        self._store.put_memory(active, ())
+        self._store.mutate_memory(active, lambda _rows: ())
 
     def _open(self, directory: TenantDirectory, key: TenantKey) -> TenantKey:
         scope = open_scope(directory, key)

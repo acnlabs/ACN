@@ -43,6 +43,20 @@ def event_loop():
     loop.close()
 
 
+@pytest.fixture(autouse=True)
+def isolate_social_store(tmp_path, monkeypatch):
+    """Keep the shared social ledger off the repo data directory."""
+    monkeypatch.setenv("SOCIAL_STORE_PATH", str(tmp_path / "social.sqlite"))
+    try:
+        from acn.core.social.persistence import reset_network_store
+    except ImportError:
+        yield
+        return
+    reset_network_store()
+    yield
+    reset_network_store()
+
+
 # =============================================================================
 # Mock Repositories
 # =============================================================================

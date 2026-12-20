@@ -1,7 +1,7 @@
-"""Social entry moves onto the core package.
+"""Social entry uses the same persistent ledger that join registers.
 
-``remember`` stays on ``social_entry`` and reads the same in-memory
-ledger that ``acn join`` registers. ``join-subject`` is removed.
+``remember``, authorization, and check read that ledger. ``join-subject``
+is removed.
 """
 
 import sys
@@ -22,7 +22,12 @@ from acn.core.social.multi_tenant import (
     resolve_hop,
 )
 from acn.core.social.permissions import InMemoryPermissionStore, PermissionDenied, PermissionStore
-from acn.core.social.persistence import SqliteSocialAgentStore, network_store, reset_network_store
+from acn.core.social.persistence import (
+    SqliteSocialAgentStore,
+    network_store,
+    network_store_path,
+    reset_network_store,
+)
 from acn.services.agent_service import AgentService
 
 _SCRIPTS = Path(__file__).resolve().parents[3] / "skills" / "acn" / "scripts"
@@ -54,7 +59,7 @@ def test_resolve_subject_via_skill() -> None:
     assert resolved.chat_id == "direct"
 
 
-async def test_memory_write_via_skill_checks_permission(tmp_path) -> None:
+async def test_memory_write_via_skill_checks_permission() -> None:
     reset_network_store()
     store = network_store()
     directory = TenantDirectory(store)
@@ -97,12 +102,23 @@ async def test_memory_write_via_skill_checks_permission(tmp_path) -> None:
     assert written["kind"] == "fact"
     remembered = MemoryStore(permissions, store).recall(directory, key)
     assert [row.content for row in remembered] == ["kept"]
-    other = SqliteSocialAgentStore(tmp_path / "not-the-join-ledger.sqlite")
+    checked = social_entry.check_action(
+        store,
+        agent_id=landlord,
+        action=MEMORY_WRITE_ACTION[MemoryKind.FACT],
+        from_user="alice",
+        chat_id="direct",
+    )
+    assert checked["allowed"] is True
+    reopened = SqliteSocialAgentStore(network_store_path())
     try:
-        assert other.get_memory(key) == ()
-        assert other.has_landlord(landlord) is False
+        assert reopened.has_landlord(landlord) is True
+        assert [row.content for row in reopened.get_memory(key)] == ["kept"]
+        grants = reopened.get_grants(key)
+        assert grants is not None
+        assert "scribe" in grants.roles
     finally:
-        other.close()
+        reopened.close()
         reset_network_store()
 
 
@@ -159,3 +175,22 @@ async def test_join_agent_registers_landlord_without_a_subject() -> None:
     assert directory.get(human) is None
     assert directory.register_landlord(registered.agent_id) == registered.agent_id
     assert directory.get(human) is None
+
+
+async def test_join_registration_survives_store_reopen() -> None:
+    store = network_store()
+    directory = TenantDirectory(store)
+    service = AgentService(_Repo())
+    service.social = directory
+    registered, _api_key = await service.join_agent(
+        name="persist-host",
+        description="network only",
+        tags=["chat"],
+        endpoint="https://example.com/persist",
+    )
+    reset_network_store()
+    reopened = SqliteSocialAgentStore(network_store_path())
+    try:
+        assert TenantDirectory(reopened).landlord_registered(registered.agent_id) is True
+    finally:
+        reopened.close()

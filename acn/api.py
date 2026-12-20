@@ -390,9 +390,9 @@ async def lifespan(app: FastAPI):
     from .core.social.multi_tenant import TenantDirectory
     from .core.social.persistence import network_store
 
-    # Landlord registration for acn join. Same in-memory ledger that
-    # social_entry remember reads. Does not create a subject and does
-    # not open a social SQLite file.
+    # Landlord registration for acn join. Same persistent ledger that
+    # social_entry authorization, check, and remember read. Does not
+    # create a subject.
     agent_service_instance.social = TenantDirectory(network_store())
     # ADR-0003: SubnetService now takes an optional task_repository
     # used by ``create_subnet`` to validate ``linked_task_id`` on

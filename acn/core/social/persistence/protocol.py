@@ -1,12 +1,12 @@
 """Swappable storage for registrations, memory, and grants.
 
-The default used by each module is in-memory. A process that should
-survive restart passes one ``SqliteSocialAgentStore`` into
-``TenantDirectory``, ``MemoryStore``, and ``InMemoryPermissionStore``.
+The default used by each module is in-memory. Join, authorization, and
+memory share one persistent backend so a restart keeps the same ledger.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -29,6 +29,13 @@ class SocialAgentStore(Protocol):
     def put_memory(self, key: TenantKey, entries: tuple[MemoryEntry, ...]) -> None:
         """Replace this subject's entries. An empty tuple clears the slice."""
 
+    def mutate_memory(
+        self,
+        key: TenantKey,
+        mutate: Callable[[tuple[MemoryEntry, ...]], tuple[MemoryEntry, ...]],
+    ) -> tuple[MemoryEntry, ...]:
+        """Read, transform, and write one subject's memory as one step."""
+
     def get_role(self, agent_id: str, name: str) -> Role | None:
         """Role definition for this landlord, or none."""
 
@@ -40,6 +47,13 @@ class SocialAgentStore(Protocol):
 
     def put_grants(self, grants: SubjectGrants) -> None:
         """Insert or replace one subject's grants."""
+
+    def mutate_grants(
+        self,
+        key: TenantKey,
+        mutate: Callable[[SubjectGrants], SubjectGrants],
+    ) -> SubjectGrants:
+        """Read, transform, and write one subject's grants as one step."""
 
     def put_landlord(self, agent_id: str) -> None:
         """Record one landlord. Repeating the same id keeps the existing row."""

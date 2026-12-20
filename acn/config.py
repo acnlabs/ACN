@@ -277,6 +277,9 @@ class Settings(BaseSettings):
     # ACN still serves HMAC-signed GET — the bucket is private.
     blob_store_backend: str = "filesystem"
     blob_store_path: str = "./data/blobs"
+    # Shared SQLite ledger for social-module join registration,
+    # authorization, and memory. Join and social_entry must use this path.
+    social_store_path: str = "./data/social.sqlite"
     blob_s3_bucket: str | None = None
     blob_s3_endpoint_url: str | None = None
     blob_s3_region: str = "auto"
