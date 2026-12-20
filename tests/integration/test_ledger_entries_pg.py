@@ -21,6 +21,7 @@ from acn.core.entities.ledger_entry import (
     LedgerEntry,
     LedgerEntryNotFound,
     LedgerEntryStatus,
+    LedgerInvariantError,
     RecoveryIntent,
     RecoveryTarget,
 )
@@ -207,13 +208,137 @@ async def test_none_receipt_is_stored_as_sql_null(ledger_factory: Any) -> None:
         assert result.scalar_one() is True
 
 
-def _dispute_body(*, status: str, dispute_id: str) -> dict[str, str]:
+def _dispute_body(
+    *,
+    status: str,
+    dispute_id: str,
+    reason: str = "amount_mismatch",
+) -> dict[str, str]:
     return {
         "dispute_id": dispute_id,
         "status": status,
         "channel": "stripe",
-        "reason": "amount_mismatch",
+        "reason": reason,
     }
+
+
+async def test_open_wallet_dispute_can_still_be_saved_on_postgres(
+    ledger_factory: Any,
+) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    entry = _entry("dispute-open-save-pg")
+    assert await repo.insert(entry) is True
+
+    opened = await repo.get_by_idempotency_key("dispute-open-save-pg")
+    assert opened is not None
+    opened.wallet_dispute = _dispute_body(status="open", dispute_id="disp-pg-open")
+    await repo.save(opened)
+
+    updated = await repo.get_by_idempotency_key("dispute-open-save-pg")
+    assert updated is not None
+    updated.wallet_dispute = _dispute_body(
+        status="open",
+        dispute_id="disp-pg-open",
+        reason="updated_mismatch",
+    )
+    await repo.save(updated)
+
+    kept = await repo.get_by_idempotency_key("dispute-open-save-pg")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "open"
+    assert kept.wallet_dispute["reason"] == "updated_mismatch"
+
+
+async def test_closed_wallet_dispute_save_cannot_reopen_on_postgres(
+    ledger_factory: Any,
+) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    entry = _entry("dispute-closed-save-pg")
+    assert await repo.insert(entry) is True
+
+    opened = await repo.get_by_idempotency_key("dispute-closed-save-pg")
+    assert opened is not None
+    opened.wallet_dispute = _dispute_body(status="open", dispute_id="disp-pg-save")
+    await repo.write_wallet_dispute(opened)
+
+    closed = await repo.get_by_idempotency_key("dispute-closed-save-pg")
+    assert closed is not None
+    closed.wallet_dispute = _dispute_body(status="closed", dispute_id="disp-pg-save")
+    await repo.write_wallet_dispute(closed)
+
+    stale = await repo.get_by_idempotency_key("dispute-closed-save-pg")
+    assert stale is not None
+    stale.wallet_dispute = _dispute_body(
+        status="open",
+        dispute_id="disp-pg-save",
+        reason="stale_open_write",
+    )
+    with pytest.raises(LedgerInvariantError, match="cannot be overwritten"):
+        await repo.save(stale)
+
+    kept = await repo.get_by_idempotency_key("dispute-closed-save-pg")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "closed"
+    assert kept.wallet_dispute["dispute_id"] == "disp-pg-save"
+    assert kept.wallet_dispute["reason"] == "amount_mismatch"
+
+
+async def test_closed_wallet_dispute_save_allows_same_closed_content_on_postgres(
+    ledger_factory: Any,
+) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    entry = _entry("dispute-closed-same-pg")
+    assert await repo.insert(entry) is True
+
+    row = await repo.get_by_idempotency_key("dispute-closed-same-pg")
+    assert row is not None
+    row.wallet_dispute = _dispute_body(status="closed", dispute_id="disp-pg-same")
+    await repo.write_wallet_dispute(row)
+
+    rewrite = await repo.get_by_idempotency_key("dispute-closed-same-pg")
+    assert rewrite is not None
+    rewrite.payment_task_id = "pay-same-closed"
+    await repo.save(rewrite)
+
+    kept = await repo.get_by_idempotency_key("dispute-closed-same-pg")
+    assert kept is not None
+    assert kept.payment_task_id == "pay-same-closed"
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "closed"
+    assert kept.wallet_dispute["dispute_id"] == "disp-pg-same"
+    assert kept.wallet_dispute["reason"] == "amount_mismatch"
+
+
+async def test_cas_open_wallet_dispute_rejects_a_second_open_on_postgres(
+    ledger_factory: Any,
+) -> None:
+    repo = PostgresLedgerRepository(ledger_factory)
+    entry = _entry("dispute-cas-open-pg")
+    assert await repo.insert(entry) is True
+
+    first = await repo.get_by_idempotency_key("dispute-cas-open-pg")
+    assert first is not None
+    first.wallet_dispute = _dispute_body(status="open", dispute_id="disp-pg-cas-1")
+    first.status = LedgerEntryStatus.SUSPENDED
+    assert await repo.cas_open_wallet_dispute(first) is True
+
+    second = await repo.get_by_idempotency_key("dispute-cas-open-pg")
+    assert second is not None
+    second.wallet_dispute = _dispute_body(
+        status="open",
+        dispute_id="disp-pg-cas-2",
+        reason="second_mismatch",
+    )
+    assert await repo.cas_open_wallet_dispute(second) is False
+
+    kept = await repo.get_by_idempotency_key("dispute-cas-open-pg")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["dispute_id"] == "disp-pg-cas-1"
+    assert kept.wallet_dispute["reason"] == "amount_mismatch"
+    assert kept.status is LedgerEntryStatus.SUSPENDED
 
 
 async def test_closed_wallet_dispute_cannot_be_reopened_on_postgres(

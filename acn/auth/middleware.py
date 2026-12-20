@@ -1163,7 +1163,7 @@ def require_internal_or_permission(permission: str):
 
         # Otherwise require standard JWT + permission
         payload = await verify_token(request, credentials)
-        permissions: list[str] = payload.get("permissions", [])
+        permissions = payload.get("permissions", [])
         if permission not in permissions:
             path, method = _request_path(request)
             record_auth_failure(

@@ -230,11 +230,15 @@ def wallet_dispute_reference(
 
 
 def _is_wallet_body(raw: dict[str, Any] | None) -> bool:
-    return bool(raw) and raw.get("kind") == WALLET_DISPUTE_KIND
+    if not raw:
+        return False
+    return raw.get("kind") == WALLET_DISPUTE_KIND
 
 
 def _is_wallet_ref(raw: dict[str, Any] | None) -> bool:
-    return bool(raw) and raw.get("kind") == WALLET_DISPUTE_REF_KIND
+    if not raw:
+        return False
+    return raw.get("kind") == WALLET_DISPUTE_REF_KIND
 
 
 def _record_from_body(raw: dict[str, Any] | None) -> WalletDisputeRecord | None:
@@ -247,6 +251,13 @@ def _record_from_body(raw: dict[str, Any] | None) -> WalletDisputeRecord | None:
 
 def _closed_at(record: WalletDisputeRecord) -> datetime | None:
     return record.closed_at
+
+
+def _closed_dispute_overwrite(stored: object, incoming: object) -> bool:
+    """True when a stored closed dispute would be replaced by different content."""
+    if not isinstance(stored, dict) or stored.get("status") != "closed":
+        return False
+    return incoming != stored
 
 
 def _prefer_closed(
@@ -370,7 +381,7 @@ class WalletDisputeService:
                     and stored.payment_task_id.startswith(LEDGER_DISPUTE_HOST_PREFIX)
                 ):
                     stored.payment_task_id = None
-                    await ledger.save(stored)
+                    await self._save_row(stored)
         for entry_id, dispute_id in expected:
             row = await ledger.get_by_idempotency_key(entry_id)
             body = _record_from_body(row.wallet_dispute if row is not None else None)
@@ -461,10 +472,23 @@ class WalletDisputeService:
             opened_at=datetime.now(UTC),
         )
         row.wallet_dispute = record.model_dump(mode="json")
-        try:
-            await self._write_row(row)
-        except Exception:
-            raise
+        opened = await self._cas_open_row(row)
+        if not opened:
+            stored_existing = await self._load_entry_record(entry)
+            if stored_existing is not None and stored_existing.status == "closed":
+                raise WalletDisputeError("closed dispute cannot be reopened")
+            if stored_existing is not None and stored_existing.status == "open":
+                current_row = await ledger.get_by_idempotency_key(entry)
+                if current_row is not None:
+                    await self._repair_split(stored_existing, current_row)
+                logger.info(
+                    "wallet_dispute_entry_already_open",
+                    dispute_id=stored_existing.dispute_id,
+                    entry_id=entry,
+                    reason=why,
+                )
+                return
+            raise WalletDisputeError("dispute was not persisted on the ledger entry")
         stored = await self._load_entry_record(entry)
         if stored is None or stored.dispute_id != dispute_id or stored.status != "open":
             raise WalletDisputeError("dispute was not persisted on the ledger entry")
@@ -686,7 +710,35 @@ class WalletDisputeService:
         row.wallet_dispute = chosen.model_dump(mode="json")
         await self._write_row(row)
 
+    async def _refuse_closed_overwrite(self, row: LedgerEntry) -> None:
+        ledger = self._require_ledger()
+        stored = await ledger.get_by_idempotency_key(row.idempotency_key)
+        if stored is None:
+            return
+        if _closed_dispute_overwrite(stored.wallet_dispute, row.wallet_dispute):
+            raise WalletDisputeError("closed dispute cannot be overwritten")
+
+    async def _save_row(self, row: LedgerEntry) -> None:
+        await self._refuse_closed_overwrite(row)
+        ledger = self._require_ledger()
+        try:
+            await ledger.save(row)
+        except LedgerInvariantError as exc:
+            raise WalletDisputeError(str(exc)) from exc
+
+    async def _cas_open_row(self, row: LedgerEntry) -> bool:
+        ledger = self._require_ledger()
+        cas_open = getattr(ledger, "cas_open_wallet_dispute", None)
+        try:
+            if callable(cas_open):
+                return bool(await cas_open(row))
+            await self._write_row(row)
+            return True
+        except LedgerInvariantError as exc:
+            raise WalletDisputeError(str(exc)) from exc
+
     async def _write_row(self, row: LedgerEntry) -> None:
+        await self._refuse_closed_overwrite(row)
         ledger = self._require_ledger()
         writer = getattr(ledger, "write_wallet_dispute", None)
         try:

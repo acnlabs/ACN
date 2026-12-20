@@ -24,6 +24,7 @@ from ....core.entities.ledger_entry import (
     LedgerEntry,
     LedgerEntryNotFound,
     LedgerEntryStatus,
+    LedgerInvariantError,
     RecoveryIntent,
     ensure_insertable,
     receipt_payload_is_empty,
@@ -97,6 +98,13 @@ def _entry_insert_values(entry: LedgerEntry) -> dict[str, object]:
         "failed_at": entry.failed_at,
         "backfilled_at": entry.backfilled_at,
     }
+
+
+def closed_wallet_dispute_overwrite(stored: object, incoming: object) -> bool:
+    """True when a stored closed dispute would be replaced by different content."""
+    if not isinstance(stored, dict) or stored.get("status") != "closed":
+        return False
+    return incoming != stored
 
 
 def _model_to_entry(row: LedgerEntryModel) -> LedgerEntry:
@@ -223,6 +231,36 @@ class PostgresLedgerRepository(ILedgerRepository):
             if result.rowcount != 1:
                 raise LedgerEntryNotFound(entry.idempotency_key)
 
+    async def cas_open_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        incoming = entry.wallet_dispute if isinstance(entry.wallet_dispute, dict) else None
+        if incoming is None or incoming.get("status") != "open":
+            raise LedgerInvariantError("CAS open requires an open wallet dispute")
+        values = _entry_insert_values(entry)
+        values.pop("idempotency_key", None)
+        values.pop("created_at", None)
+        async with self._session_scope(session) as sess:
+            stmt = (
+                update(LedgerEntryModel)
+                .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
+                .where(LedgerEntryModel.wallet_dispute.is_(None))
+            )
+            result = await sess.execute(stmt.values(**values))
+            if result.rowcount == 1:
+                return True
+            existing = await sess.execute(
+                select(LedgerEntryModel).where(
+                    LedgerEntryModel.idempotency_key == entry.idempotency_key
+                )
+            )
+            if existing.scalar_one_or_none() is None:
+                raise LedgerEntryNotFound(entry.idempotency_key)
+            return False
+
     async def save(
         self,
         entry: LedgerEntry,
@@ -234,6 +272,16 @@ class PostgresLedgerRepository(ILedgerRepository):
         values.pop("idempotency_key", None)
         values.pop("created_at", None)
         async with self._session_scope(session) as sess:
+            current = await sess.execute(
+                select(LedgerEntryModel)
+                .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
+                .with_for_update()
+            )
+            stored = current.scalar_one_or_none()
+            if stored is None:
+                raise LedgerEntryNotFound(entry.idempotency_key)
+            if closed_wallet_dispute_overwrite(stored.wallet_dispute, entry.wallet_dispute):
+                raise LedgerInvariantError("closed wallet dispute cannot be overwritten")
             if entry.channel_event_id:
                 existing = await sess.execute(
                     select(LedgerEntryModel).where(

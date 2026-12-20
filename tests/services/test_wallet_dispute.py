@@ -8,6 +8,7 @@ Payment tasks keep only a reference. Host tasks are not created.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -638,6 +639,119 @@ async def test_closed_dispute_cannot_be_reopened() -> None:
     assert kept.wallet_dispute is not None
     assert kept.wallet_dispute["status"] == "closed"
     assert kept.wallet_dispute["dispute_id"] == closed.dispute_id
+
+
+async def test_open_dispute_can_still_be_saved_and_updated() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-open-save")
+    service = _service(manager, repo)
+    await service.open_dispute("le-open-save", "stripe", "amount_mismatch")
+
+    row = await repo.get_by_idempotency_key("le-open-save")
+    assert row is not None
+    assert row.wallet_dispute is not None
+    assert row.wallet_dispute["status"] == "open"
+    row.wallet_dispute = {**row.wallet_dispute, "reason": "updated_mismatch"}
+    await repo.save(row)
+
+    stored = await repo.get_by_idempotency_key("le-open-save")
+    assert stored is not None
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["status"] == "open"
+    assert stored.wallet_dispute["reason"] == "updated_mismatch"
+    opened = await service.get_dispute(entry_id="le-open-save")
+    assert opened is not None
+    assert opened.status == "open"
+    assert opened.reason == "updated_mismatch"
+
+
+async def test_closed_dispute_save_cannot_reopen_or_overwrite() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-closed-save")
+    service = _service(manager, repo)
+    await service.open_dispute("le-closed-save", "stripe", "amount_mismatch")
+    closed = await service.close_dispute(
+        entry_id="le-closed-save",
+        reported_outcome="refunded",
+        funds_reversed=True,
+    )
+
+    stale = await repo.get_by_idempotency_key("le-closed-save")
+    assert stale is not None
+    stale.wallet_dispute = {
+        **(stale.wallet_dispute or {}),
+        "status": "open",
+        "closed_at": None,
+        "channel_result": None,
+        "entry_suspension": ENTRY_SUSPENDED,
+        "reason": "stale_open_write",
+    }
+    with pytest.raises(LedgerInvariantError, match="cannot be overwritten"):
+        await repo.save(stale)
+
+    kept = await repo.get_by_idempotency_key("le-closed-save")
+    assert kept is not None
+    assert kept.wallet_dispute is not None
+    assert kept.wallet_dispute["status"] == "closed"
+    assert kept.wallet_dispute["dispute_id"] == closed.dispute_id
+    assert kept.wallet_dispute["reason"] == "amount_mismatch"
+    with pytest.raises(WalletDisputeError, match="closed dispute cannot be reopened"):
+        await service.open_dispute("le-closed-save", "stripe", "amount_mismatch")
+
+
+async def test_closed_dispute_save_allows_same_closed_content() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-closed-rewrite")
+    service = _service(manager, repo)
+    await service.open_dispute("le-closed-rewrite", "stripe", "amount_mismatch")
+    closed = await service.close_dispute(
+        entry_id="le-closed-rewrite",
+        reported_outcome="refunded",
+        funds_reversed=True,
+    )
+
+    row = await repo.get_by_idempotency_key("le-closed-rewrite")
+    assert row is not None
+    assert row.wallet_dispute is not None
+    assert row.wallet_dispute["status"] == "closed"
+    row.payment_task_id = None
+    await repo.save(row)
+
+    stored = await repo.get_by_idempotency_key("le-closed-rewrite")
+    assert stored is not None
+    assert stored.payment_task_id is None
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["status"] == "closed"
+    assert stored.wallet_dispute["dispute_id"] == closed.dispute_id
+    assert stored.wallet_dispute == row.wallet_dispute
+
+
+async def test_concurrent_open_does_not_overwrite_the_first_dispute() -> None:
+    manager = await _manager()
+    repo = InMemoryLedgerRepository()
+    await _ledger_row(repo, "le-cas-open")
+    first = _service(manager, repo)
+    second = _service(manager, repo)
+
+    results = await asyncio.gather(
+        first.open_dispute("le-cas-open", "stripe", "first_mismatch"),
+        second.open_dispute("le-cas-open", "stripe", "second_mismatch"),
+        return_exceptions=True,
+    )
+    assert all(result is None for result in results)
+
+    stored = await repo.get_by_idempotency_key("le-cas-open")
+    assert stored is not None
+    assert stored.wallet_dispute is not None
+    assert stored.wallet_dispute["status"] == "open"
+    assert stored.wallet_dispute["reason"] in {"first_mismatch", "second_mismatch"}
+    opened = await first.get_dispute(entry_id="le-cas-open")
+    assert opened is not None
+    assert opened.dispute_id == stored.wallet_dispute["dispute_id"]
+    assert opened.reason == stored.wallet_dispute["reason"]
 
 
 async def test_copy_moves_payment_task_and_host_bodies_onto_entries() -> None:

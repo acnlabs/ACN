@@ -116,3 +116,12 @@ class NonDurableLedgerRepository(ILedgerRepository):
     ) -> None:
         del entry, session
         self._refuse()
+
+    async def cas_open_wallet_dispute(
+        self,
+        entry: LedgerEntry,
+        *,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        del entry, session
+        self._refuse()
