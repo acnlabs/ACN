@@ -273,6 +273,181 @@ async def test_after_google_pay_matching_receipt_accepted() -> None:
 
 
 @pytest.mark.asyncio
+async def test_settle_does_not_downgrade_a_confirmed_payment() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=_PAY_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status=STATUS_SUCCEEDED,
+            token=_TOKEN,
+        )
+    )
+    protocol, _ledger, repo = _protocol(google_pay=google_pay, manager=manager)
+    paid = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=task.task_id,
+        idempotency_key="ucp-keep-paid",
+        payment_id=_PAY_ID,
+        human_completed=True,
+        now=_NOW,
+    )
+    assert paid.verdict == "accepted"
+    replay = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=task.task_id,
+        idempotency_key="ucp-keep-paid",
+        payment_id=_PAY_ID,
+        human_completed=True,
+        now=_NOW,
+    )
+    assert replay.verdict == "accepted"
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+
+    with pytest.raises(UcpRejected, match="payment_already_succeeded"):
+        await protocol.settle(
+            checkout_payload=_checkout(status="requires_escalation"),
+            payment_task_id=task.task_id,
+            idempotency_key="ucp-keep-pending",
+            payment_id=_PAY_ID,
+            human_completed=False,
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stored.status is not PaymentTaskStatus.PAYMENT_PENDING
+    assert repo.stored_count() == 1
+
+
+@pytest.mark.asyncio
+async def test_second_key_and_payment_id_cannot_debit_an_already_paid_task() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=_PAY_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status=STATUS_SUCCEEDED,
+            token=_TOKEN,
+        )
+    )
+    second_pay_id = "gpay_pay_second"
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=second_pay_id,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status=STATUS_SUCCEEDED,
+            token=_TOKEN,
+        )
+    )
+    protocol, ledger, repo = _protocol(google_pay=google_pay, manager=manager)
+    paid = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=task.task_id,
+        idempotency_key="ucp-paid-first",
+        payment_id=_PAY_ID,
+        human_completed=True,
+        now=_NOW,
+    )
+    assert paid.verdict == "accepted"
+    retrieves_after_first = google_pay.retrieve_count
+    assert retrieves_after_first > 0
+    with pytest.raises(UcpRejected, match="payment_already_succeeded"):
+        await protocol.settle(
+            checkout_payload=_checkout(status="completed"),
+            payment_task_id=task.task_id,
+            idempotency_key="ucp-paid-second",
+            payment_id=second_pay_id,
+            human_completed=True,
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stored.payment_id == _PAY_ID
+    assert google_pay.retrieve_count == retrieves_after_first
+    assert repo.stored_count() == 1
+    assert await repo.get_by_idempotency_key("ucp-paid-second") is None
+    rows = await ledger.list_by_payment_task_id(task.task_id)
+    succeeded_debits = [
+        row
+        for row in rows
+        if row.direction is LedgerDirection.DEBIT
+        and row.status is LedgerEntryStatus.SUCCEEDED
+    ]
+    assert len(succeeded_debits) == 1
+    assert succeeded_debits[0].idempotency_key == "ucp-paid-first"
+
+
+@pytest.mark.asyncio
+async def test_same_payment_id_replay_is_not_a_new_payment() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    google_pay = FakeGooglePayChannel()
+    google_pay.seed(
+        GooglePayReceipt(
+            payment_id=_PAY_ID,
+            amount=_AMOUNT,
+            currency=_CURRENCY,
+            status=STATUS_SUCCEEDED,
+            token=_TOKEN,
+        )
+    )
+    protocol, ledger, repo = _protocol(google_pay=google_pay, manager=manager)
+    paid = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=task.task_id,
+        idempotency_key="ucp-same-pay-a",
+        payment_id=_PAY_ID,
+        human_completed=True,
+        now=_NOW,
+    )
+    assert paid.verdict == "accepted"
+    same_key = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=task.task_id,
+        idempotency_key="ucp-same-pay-a",
+        payment_id=_PAY_ID,
+        human_completed=True,
+        now=_NOW,
+    )
+    assert same_key.verdict == "accepted"
+    with pytest.raises(UcpRejected, match="payment_already_succeeded"):
+        await protocol.settle(
+            checkout_payload=_checkout(status="completed"),
+            payment_task_id=task.task_id,
+            idempotency_key="ucp-same-pay-b",
+            payment_id=_PAY_ID,
+            human_completed=True,
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stored.payment_id == _PAY_ID
+    assert repo.stored_count() == 1
+    assert await repo.get_by_idempotency_key("ucp-same-pay-b") is None
+    rows = await ledger.list_by_payment_task_id(task.task_id)
+    succeeded_debits = [
+        row
+        for row in rows
+        if row.direction is LedgerDirection.DEBIT
+        and row.status is LedgerEntryStatus.SUCCEEDED
+    ]
+    assert len(succeeded_debits) == 1
+    assert succeeded_debits[0].idempotency_key == "ucp-same-pay-a"
+
+
+@pytest.mark.asyncio
 async def test_after_sales_refund_stays_pending_until_authority_confirms() -> None:
     manager = await _manager()
     task = await _seed_task(manager)

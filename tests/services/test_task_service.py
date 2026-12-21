@@ -989,6 +989,30 @@ async def test_approved_exit_does_not_mark_the_next_assignment(
     assert task.status == TaskStatus.OPEN
 
 
+async def test_locked_escrow_with_assignee_is_not_treated_as_cleared(
+    service, mock_repo, mock_task_pool
+):
+    task = _occupied_single()
+    escrow = _escrow_row()
+    escrow.get_by_task.return_value = EscrowDetailResult(
+        success=True,
+        escrow_id="esc-1",
+        status="locked",
+        assignee_id="agent-old",
+    )
+    service.escrow = escrow
+    mock_repo.find_by_id.return_value = task
+    mock_repo.compare_and_save.return_value = True
+    mock_task_pool.has_agent_completed.return_value = False
+
+    await service.free_seat(
+        task.task_id, approved_exit=True, assignment_id="asg-old"
+    )
+
+    escrow.clear_assignee.assert_awaited_once()
+    _assert_no_money_movement(escrow)
+
+
 async def test_free_seat_leaves_acn_occupied_when_escrow_clear_fails(
     service, mock_repo, mock_task_pool
 ):

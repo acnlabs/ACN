@@ -14,6 +14,7 @@ from acn.core.interfaces.escrow_provider import EscrowDetailResult
 from acn.infrastructure.persistence.redis.task_repository import RedisTaskRepository
 from acn.infrastructure.task_pool import TaskPool
 from acn.services.task_service import (
+    EscrowClearFailed,
     EscrowSubmitFailed,
     TaskService,
     TaskStatusConflict,
@@ -127,3 +128,26 @@ async def test_submit_rolls_back_when_escrow_submit_fails() -> None:
     assert stored.status == TaskStatus.IN_PROGRESS
     assert stored.submitted_at is None
     assert stored.submission is None
+
+
+@pytest.mark.asyncio
+async def test_confirm_aborts_reopen_when_escrow_clear_fails() -> None:
+    repo, service = await _wired()
+    await repo.save(_single())
+    await service.offer_seat_release("task-single", "agent-old")
+    escrow = _escrow()
+    escrow.clear_assignee.return_value = EscrowDetailResult(
+        success=False,
+        escrow_id="esc-1",
+        status="in_progress",
+        assignee_id="agent-old",
+        error="invalid_transition",
+    )
+    service.escrow = escrow
+    with pytest.raises(EscrowClearFailed, match="invalid_transition"):
+        await service.confirm_seat_release("task-single", "creator-1")
+    stored = await repo.find_by_id("task-single")
+    assert stored is not None
+    assert stored.status == TaskStatus.IN_PROGRESS
+    assert stored.assignee_id == "agent-old"
+    assert stored.live_assignment_id() == "asg-old"
