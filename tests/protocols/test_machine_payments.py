@@ -288,6 +288,55 @@ async def test_spt_credential_accepted_only_after_stripe_receipt_matches() -> No
 
 
 @pytest.mark.asyncio
+async def test_spt_second_key_cannot_charge_an_already_paid_task() -> None:
+    manager = await _manager()
+    task = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    protocol, _ledger, repo = _protocol(stripe=stripe, manager=manager)
+    request = _stripe_request()
+    challenge_headers = {
+        "WWW-Authenticate": _challenge_header(
+            challenge_id="ch_spt_paid",
+            method="stripe",
+            request=request,
+        )
+    }
+    credential_headers = {
+        "Authorization": _credential_header(
+            challenge_id="ch_spt_paid",
+            method="stripe",
+            request=request,
+            payload={"spt": _SPT},
+        )
+    }
+    first = await protocol.settle(
+        status_code=402,
+        challenge_headers=challenge_headers,
+        credential_headers=credential_headers,
+        payment_task_id=task.task_id,
+        idempotency_key="mpp-spt-paid-a",
+        now=_NOW,
+    )
+    assert first.verdict == "accepted"
+    assert stripe.charge_count == 1
+    with pytest.raises(MachinePaymentRejected, match="payment_already_succeeded"):
+        await protocol.settle(
+            status_code=402,
+            challenge_headers=challenge_headers,
+            credential_headers=credential_headers,
+            payment_task_id=task.task_id,
+            idempotency_key="mpp-spt-paid-b",
+            now=_NOW,
+        )
+    stored = await manager.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is PaymentTaskStatus.PAYMENT_CONFIRMED
+    assert stripe.charge_count == 1
+    assert repo.stored_count() == 1
+    assert await repo.get_by_idempotency_key("mpp-spt-paid-b") is None
+
+
+@pytest.mark.asyncio
 async def test_spt_requires_action_stays_pending() -> None:
     manager = await _manager()
     task = await _seed_task(manager)

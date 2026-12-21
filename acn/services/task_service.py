@@ -1910,7 +1910,8 @@ class TaskService:
     @staticmethod
     def _escrow_already_cleared(info: object) -> bool:
         status = str(getattr(info, "status", "") or "").strip().lower()
-        return status == "locked"
+        assignee = str(getattr(info, "assignee_id", "") or "").strip()
+        return status == "locked" and not assignee
 
     async def _free_single_seat(
         self,

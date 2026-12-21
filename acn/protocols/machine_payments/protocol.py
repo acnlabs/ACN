@@ -40,6 +40,13 @@ from acn.services.on_chain_receipt import (
     OnChainUnconfirmed,
     channel_receipt_from_on_chain,
 )
+from acn.services.payment_charge_guard import (
+    PaymentAlreadyCharged,
+    PaymentChargeOccupied,
+    occupy_payment_charge,
+    refuse_if_already_paid,
+    release_payment_charge,
+)
 from acn.services.payment_order_binding import (
     OrderBindingRejected,
     bind_authority_receipt,
@@ -196,6 +203,10 @@ class MachinePaymentsProtocol:
                     else "authority_failed"
                 ),
             )
+        try:
+            await refuse_if_already_paid(self._ledger, task, idempotency_key=key)
+        except PaymentAlreadyCharged as exc:
+            raise MachinePaymentRejected(str(exc)) from exc
         await self._attach_event(
             task,
             status=PaymentTaskStatus.PAYMENT_PENDING,
@@ -250,6 +261,10 @@ class MachinePaymentsProtocol:
             raise MachinePaymentRejected(str(exc)) from exc
         amount, currency = task.amount, task.currency
         try:
+            await occupy_payment_charge(self._payment_tasks.redis, payment_task_id, idempotency_key)
+        except PaymentChargeOccupied as exc:
+            raise MachinePaymentRejected(str(exc)) from exc
+        try:
             charged = await self._stripe_authority.charge_off_session(
                 amount=amount,
                 currency=currency,
@@ -257,6 +272,9 @@ class MachinePaymentsProtocol:
                 shared_payment_token=token,
             )
         except StripeReceiptRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, idempotency_key
+            )
             raise MachinePaymentRejected(str(exc) or "stripe_charge_rejected") from exc
         try:
             bind_authority_receipt(
@@ -266,6 +284,9 @@ class MachinePaymentsProtocol:
                 channel="stripe",
             )
         except OrderBindingRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, idempotency_key
+            )
             raise MachinePaymentRejected(str(exc)) from exc
         receipt = channel_receipt_from_stripe(
             idempotency_key=idempotency_key,
@@ -326,8 +347,15 @@ class MachinePaymentsProtocol:
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
         amount, asset = task.amount, task.currency
+        try:
+            await occupy_payment_charge(self._payment_tasks.redis, payment_task_id, idempotency_key)
+        except PaymentChargeOccupied as exc:
+            raise MachinePaymentRejected(str(exc)) from exc
         node_receipt = await self._on_chain_authority.retrieve_receipt(tx_hash)
         if node_receipt is None:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, idempotency_key
+            )
             raise MachinePaymentRejected("missing_on_chain_receipt")
         try:
             bind_authority_receipt(
@@ -339,6 +367,9 @@ class MachinePaymentsProtocol:
                 recipient=node_receipt.recipient,
             )
         except OrderBindingRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, idempotency_key
+            )
             raise MachinePaymentRejected(str(exc)) from exc
         receipt = channel_receipt_from_on_chain(
             idempotency_key=idempotency_key,

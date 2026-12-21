@@ -43,6 +43,10 @@ from acn.services.google_pay_receipt import (
     channel_receipt_from_google_pay,
 )
 from acn.services.ledger_service import LedgerService
+from acn.services.payment_charge_guard import (
+    PaymentAlreadyCharged,
+    refuse_if_already_paid,
+)
 from acn.services.payment_order_binding import (
     OrderBindingRejected,
     amounts_match,
@@ -240,9 +244,15 @@ class UcpProtocol:
                     else "authority_failed"
                 ),
             )
+        try:
+            await refuse_if_already_paid(
+                self._ledger, task, idempotency_key=key
+            )
+        except PaymentAlreadyCharged as exc:
+            raise UcpRejected(str(exc)) from exc
         await self._attach_event(
             task,
-            status=PaymentTaskStatus.PAYMENT_PENDING,
+            status=self._status_without_downgrade(task.status, PaymentTaskStatus.PAYMENT_PENDING),
             discovery=None,
             checkout=checkout,
             after_sales=None,
@@ -509,14 +519,14 @@ class UcpProtocol:
         reason: str,
     ) -> UcpSettlement:
         failed = reason == "canceled"
-        status = (
-            PaymentTaskStatus.PAYMENT_FAILED
-            if failed
-            else PaymentTaskStatus.PAYMENT_PENDING
+        current = await self._require_task(payment_task_id)
+        status = self._status_without_downgrade(
+            current.status,
+            (PaymentTaskStatus.PAYMENT_FAILED if failed else PaymentTaskStatus.PAYMENT_PENDING),
         )
         verdict: SettlementVerdict = "failed" if failed else "pending"
         task = await self._attach_event(
-            await self._require_task(payment_task_id),
+            current,
             status=status,
             discovery=None,
             checkout=checkout,
@@ -549,9 +559,10 @@ class UcpProtocol:
         payment_task_id: str,
         reason: str,
     ) -> UcpSettlement:
+        current = await self._require_task(payment_task_id)
         task = await self._attach_event(
-            await self._require_task(payment_task_id),
-            status=PaymentTaskStatus.PAYMENT_FAILED,
+            current,
+            status=self._status_without_downgrade(current.status, PaymentTaskStatus.PAYMENT_FAILED),
             discovery=None,
             checkout=checkout,
             after_sales=None,
@@ -624,9 +635,10 @@ class UcpProtocol:
         try:
             parked = await self._ledger.note_receipt_arrived(receipt, now=now)
         except GooglePayRequiresConfirmation:
+            current = await self._require_task(payment_task_id)
             task = await self._attach_event(
-                await self._require_task(payment_task_id),
-                status=pending_status,
+                current,
+                status=self._status_without_downgrade(current.status, pending_status),
                 discovery=None,
                 checkout=checkout,
                 after_sales=after_sales,
@@ -651,9 +663,10 @@ class UcpProtocol:
                 if confirm_original
                 else pending_status
             )
+            current = await self._require_task(payment_task_id)
             task = await self._attach_event(
-                await self._require_task(payment_task_id),
-                status=failed_status,
+                current,
+                status=self._status_without_downgrade(current.status, failed_status),
                 discovery=None,
                 checkout=checkout,
                 after_sales=after_sales,
@@ -698,8 +711,10 @@ class UcpProtocol:
         if not confirm_original and preserve_status is not None:
             task_status = preserve_status
 
+        current = await self._require_task(payment_task_id)
+        task_status = self._status_without_downgrade(current.status, task_status)
         task = await self._attach_event(
-            await self._require_task(payment_task_id),
+            current,
             status=task_status,
             discovery=None,
             checkout=checkout,
@@ -727,6 +742,16 @@ class UcpProtocol:
             settlement_destination=SETTLEMENT_DESTINATION,
             reason=reason,
         )
+
+    def _status_without_downgrade(
+        self,
+        current: PaymentTaskStatus,
+        desired: PaymentTaskStatus,
+    ) -> PaymentTaskStatus:
+        """Keep a confirmed payment. Discovery already follows this rule."""
+        if current in _PAID_TASK_STATUSES:
+            return current
+        return desired
 
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)

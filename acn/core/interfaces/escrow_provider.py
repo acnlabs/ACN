@@ -40,6 +40,7 @@ class EscrowDetailResult(BaseModel):
     escrow_id: str | None = None
     task_id: str | None = None
     status: str | None = None
+    assignee_id: str | None = None
     total_amount: float | None = None
     released_amount: float | None = None
     refunded_amount: float | None = None
