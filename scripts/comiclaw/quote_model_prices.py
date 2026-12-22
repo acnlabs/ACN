@@ -219,6 +219,27 @@ def index_catalog(rows: list[dict[str, Any]]) -> dict[str, tuple[float, float]]:
     return idx
 
 
+def lookup_price(
+    book: dict[str, tuple[float, float]], mid: str
+) -> tuple[float, float] | None:
+    """Exact nested id first. A colliding short name is not a fallback."""
+    key = mid.strip().lower()
+    if not key:
+        return None
+    if key in book:
+        return book[key]
+    bare = _bare(mid).lower()
+    if bare != key and bare in book:
+        owners = [
+            name
+            for name in book
+            if name == bare or name.endswith("/" + bare) or _bare(name).lower() == bare
+        ]
+        if len(set(owners)) == 1:
+            return book[bare]
+    return None
+
+
 def _page_slug(mid: str) -> str:
     """TokenPlan site paths use the final segment (deepseek-flash, not deepseek/…)."""
     bare = _bare(mid)
@@ -292,16 +313,7 @@ def main() -> int:
     catalog_idx = index_catalog(fetch_catalog())
     prices = []
     for mid in model_ids:
-        key = mid.lower()
-        bare = _bare(mid).lower()
-        tail = bare.rsplit("/", 1)[-1]
-        from_local = local.get(key) or local.get(bare) or local.get(tail)
-        pair_cny = (
-            from_local
-            or catalog_idx.get(key)
-            or catalog_idx.get(bare)
-            or catalog_idx.get(tail)
-        )
+        pair_cny = lookup_price(local, mid) or lookup_price(catalog_idx, mid)
         looked_up = False
         if pair_cny is None:
             pair_cny = fetch_tokenplan_page(mid)
