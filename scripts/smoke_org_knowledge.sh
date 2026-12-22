@@ -39,7 +39,7 @@ echo "==> handle_wake SKIP_FETCH + kb_refs (uses sample tree)"
 export ORG_KB_ROOT="${KB}/data"
 export HANDLE_WAKE_SKIP_FETCH=1
 wake="$(cat <<EOF
-{"type":"acn.org.work_wake","schema_version":1,"org_id":"org_demo","work_id":"work_smoke","assignee":"agt_x","idempotency_key":"org_demo:work_smoke:wake:1:agt_x","kb_refs":[{"uri":"orgkb://org_demo/sop/release.md","title":"发版"}]}
+{"type":"acn.org.work_wake","schema_version":1,"org_id":"org_demo","work_id":"work_smoke","assignee":"agt_x","idempotency_key":"org_demo:work_smoke:wake:1:agt_x","kb_refs":[{"uri":"orgkb://org_demo/sop/release.md","title":"Release"}]}
 EOF
 )"
 out="$(echo "$wake" | "$PY" "${ORCH}/handle_wake.py")"

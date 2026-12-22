@@ -269,7 +269,7 @@ def fetch_tokenplan_page(mid: str) -> tuple[float, float] | None:
     out = grab("标准输出") or grab("输出Token") or grab("输出")
     if inn is not None and out is not None:
         return inn, out
-    # Current TokenPlan pages list idle then peak as 官方价 cells:
+    # Current TokenPlan pages list idle then peak as official-price cells:
     # input, cache-hit, output, … — use the first idle input/output pair.
     official = [
         _finite(m.group(1))
