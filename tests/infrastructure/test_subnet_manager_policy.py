@@ -7,7 +7,7 @@ Why this layer needs its own gate (separate from MessageRouter):
 subnet agent's WebSocket. It bypasses ``MessageRouter`` entirely, so a
 policy gate installed only at the router would leave subnet-attached
 agents unprotected against ``communication_policy=closed``. The Phase 1
-"一刀切" decision (subnet path also passes through policy) is what
+uniform decision (subnet path also passes through policy) is what
 these tests pin.
 
 The gate's contract here:
@@ -24,7 +24,7 @@ The gate's contract here:
   legacy fixtures and the ``api.py`` wiring transition.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 1 网关执行点决策".
+"Phase 1 gateway enforcement-point decision".
 """
 
 from unittest.mock import AsyncMock, MagicMock

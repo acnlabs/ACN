@@ -15,7 +15,7 @@ and https://www.act-protocol.com/documentation/payment):
 - IAC lifecycle ``Active`` / ``Suspended`` / ``Revoked`` / ``Expired``
 - A402 ``payment_proof``, ``trade_no``, ``out_trade_no``, ``amount``
 
-Alipay AI付 delegation docs (https://aipay.alipay.com/docs/agent-pay/delegation-pay.html),
+Alipay AI Pay delegation docs (https://aipay.alipay.com/docs/agent-pay/delegation-pay.html),
 not the IIFAA IAC table:
 - ``times_limit``, ``agreement_no``
 

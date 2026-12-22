@@ -50,8 +50,8 @@ Why ``mid`` is *not* the hash tag:
   guess other agents' message ids; we mint a UUID4 instead.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 2 决策 — Group A #4 (manifest queue)" and
-"Phase 2 原型 PR 验收清单" for the full rationale.
+"Phase 2 decision — Group A #4 (manifest queue)" and
+"Phase 2 prototype PR acceptance checklist" for the full rationale.
 """
 
 from __future__ import annotations

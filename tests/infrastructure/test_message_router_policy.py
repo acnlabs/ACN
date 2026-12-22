@@ -15,7 +15,7 @@ Covers Step 2.2 of the communication-policy rollout:
   the entry to be dropped rather than requeued.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 1 网关执行点决策" for the design rationale these tests guard.
+"Phase 1 gateway enforcement-point decision" for the design rationale these tests guard.
 """
 
 import json

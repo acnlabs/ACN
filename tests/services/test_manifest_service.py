@@ -9,7 +9,7 @@ Backed by ``manifest_redis`` (fakeredis or real Redis via
 semantics, so we use a real Redis-shaped client.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 2 原型 PR 验收清单 — 原型 PR #1" for the assertion list this
+"Phase 2 prototype PR acceptance checklist — prototype PR #1" for the assertion list this
 file enforces.
 """
 

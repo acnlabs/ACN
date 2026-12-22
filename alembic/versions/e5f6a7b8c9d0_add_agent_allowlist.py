@@ -15,7 +15,7 @@ JSONB:
   list and would balloon the JSONB for high-trust agents.
 * Reverse lookups (``INDEX(target_id)``) are required for ops /
   anti-abuse but never exposed via API (the recipient's allowlist is
-  private — see Phase 2 design doc, "不提供 GET /allowlist/incoming").
+  private — see Phase 2 design doc, "do not provide GET /allowlist/incoming").
 * ``ON DELETE CASCADE`` on both columns means agent unregistration
   cleans up dangling rows automatically. The Redis SET cache (TTL 30s)
   is eventual-consistency; cascade keeps PG canonical.

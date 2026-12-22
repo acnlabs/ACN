@@ -1,6 +1,6 @@
 """Tests for the routes-layer mapping of ``PolicyRejected``.
 
-Phase 1 decision (see "Phase 1 网关执行点决策" in
+Phase 1 decision (see "Phase 1 gateway enforcement-point decision" in
 docs/features/acn-communication-economic-model.md):
 
 - ``POST /communication/send`` — single-send rejected by recipient's

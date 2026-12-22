@@ -1,4 +1,4 @@
-"""ACN accept：驯养相关任务元数据启发式（与 Labs is_cultivator_work 对齐）。"""
+"""ACN accept: metadata heuristic for cultivator-related tasks (aligned with Labs is_cultivator_work)."""
 
 from unittest.mock import MagicMock
 

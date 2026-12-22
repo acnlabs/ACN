@@ -33,7 +33,7 @@ Coverage matrix
 * ``AGENT_NOT_FOUND`` (×1 — POST against a missing followee).
 * ``FOLLOW_LIMIT_EXCEEDED`` (×1 — POST when follower at
   ``MAX_FOLLOWS``). The 429 status is per ``acn-follow-proposal.md``
-  ("超出返回 429"); ``details.max_follows`` lets clients pre-flight
+  ("exceeding the limit returns 429"); ``details.max_follows`` lets clients pre-flight
   on retry without hardcoding the constant.
 
 Naming choice — ``follower_id`` vs ``owner_id``
