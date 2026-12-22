@@ -103,6 +103,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import httpx
 import structlog
@@ -116,6 +117,7 @@ from ..core.interfaces.settlement_outbox_repository import (
 from ..monitoring.metrics import MetricsCollector
 from .ledger_service import LedgerService
 from .reputation_service import ReputationService
+from .seat_dedup import already_paid_with_known_key, seat_dedup_key
 
 logger = structlog.get_logger()
 
@@ -163,6 +165,7 @@ class SettlementWorker:
         metrics_collector: MetricsCollector | None = None,
         ledger_repository: ILedgerRepository | None = None,
         ledger_service: LedgerService | None = None,
+        task_repository: object | None = None,
         poll_interval_sec: float = 1.0,
         batch_size: int = 10,
         max_attempts: int = 12,
@@ -218,6 +221,7 @@ class SettlementWorker:
         self._reputation = reputation_service
         self._metrics = metrics_collector
         self._ledger_repository = ledger_repository
+        self._tasks = task_repository
         if ledger_service is not None:
             self._ledger = ledger_service
         elif ledger_repository is not None:
@@ -521,7 +525,42 @@ class SettlementWorker:
             raise StepHandlerError(f"escrow.get_by_task failed for task {task_id}: {info.error}")
 
         status = (info.status or "").lower()
-        if status == "released":
+        participation_id = str(event.payload.get("participation_id") or "").strip()
+        if is_multi and not participation_id:
+            raise StepHandlerError(
+                f"escrow_release: multi-seat payload missing participation_id "
+                f"for task {task_id}"
+            )
+        payment_action = "release_partial" if is_multi else "release"
+        seat_part = participation_id or "task"
+        seat_pay_key = seat_dedup_key(
+            task_id,
+            seat_part,
+            payment_action,
+        )
+        stored_keys = []
+        repo = getattr(self, "_tasks", None)
+        if repo is not None:
+            stored_task = await repo.find_by_id(task_id)
+            if stored_task is not None and isinstance(stored_task.metadata, dict):
+                raw_keys = stored_task.metadata.get("seat_paid_keys")
+                if isinstance(raw_keys, list):
+                    stored_keys = raw_keys
+        if already_paid_with_known_key(
+            stored_keys,
+            task_id,
+            seat_part,
+            payment_action,
+        ):
+            logger.info(
+                "settlement_step_escrow_release_legacy_key_hit",
+                event_id=event.event_id,
+                task_id=task_id,
+                participation_id=participation_id,
+            )
+            await self._book_ledger_after_release(event)
+            return
+        if status == "released" and not is_multi:
             logger.info(
                 "settlement_step_escrow_release_idempotent_skip",
                 event_id=event.event_id,
@@ -585,10 +624,16 @@ class SettlementWorker:
                 recipient_type="agent",
                 amount=amount,
                 notes=f"Settlement saga release_partial for task {task_id}",
+                idempotency_key=seat_pay_key,
             )
             if not release.success:
                 raise StepHandlerError(
                     f"escrow.release_partial failed for escrow {info.escrow_id}: {release.error}"
+                )
+            if participation_id and not (release.proof or "").strip():
+                raise StepHandlerError(
+                    f"escrow.release_partial for seat {participation_id} "
+                    "returned no receipt"
                 )
             logger.info(
                 "settlement_step_escrow_release_partial_ok",
@@ -599,7 +644,8 @@ class SettlementWorker:
                 acn_amount=release.acn_amount,
                 provider_amount=release.provider_amount,
             )
-            await self._book_ledger_after_release(event)
+            await self._book_ledger_after_release(event, receipt_id=release.proof)
+            await self._record_seat_release(event, amount)
             return
 
         # Single-participant: full release via v1 endpoint, which
@@ -620,6 +666,7 @@ class SettlementWorker:
             task_id=task_id,
             amount=amount,
             description=f"Settlement saga release for task {task_id}",
+            idempotency_key=seat_pay_key,
         )
         if not release.success:
             raise StepHandlerError(f"escrow.release failed for task {task_id}: {release.error}")
@@ -632,21 +679,29 @@ class SettlementWorker:
             acn_amount=release.acn_amount,
             provider_amount=release.provider_amount,
         )
-        await self._book_ledger_after_release(event)
+        await self._book_ledger_after_release(event, receipt_id=release.proof)
 
-    async def _book_ledger_after_release(self, event: SettlementEvent) -> None:
+    async def _book_ledger_after_release(
+        self,
+        event: SettlementEvent,
+        *,
+        receipt_id: str | None = None,
+    ) -> None:
         """Mark the settlement ledger row succeeded after escrow release.
 
-        The idempotency key is the outbox ``event_id``. A retry after a
-        successful release books the same key and does not insert a
-        second row. A missing ledger service leaves the row unchanged
-        so tests that do not wire a ledger keep their previous shape.
+        The idempotency key is the outbox ``event_id``. ``receipt_id``
+        is the channel receipt returned by the release, and is stored
+        on that same row. A retry after a successful release books the
+        same key and does not insert a second row. A missing ledger
+        service leaves the row unchanged so tests that do not wire a
+        ledger keep their previous shape.
         """
         if self._ledger is None:
             return
         booked = await self._ledger.book_settlement_success(
             idempotency_key=event.event_id,
             now=self._clock(),
+            receipt_id=receipt_id,
         )
         if booked is None:
             logger.info(
@@ -661,6 +716,41 @@ class SettlementWorker:
             task_id=event.task_id,
             status=booked.status.value,
         )
+
+    async def _record_seat_release(self, event: SettlementEvent, amount: float) -> None:
+        """Advance released_amount once per participation receipt."""
+        repo = getattr(self, "_tasks", None)
+        if repo is None:
+            return
+        participation_id = str(event.payload.get("participation_id") or "").strip()
+        if not participation_id:
+            return
+        task = await repo.find_by_id(event.task_id)
+        if task is None:
+            return
+        meta = dict(task.metadata or {})
+        paid_raw = meta.get("settled_participation_ids")
+        paid = list(paid_raw) if isinstance(paid_raw, list) else []
+        if participation_id in paid:
+            return
+        paid.append(participation_id)
+        meta["settled_participation_ids"] = paid
+        paid_keys = meta.get("seat_paid_keys")
+        keys = list(paid_keys) if isinstance(paid_keys, list) else []
+        recipient = str(event.payload.get("assignee_id") or "")
+        action = "release_partial" if event.payload.get("is_multi") else "release"
+        if not recipient:
+            return
+        new_key = seat_dedup_key(
+            event.task_id, participation_id, action
+        )
+        if new_key not in keys:
+            keys.append(new_key)
+        meta["seat_paid_keys"] = keys
+        task.metadata = meta
+        released = Decimal(str(task.released_amount or 0)) + Decimal(str(amount))
+        task.released_amount = format(released, "f")
+        await repo.save(task)
 
     async def _step_reward_distribute(self, event: SettlementEvent) -> None:
         """v0.1: logged no-op step.

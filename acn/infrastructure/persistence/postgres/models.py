@@ -1027,6 +1027,17 @@ class LedgerEntryModel(Base):
             unique=True,
             postgresql_where=text("channel_event_id IS NOT NULL"),
         ),
+        Index(
+            "uq_ledger_entries_one_google_pay_debit",
+            "payment_task_id",
+            unique=True,
+            postgresql_where=text(
+                "channel = 'google_pay' AND direction = 'debit' "
+                "AND status IN ("
+                "'awaiting_receipt', 'receipt_unfilled', 'succeeded'"
+                ") AND payment_task_id IS NOT NULL"
+            ),
+        ),
     )
 
 

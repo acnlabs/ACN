@@ -7,13 +7,17 @@ commit. That is the same session scope as the settlement outbox.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from datetime import datetime
+from typing import NoReturn
 
 import structlog
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import Insert, Update
 
@@ -30,9 +34,34 @@ from ....core.entities.ledger_entry import (
     receipt_payload_is_empty,
 )
 from ....core.interfaces.ledger_repository import ILedgerRepository
+from ....core.order_cap import (
+    ONE_GOOGLE_PAY_DEBIT_INDEX,
+    hold_for_manual_review,
+    plan_order_booking,
+)
 from .models import LedgerEntryModel
 
 logger = structlog.get_logger(__name__)
+
+_CHANNEL_EVENT_CONSTRAINT = "uq_ledger_entries_channel_event_id"
+
+
+def _channel_event_unique_violation(exc: IntegrityError) -> bool:
+    """True when PostgreSQL rejected a second row for one channel event."""
+    orig = getattr(exc, "orig", None)
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if constraint == _CHANNEL_EVENT_CONSTRAINT:
+        return True
+    return _CHANNEL_EVENT_CONSTRAINT in str(orig if orig is not None else exc).lower()
+
+
+def _raise_if_channel_event_taken(exc: IntegrityError) -> NoReturn:
+    if _channel_event_unique_violation(exc):
+        raise LedgerChannelEventConflict(
+            "channel event already booked to another order"
+        ) from exc
+    raise exc
 
 
 def ledger_insert_statement(entry: LedgerEntry) -> Insert:
@@ -180,7 +209,10 @@ class PostgresLedgerRepository(ILedgerRepository):
                     raise LedgerChannelEventConflict(
                         "channel event already booked to another order"
                     )
-            result = await sess.execute(statement)
+            try:
+                result = await sess.execute(statement)
+            except IntegrityError as exc:
+                _raise_if_channel_event_taken(exc)
             inserted = result.rowcount == 1
             if not inserted:
                 logger.info(
@@ -359,7 +391,10 @@ class PostgresLedgerRepository(ILedgerRepository):
             )
             if expected_status is not None:
                 stmt = stmt.where(LedgerEntryModel.status == expected_status)
-            result = await sess.execute(stmt.values(**values))
+            try:
+                result = await sess.execute(stmt.values(**values))
+            except IntegrityError as exc:
+                _raise_if_channel_event_taken(exc)
             if result.rowcount != 1:
                 raise LedgerEntryNotFound(entry.idempotency_key)
 
@@ -465,3 +500,121 @@ class PostgresLedgerRepository(ILedgerRepository):
             )
             row = result.scalar_one_or_none()
             return _model_to_entry(row) if row is not None else None
+
+    async def book_capped_receipt(
+        self,
+        proposal: LedgerEntry,
+        *,
+        order_amount: str,
+        channel_succeeded: bool,
+        now: datetime,
+        session: AsyncSession | None = None,
+    ) -> LedgerEntry:
+        task_id = (proposal.payment_task_id or "").strip()
+        if not task_id:
+            raise LedgerInvariantError("order cap requires a payment task")
+        async with self._session_scope(session) as sess:
+            await sess.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": _order_cap_lock_key(task_id)},
+            )
+            locked = await sess.execute(
+                select(LedgerEntryModel)
+                .where(LedgerEntryModel.payment_task_id == task_id)
+                .with_for_update()
+            )
+            rows = [_model_to_entry(row) for row in locked.scalars().all()]
+            final = plan_order_booking(
+                rows,
+                proposal,
+                order_amount=order_amount,
+                channel_succeeded=channel_succeeded,
+                now=now,
+            )
+            await _persist_capped_entry(sess, final, now=now)
+            stored = await sess.execute(
+                select(LedgerEntryModel).where(
+                    LedgerEntryModel.idempotency_key == final.idempotency_key
+                )
+            )
+            row = stored.scalar_one()
+            return _model_to_entry(row)
+
+
+def _order_cap_lock_key(payment_task_id: str) -> int:
+    """Stable signed bigint for ``pg_advisory_xact_lock``."""
+    digest = hashlib.sha256(f"order-cap:{payment_task_id}".encode()).digest()
+    value = int.from_bytes(digest[:8], "big", signed=False)
+    if value >= 2**63:
+        value -= 2**64
+    return value
+
+
+def _one_debit_violation(exc: IntegrityError) -> bool:
+    orig = exc.orig
+    name = getattr(orig, "constraint_name", None)
+    if name == ONE_GOOGLE_PAY_DEBIT_INDEX:
+        return True
+    return ONE_GOOGLE_PAY_DEBIT_INDEX in str(orig)
+
+
+async def _persist_capped_entry(
+    sess: AsyncSession,
+    final: LedgerEntry,
+    *,
+    now: datetime,
+) -> None:
+    if final.channel_event_id:
+        existing = await sess.execute(
+            select(LedgerEntryModel).where(
+                LedgerEntryModel.channel_event_id == final.channel_event_id
+            )
+        )
+        booked = existing.scalar_one_or_none()
+        if booked is not None and booked.idempotency_key != final.idempotency_key:
+            raise LedgerChannelEventConflict(
+                "channel event already booked to another order"
+            )
+    current = await sess.execute(
+        select(LedgerEntryModel).where(
+            LedgerEntryModel.idempotency_key == final.idempotency_key
+        )
+    )
+    stored = current.scalar_one_or_none()
+    if stored is None and final.status is LedgerEntryStatus.SUCCEEDED:
+        pending = deepcopy(final)
+        pending.status = LedgerEntryStatus.RECEIPT_UNFILLED
+        pending.backfilled_at = None
+        pending.wallet_dispute = None
+        pending.failed_at = None
+        try:
+            async with sess.begin_nested():
+                await sess.execute(ledger_insert_statement(pending))
+                await _update_capped_entry(sess, final)
+        except IntegrityError as exc:
+            if not _one_debit_violation(exc):
+                raise
+            held = hold_for_manual_review(final, now=now)
+            await _insert_capped_entry(sess, held)
+        return
+    if stored is None:
+        await _insert_capped_entry(sess, final)
+        return
+    await _update_capped_entry(sess, final)
+
+
+async def _insert_capped_entry(sess: AsyncSession, entry: LedgerEntry) -> None:
+    inserted = await sess.execute(ledger_insert_statement(entry))
+    if inserted.rowcount != 1:
+        await _update_capped_entry(sess, entry)
+
+
+async def _update_capped_entry(sess: AsyncSession, entry: LedgerEntry) -> None:
+    values = _entry_insert_values(entry)
+    values.pop("idempotency_key", None)
+    values.pop("created_at", None)
+    await sess.execute(
+        update(LedgerEntryModel)
+        .where(LedgerEntryModel.idempotency_key == entry.idempotency_key)
+        .values(**values)
+    )

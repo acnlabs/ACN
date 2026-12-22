@@ -148,6 +148,11 @@ class IEscrowProvider(ABC):
         ...
 
     @abstractmethod
+    async def resubmit_v2(self, escrow_id: str) -> EscrowDetailResult:
+        """Solver resubmits after rejection; transitions REJECTED to SUBMITTED."""
+        ...
+
+    @abstractmethod
     async def release_partial(
         self,
         escrow_id: str,
@@ -155,12 +160,16 @@ class IEscrowProvider(ABC):
         recipient_type: str = "agent",
         amount: float = 0,
         notes: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ReleaseResult:
         """
         Release a partial amount for one completion (multi-participant tasks).
 
         The provider atomically splits the amount into agent + ACN + provider shares.
         Escrow stays active (IN_PROGRESS) until fully exhausted.
+        ``idempotency_key`` should be
+        ``seat:{task_id}:{participation_id}:release_partial``
+        so two equal seats for the same recipient stay distinct.
         """
         ...
 
@@ -174,6 +183,7 @@ class IEscrowProvider(ABC):
         self,
         escrow_id: str,
         reason: str | None = None,
+        idempotency_key: str | None = None,
     ) -> EscrowDetailResult:
         """Refund a v2 escrow back to the creator.
 
@@ -212,6 +222,7 @@ class IEscrowProvider(ABC):
         task_id: str,
         amount: float,
         description: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ReleaseResult:
         """
         Release full reward to agent owner (single-participant tasks).
@@ -228,6 +239,7 @@ class IEscrowProvider(ABC):
         task_id: str,
         amount: float,
         description: str | None = None,
+        idempotency_key: str | None = None,
     ) -> EscrowResult:
         """Refund remaining budget to task creator (on cancellation)."""
         ...

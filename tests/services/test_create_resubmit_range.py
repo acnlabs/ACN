@@ -46,6 +46,7 @@ async def test_create_accepts_max_resubmit_attempts_and_compensates_failed_write
     pool = AsyncMock()
     pool.add.side_effect = RuntimeError("int out of range")
     service = _service(escrow, pool)
+    service.repository.find_by_id.return_value = None
     with pytest.raises(RuntimeError, match="int out of range"):
         await service.create_task(
             creator_type="human",

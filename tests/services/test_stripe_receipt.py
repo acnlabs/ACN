@@ -9,6 +9,7 @@ import pytest
 from acn.core.entities.ledger_entry import (
     ChannelReceipt,
     LedgerChannel,
+    LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntryStatus,
 )
@@ -198,3 +199,123 @@ async def test_payload_success_bit_cannot_override_authority() -> None:
     filled = await service.backfill_from_receipt(receipt, now=_NOW)
     assert filled.status is LedgerEntryStatus.FAILED
     assert filled.recovery_intent is None
+
+
+@pytest.mark.asyncio
+async def test_same_stripe_receipt_cannot_confirm_a_second_order() -> None:
+    """A target reference alone is still one Stripe payment event.
+
+    Event id and channel transaction id are both empty. The receipt
+    must not confirm a second order, and a retry of the first order
+    returns the row already booked.
+    """
+    authority = FakeStripeAuthority()
+    authority.seed(
+        _authority_receipt(payment_intent_id="pi_shared", charge_id="ch_shared")
+    )
+    repo = InMemoryLedgerRepository()
+    service = LedgerService(repo, stripe_authority=authority)
+    first = _ledger_receipt(
+        idempotency_key="order-a",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-a",
+        task_id="task-a",
+    )
+    await service.note_receipt_arrived(first, now=_NOW)
+    filled = await service.backfill_from_receipt(first, now=_NOW)
+    assert filled.status is LedgerEntryStatus.SUCCEEDED
+    assert filled.channel_event_id == "stripe:pi_shared"
+
+    second = _ledger_receipt(
+        idempotency_key="order-b",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-b",
+        task_id="task-b",
+    )
+    with pytest.raises(LedgerChannelEventConflict):
+        await service.note_receipt_arrived(second, now=_NOW)
+    assert await repo.get_by_idempotency_key("order-b") is None
+    assert repo.stored_count() == 1
+
+    retry = _ledger_receipt(
+        idempotency_key="order-a-retry",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-a",
+        task_id="task-a",
+    )
+    replayed = await service.backfill_from_receipt(retry, now=_NOW)
+    assert replayed.status is LedgerEntryStatus.SUCCEEDED
+    assert replayed.idempotency_key == "order-a"
+    assert replayed.channel_event_id == "stripe:pi_shared"
+    assert repo.stored_count() == 1
+
+
+@pytest.mark.asyncio
+async def test_stripe_refund_has_its_own_event_linked_to_the_payment() -> None:
+    authority = FakeStripeAuthority()
+    authority.seed(
+        _authority_receipt(payment_intent_id="pi_shared", charge_id="ch_shared")
+    )
+    repo = InMemoryLedgerRepository()
+    service = LedgerService(repo, stripe_authority=authority)
+    payment = _ledger_receipt(
+        idempotency_key="pay-1",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-a",
+    )
+    await service.note_receipt_arrived(payment, now=_NOW)
+    filled = await service.backfill_from_receipt(payment, now=_NOW)
+    assert filled.channel_event_id == "stripe:pi_shared"
+
+    refund = _ledger_receipt(
+        idempotency_key="refund-1",
+        direction=LedgerDirection.CREDIT,
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-a",
+    )
+    await service.note_receipt_arrived(refund, now=_NOW)
+    credited = await service.backfill_from_receipt(refund, now=_NOW)
+    assert credited.status is LedgerEntryStatus.SUCCEEDED
+    assert credited.channel_event_id == "stripe:pi_shared:refund"
+    assert credited.channel_target_ref == "pi_shared"
+    assert repo.stored_count() == 2
+
+
+@pytest.mark.asyncio
+async def test_stripe_event_id_is_scoped_to_the_account() -> None:
+    authority = FakeStripeAuthority()
+    authority.seed(
+        _authority_receipt(payment_intent_id="pi_shared", charge_id="ch_shared")
+    )
+    repo = InMemoryLedgerRepository()
+    service = LedgerService(repo, stripe_authority=authority)
+    first = _ledger_receipt(
+        idempotency_key="acct-a",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-a",
+        account_identifier="acct_a",
+    )
+    await service.note_receipt_arrived(first, now=_NOW)
+    filled = await service.backfill_from_receipt(first, now=_NOW)
+    assert filled.channel_event_id == "stripe:acct_a:pi_shared"
+
+    other = _ledger_receipt(
+        idempotency_key="acct-b",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-b",
+        account_identifier="acct_b",
+    )
+    await service.note_receipt_arrived(other, now=_NOW)
+    other_filled = await service.backfill_from_receipt(other, now=_NOW)
+    assert other_filled.status is LedgerEntryStatus.SUCCEEDED
+    assert other_filled.channel_event_id == "stripe:acct_b:pi_shared"
+
+    clash = _ledger_receipt(
+        idempotency_key="acct-a-again",
+        channel_target_ref="pi_shared",
+        payment_task_id="pay-c",
+        account_identifier="acct_a",
+    )
+    with pytest.raises(LedgerChannelEventConflict):
+        await service.note_receipt_arrived(clash, now=_NOW)
+    assert repo.stored_count() == 2

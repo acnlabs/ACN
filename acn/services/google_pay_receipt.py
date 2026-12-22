@@ -318,4 +318,9 @@ def channel_receipt_from_google_pay(
         channel_target_ref=google_pay_receipt.payment_id,
         billing_transaction_id=google_pay_receipt.payment_id,
         amount_unit=google_pay_receipt.currency,
+        channel_event_id=(
+            f"google_pay:{google_pay_receipt.payment_id}"
+            if google_pay_receipt.payment_id
+            else None
+        ),
     )

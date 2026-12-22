@@ -21,6 +21,7 @@ from ..core.entities.ledger_entry import (
     ChannelReceipt,
     LedgerChannel,
     LedgerDirection,
+    channel_event_id_for,
     normalize_amount,
 )
 
@@ -321,9 +322,14 @@ def channel_receipt_from_stripe(
     payment_task_id: str | None = None,
     task_id: str | None = None,
 ) -> ChannelReceipt:
-    """Build a ledger receipt from an authority snapshot. Not yet success."""
+    """Build a ledger receipt from an authority snapshot. Not yet success.
+
+    The payment intent or charge id is both the target reference and the
+    channel transaction id. The event id is derived from that reference
+    so a later duplicate check cannot skip it.
+    """
     ref = stripe_receipt.payment_intent_id or stripe_receipt.charge_id
-    return ChannelReceipt(
+    receipt = ChannelReceipt(
         idempotency_key=idempotency_key,
         channel=LedgerChannel.STRIPE,
         direction=direction,
@@ -331,6 +337,12 @@ def channel_receipt_from_stripe(
         channel_succeeded=stripe_receipt.status.strip().lower() == STATUS_SUCCEEDED,
         payment_task_id=payment_task_id,
         task_id=task_id,
+        billing_transaction_id=ref,
         channel_target_ref=ref,
         amount_unit=stripe_receipt.currency,
+        channel_event_id=f"stripe:{ref}" if ref else None,
     )
+    event_id = channel_event_id_for(receipt)
+    if event_id is None:
+        return receipt
+    return replace(receipt, channel_event_id=event_id)

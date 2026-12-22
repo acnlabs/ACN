@@ -336,19 +336,39 @@ def channel_event_id_for(receipt: ChannelReceipt) -> str | None:
     On-chain events are ``network:tx_hash:transfer_index`` so one
     transaction with several transfers can book more than one order,
     while the same transfer cannot. Other channels use the authority
-    payment id.
+    payment id. Stripe still derives one when the explicit event id
+    and the channel transaction id are both empty, using the target
+    reference. An account, when present, is part of that id. A refund
+    keeps the original payment reference and adds its own suffix.
     """
     explicit = _blank_to_none(receipt.channel_event_id)
     if explicit is not None:
         return explicit
+    channel = LedgerChannel(receipt.channel)
     billing = _blank_to_none(receipt.billing_transaction_id)
-    if billing is None:
-        return None
-    if LedgerChannel(receipt.channel) is LedgerChannel.ON_CHAIN:
+    if channel is LedgerChannel.ON_CHAIN:
+        if billing is None:
+            return None
         network = _blank_to_none(receipt.network) or "unknown"
         index = _blank_to_none(receipt.transfer_index) or "0"
         return f"{network}:{billing}:{index}"
-    return f"{LedgerChannel(receipt.channel).value}:{billing}"
+    if channel is LedgerChannel.STRIPE:
+        return _stripe_channel_event_id(receipt, billing)
+    if billing is None:
+        return None
+    return f"{channel.value}:{billing}"
+
+
+def _stripe_channel_event_id(receipt: ChannelReceipt, billing: str | None) -> str | None:
+    """Stable Stripe event id scoped by channel and, when set, account."""
+    reference = billing or _blank_to_none(receipt.channel_target_ref)
+    if reference is None:
+        return None
+    account = _blank_to_none(receipt.account_identifier)
+    prefix = f"stripe:{account}" if account is not None else "stripe"
+    if LedgerDirection(receipt.direction) is LedgerDirection.CREDIT:
+        return f"{prefix}:{reference}:refund"
+    return f"{prefix}:{reference}"
 
 
 @dataclass

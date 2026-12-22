@@ -28,6 +28,7 @@ import structlog
 from acn.core.entities.ledger_entry import (
     ChannelReceipt,
     LedgerChannel,
+    LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntry,
     LedgerEntryStatus,
@@ -43,6 +44,9 @@ from acn.services.on_chain_receipt import (
 from acn.services.payment_charge_guard import (
     PaymentAlreadyCharged,
     PaymentChargeOccupied,
+    PaymentIdentityConflict,
+    PaymentNotChargeable,
+    bind_charge_identity,
     occupy_payment_charge,
     refuse_if_already_paid,
     release_payment_charge,
@@ -51,6 +55,7 @@ from acn.services.payment_order_binding import (
     OrderBindingRejected,
     bind_authority_receipt,
     bind_to_payment_task,
+    merge_task_metadata,
 )
 from acn.services.stripe_receipt import (
     StripeReceiptAuthority,
@@ -181,6 +186,10 @@ class MachinePaymentsProtocol:
         ):
             if stored.payment_task_id and stored.payment_task_id != payment_task_id:
                 raise MachinePaymentRejected("idempotency_key_conflict")
+            if stored.direction is LedgerDirection.CREDIT:
+                raise MachinePaymentRejected("refund_entry_is_not_payment")
+            if stored.channel not in {LedgerChannel.STRIPE, LedgerChannel.ON_CHAIN}:
+                raise MachinePaymentRejected("refund_entry_is_not_payment")
             return MachinePaymentSettlement(
                 verdict=(
                     "accepted"
@@ -205,15 +214,19 @@ class MachinePaymentsProtocol:
             )
         try:
             await refuse_if_already_paid(self._ledger, task, idempotency_key=key)
-        except PaymentAlreadyCharged as exc:
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
             raise MachinePaymentRejected(str(exc)) from exc
-        await self._attach_event(
-            task,
-            status=PaymentTaskStatus.PAYMENT_PENDING,
-            challenge=challenge,
-            credential=credential,
-            verdict="parsed",
-        )
+        fresh = await self._require_task(payment_task_id)
+        stored_challenge = str(
+            (fresh.task_metadata or {}).get("challenge_id") or ""
+        ).strip()
+        if stored_challenge and stored_challenge != challenge.challenge_id:
+            await self._note_rejected_identity(
+                payment_task_id,
+                "rejected_challenge_id",
+                challenge.challenge_id,
+            )
+            raise MachinePaymentRejected("challenge_mismatch")
 
         if credential.method == "stripe":
             return await self._settle_spt(
@@ -260,10 +273,14 @@ class MachinePaymentsProtocol:
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
         amount, currency = task.amount, task.currency
-        try:
-            await occupy_payment_charge(self._payment_tasks.redis, payment_task_id, idempotency_key)
-        except PaymentChargeOccupied as exc:
-            raise MachinePaymentRejected(str(exc)) from exc
+        replay = await self._begin_charge(
+            payment_task_id=payment_task_id,
+            idempotency_key=idempotency_key,
+            challenge=challenge,
+            credential=credential,
+        )
+        if replay is not None:
+            return replay
         try:
             charged = await self._stripe_authority.charge_off_session(
                 amount=amount,
@@ -304,18 +321,26 @@ class MachinePaymentsProtocol:
             billing_transaction_id=receipt.billing_transaction_id,
             channel_target_ref=receipt.channel_target_ref,
             amount_unit=task.currency.strip().lower(),
+            account_identifier=receipt.account_identifier,
+            channel_event_id=receipt.channel_event_id,
         )
         # Payload success bits are discarded by LedgerService.
         receipt = _force_payload_claim(receipt, claimed=True)
-        return await self._park_and_backfill(
-            challenge=challenge,
-            credential=credential,
-            receipt=receipt,
-            payment_task_id=payment_task_id,
-            destination="merchant_stripe_balance",
-            payment_ref=charged.payment_intent_id or charged.charge_id,
-            now=now,
-        )
+        try:
+            return await self._park_and_backfill(
+                challenge=challenge,
+                credential=credential,
+                receipt=receipt,
+                payment_task_id=payment_task_id,
+                destination="merchant_stripe_balance",
+                payment_ref=charged.payment_intent_id or charged.charge_id,
+                now=now,
+            )
+        except LedgerChannelEventConflict as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, idempotency_key
+            )
+            raise MachinePaymentRejected(str(exc)) from exc
 
     async def _settle_stablecoin(
         self,
@@ -347,10 +372,14 @@ class MachinePaymentsProtocol:
         except OrderBindingRejected as exc:
             raise MachinePaymentRejected(str(exc)) from exc
         amount, asset = task.amount, task.currency
-        try:
-            await occupy_payment_charge(self._payment_tasks.redis, payment_task_id, idempotency_key)
-        except PaymentChargeOccupied as exc:
-            raise MachinePaymentRejected(str(exc)) from exc
+        replay = await self._begin_charge(
+            payment_task_id=payment_task_id,
+            idempotency_key=idempotency_key,
+            challenge=challenge,
+            credential=credential,
+        )
+        if replay is not None:
+            return replay
         node_receipt = await self._on_chain_authority.retrieve_receipt(tx_hash)
         if node_receipt is None:
             await release_payment_charge(
@@ -505,6 +534,121 @@ class MachinePaymentsProtocol:
             reason=reason,
         )
 
+    async def _note_rejected_identity(
+        self,
+        payment_task_id: str,
+        field: str,
+        value: str,
+    ) -> None:
+        task = await self._require_task(payment_task_id)
+        task.task_metadata = {**task.task_metadata, field: value}
+        await self._payment_tasks._save_task(task)
+
+    async def _begin_charge(
+        self,
+        *,
+        payment_task_id: str,
+        idempotency_key: str,
+        challenge: MachinePaymentChallenge,
+        credential: MachinePaymentCredential,
+    ) -> MachinePaymentSettlement | None:
+        """Bind identity, then occupy. Write pending only after the hold.
+
+        A same-key caller that did not create the hold reads the first
+        result and does not charge. A status that is no longer chargeable
+        drops this hold before any channel call.
+        """
+        try:
+            await bind_charge_identity(
+                self._payment_tasks.redis,
+                payment_task_id,
+                idempotency_key,
+                challenge.challenge_id,
+            )
+            acquired = await occupy_payment_charge(
+                self._payment_tasks.redis,
+                payment_task_id,
+                idempotency_key,
+            )
+        except PaymentIdentityConflict as exc:
+            raise MachinePaymentRejected(str(exc)) from exc
+        except PaymentChargeOccupied as exc:
+            raise MachinePaymentRejected(str(exc)) from exc
+        if not acquired:
+            return await self._inflight_settlement(
+                challenge=challenge,
+                credential=credential,
+                payment_task_id=payment_task_id,
+                idempotency_key=idempotency_key,
+            )
+        try:
+            fresh = await self._require_task(payment_task_id)
+            try:
+                await refuse_if_already_paid(
+                    self._ledger, fresh, idempotency_key=idempotency_key
+                )
+            except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
+                raise MachinePaymentRejected(str(exc)) from exc
+            await self._attach_event(
+                fresh,
+                status=PaymentTaskStatus.PAYMENT_PENDING,
+                challenge=challenge,
+                credential=credential,
+                verdict="parsed",
+            )
+        except MachinePaymentRejected:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, idempotency_key
+            )
+            raise
+        return None
+
+    async def _inflight_settlement(
+        self,
+        *,
+        challenge: MachinePaymentChallenge,
+        credential: MachinePaymentCredential,
+        payment_task_id: str,
+        idempotency_key: str,
+    ) -> MachinePaymentSettlement:
+        stored = await self._ledger.get_entry(idempotency_key)
+        task = await self._require_task(payment_task_id)
+        destination = (
+            "merchant_stripe_balance" if challenge.method == "stripe" else "chain"
+        )
+        channel = (
+            LedgerChannel.STRIPE
+            if challenge.method == "stripe"
+            else LedgerChannel.ON_CHAIN
+        )
+        if stored is not None and stored.status in (
+            LedgerEntryStatus.SUCCEEDED,
+            LedgerEntryStatus.FAILED,
+        ):
+            if stored.payment_task_id and stored.payment_task_id != payment_task_id:
+                raise MachinePaymentRejected("idempotency_key_conflict")
+            succeeded = stored.status is LedgerEntryStatus.SUCCEEDED
+            return MachinePaymentSettlement(
+                verdict="accepted" if succeeded else "failed",
+                challenge=challenge,
+                credential=credential,
+                payment_task=task,
+                ledger_entry=stored,
+                channel=stored.channel,
+                settlement_destination=destination,
+                reason="authority_accepted" if succeeded else "authority_failed",
+            )
+        return MachinePaymentSettlement(
+            verdict="pending",
+            challenge=challenge,
+            credential=credential,
+            payment_task=task,
+            ledger_entry=None,
+            channel=channel,
+            settlement_destination=destination,
+            reason="payment_charge_in_progress",
+        )
+
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)
         if task is None:
@@ -544,7 +688,7 @@ class MachinePaymentsProtocol:
         stored = await self._payment_tasks.get_task(updated.task_id)
         if stored is None:
             raise MachinePaymentRejected("payment_task_not_found")
-        stored.task_metadata = {**stored.task_metadata, **metadata}
+        stored.task_metadata = merge_task_metadata(stored.task_metadata, metadata)
         if payment_ref and challenge.method == "stripe":
             stored.payment_id = payment_ref
         # PaymentTaskManager.update_task_status reloads the row, so the
@@ -568,6 +712,8 @@ def _force_payload_claim(receipt: ChannelReceipt, *, claimed: bool) -> ChannelRe
         task_id=receipt.task_id,
         channel_target_ref=receipt.channel_target_ref,
         amount_unit=receipt.amount_unit,
+        account_identifier=receipt.account_identifier,
+        channel_event_id=receipt.channel_event_id,
     )
 
 
