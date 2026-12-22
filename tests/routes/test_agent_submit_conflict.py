@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from acn.api import app
 from acn.core.entities.task import Task, TaskStatus
-from acn.routes import tasks
+from acn.routes import dependencies, tasks
 from acn.routes.dependencies import verify_agent_api_key
 from acn.services.task_service import EscrowSubmitFailed, TaskStatusConflict
 
@@ -35,26 +35,31 @@ def _task() -> Task:
         assignee_id="agent-1",
         assignee_name="Solver",
         assignee_type="agent",
+        metadata={"assignment_id": "asg-1"},
     )
 
 
-def _post(service: AsyncMock):
+def _post(monkeypatch, service: AsyncMock):
     app.dependency_overrides[verify_agent_api_key] = lambda: {
         "agent_id": "agent-1",
         "name": "Solver",
     }
     app.dependency_overrides[tasks.get_task_service] = lambda: service
+    monkeypatch.setattr(dependencies.limiter, "enabled", False)
     service.get_task.return_value = _task()
     with TestClient(app, raise_server_exceptions=False) as client:
         return client.post(_PATH, json={"submission": "draft"})
 
 
-def test_agent_submit_status_conflict_is_409() -> None:
+def test_agent_submit_status_conflict_is_409(monkeypatch) -> None:
     conflict = TaskStatusConflict("task-001", "in_progress", "submitted")
     service = AsyncMock()
     service.submit_task.side_effect = conflict
 
-    response = _post(service)
+    try:
+        response = _post(monkeypatch, service)
+    finally:
+        app.dependency_overrides.clear()
 
     assert response.status_code == 409, response.text
     body = response.json()
@@ -64,12 +69,15 @@ def test_agent_submit_status_conflict_is_409() -> None:
     service.submit_task.assert_awaited_once()
 
 
-def test_agent_submit_escrow_failure_is_409() -> None:
+def test_agent_submit_escrow_failure_is_409(monkeypatch) -> None:
     failure = EscrowSubmitFailed("task-001", "invalid_transition")
     service = AsyncMock()
     service.submit_task.side_effect = failure
 
-    response = _post(service)
+    try:
+        response = _post(monkeypatch, service)
+    finally:
+        app.dependency_overrides.clear()
 
     assert response.status_code == 409, response.text
     body = response.json()
