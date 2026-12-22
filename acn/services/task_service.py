@@ -3048,12 +3048,14 @@ class TaskService:
         if self._saga_enabled:
             assert self.settlement_outbox is not None  # noqa: S101
             assert self.unit_of_work is not None  # noqa: S101
+            settlement_outbox = self.settlement_outbox
+            assert settlement_outbox is not None  # noqa: S101
             event = self._build_participation_settlement_event(
                 task, participation, approver_id, notes, trigger
             )
 
             async def _enqueue(active_session: Any) -> None:
-                await self.settlement_outbox.enqueue(
+                await settlement_outbox.enqueue(
                     event, session=active_session
                 )
                 if (
