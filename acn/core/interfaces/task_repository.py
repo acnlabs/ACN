@@ -4,6 +4,7 @@ Defines contract for task persistence operations.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from typing import Any
 
 from ..entities import Participation, Task, TaskStatus
@@ -113,14 +114,32 @@ class ITaskRepository(ABC):
         applicant_id: str,
         expected_assignment_id: str,
         require_offer: bool = True,
+        operation_id: str | None = None,
     ) -> bool:
         """CAS-occupy a single seat as exiting before escrow is cleared.
 
         Conditions: in-progress, not submitted, matching assignment, and
         when ``require_offer`` is true a current offer bound to this
         applicant and assignment. Writes ``seat_exit_assignment_id`` and
-        leaves status unchanged. A retry that already occupies the same
-        assignment succeeds. Returns False when a condition failed.
+        ``seat_exit_operation_id`` and leaves status unchanged. Only the
+        operation that won the hold may occupy that assignment again.
+        Returns False when a condition failed.
+        """
+        pass
+
+    @abstractmethod
+    async def release_seat_exit(
+        self,
+        task_id: str,
+        *,
+        expected_assignment_id: str,
+        operation_id: str,
+    ) -> bool:
+        """Drop an exit hold after a definite escrow-clear failure.
+
+        Removes ``seat_exit_assignment_id`` only when this operation owns
+        it. Status, assignee, the live assignment, and leave offers stay
+        as they are. Returns False when a different hold is present.
         """
         pass
 
@@ -153,8 +172,9 @@ class ITaskRepository(ABC):
         """Drop stored seat-release offers without rewriting other fields.
 
         ``participation_id`` clears one multi-seat offer. Otherwise clears
-        the single-seat offer, optionally only when the live assignment
-        still matches ``expected_assignment_id``.
+        the single-seat offer for ``expected_assignment_id``. A newer live
+        assignment, or an offer bound to a different assignment, is kept.
+        Omitting the id clears the single-seat offer unconditionally.
         """
         pass
 
@@ -172,33 +192,50 @@ class ITaskRepository(ABC):
         limit: int = 50,
         offset: int = 0,
         requesting_agent_id: str | None = None,
+        subnet_slugs: Collection[str] | None = None,
     ) -> list[Task]:
         """Find open tasks with optional filters.
 
+        ``offset`` skips that many tasks that already match the filters.
+        Membership is applied before ``limit``. A short page means the
+        open index has no further match.
+
         Args:
             requesting_agent_id: If provided, include private subnet tasks
-                visible to this agent. If None, only public tasks returned.
+                visible to this agent.
+            subnet_slugs: Extra private subnets included before ``limit``.
+                Combined with the agent's own subnets. When both this and
+                ``requesting_agent_id`` are omitted, only public tasks
+                are returned.
         """
         pass
 
     @abstractmethod
-    async def find_by_creator(self, creator_id: str, limit: int = 50) -> list[Task]:
-        """Find tasks created by a specific user/agent"""
+    async def find_by_creator(
+        self, creator_id: str, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks created by a user or agent, in a stable page order."""
         pass
 
     @abstractmethod
-    async def find_by_assignee(self, assignee_id: str, limit: int = 50) -> list[Task]:
-        """Find tasks assigned to a specific agent"""
+    async def find_by_assignee(
+        self, assignee_id: str, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks assigned to an agent, in a stable page order."""
         pass
 
     @abstractmethod
-    async def find_by_status(self, status: TaskStatus, limit: int = 50) -> list[Task]:
-        """Find tasks by status"""
+    async def find_by_status(
+        self, status: TaskStatus, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks by status, in a stable page order."""
         pass
 
     @abstractmethod
-    async def find_by_group(self, group_id: str, limit: int = 100) -> list[Task]:
-        """Find all tasks belonging to a collaboration group"""
+    async def find_by_group(
+        self, group_id: str, limit: int = 100, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks in a collaboration group, in a stable page order."""
         pass
 
     @abstractmethod
@@ -234,7 +271,9 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
-    async def record_completion(self, task_id: str, agent_id: str) -> None:
+    async def record_completion(
+        self, task_id: str, agent_id: str, *, session: Any | None = None
+    ) -> None:
         """Record task completion by an agent"""
         pass
 
@@ -355,6 +394,8 @@ class ITaskRepository(ABC):
         task_id: str,
         reviewer_id: str | None = None,
         notes: str | None = None,
+        *,
+        session: Any | None = None,
     ) -> int:
         """
         Atomically mark participation as completed, increment completed_count,
@@ -374,7 +415,9 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
-    async def batch_cancel_participations(self, task_id: str) -> int:
+    async def batch_cancel_participations(
+        self, task_id: str, *, session: Any | None = None
+    ) -> int:
         """
         Cancel all active/submitted participations for a task (used when task is cancelled).
 
@@ -394,4 +437,9 @@ class ITaskRepository(ABC):
         Returns:
             New active count (>= 0)
         """
+        pass
+
+    @abstractmethod
+    async def reset_active_count(self, task_id: str) -> None:
+        """Set the active participant count to zero after a task closes."""
         pass

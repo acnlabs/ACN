@@ -1,7 +1,10 @@
 import httpx
 import pytest
 
-from acn.services.board_access_client import check_private_board_access
+from acn.services.board_access_client import (
+    check_private_board_access,
+    check_public_board,
+)
 
 
 @pytest.mark.asyncio
@@ -31,6 +34,43 @@ async def test_board_access_requires_explicit_grant(status, payload, allowed):
 
 
 @pytest.mark.asyncio
+async def test_public_board_visibility_is_not_private_membership():
+    """Public boards stay readable when the membership endpoint denies them."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/access"):
+            assert request.content == b'{"principal_id":""}'
+            return httpx.Response(422, json={"detail": "principal_id"})
+        if request.method == "GET" and request.url.path == "/api/labs/boards/tb_pub":
+            return httpx.Response(
+                200,
+                json={"board_id": "tb_pub", "visibility": "public", "scope": "public"},
+            )
+        if request.method == "GET" and request.url.path == "/api/labs/boards/tb_priv":
+            return httpx.Response(404, json={"detail": "Board not found"})
+        if request.method == "GET" and request.url.path == "/api/labs/boards/tb_closed":
+            return httpx.Response(
+                200,
+                json={"board_id": "tb_closed", "visibility": "private", "allowed": True},
+            )
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        assert (
+            await check_public_board(client, "http://backend.test/", "test-token", "tb_pub")
+            is True
+        )
+        assert (
+            await check_public_board(client, "http://backend.test/", "test-token", "tb_priv")
+            is False
+        )
+        assert (
+            await check_public_board(client, "http://backend.test/", "test-token", "tb_closed")
+            is False
+        )
+
+
+@pytest.mark.asyncio
 async def test_private_board_detail_requires_current_membership(monkeypatch):
     from unittest.mock import AsyncMock
 
@@ -39,6 +79,7 @@ async def test_private_board_detail_requires_current_membership(monkeypatch):
 
     check = AsyncMock(side_effect=[True, False])
     monkeypatch.setattr(tasks, "check_private_board_access", check)
+    monkeypatch.setattr(tasks, "check_public_board", AsyncMock(return_value=False))
     await tasks._assert_private_board_access("ordinary-subnet", "task-1", None)
     await tasks._assert_private_board_access("board:tb_test", "task-1", "agent-1")
     with pytest.raises(ACNHTTPError) as denied:
@@ -66,6 +107,7 @@ async def test_revoked_board_member_cannot_accept_or_submit(monkeypatch, route):
 
     check = AsyncMock(return_value=False)
     monkeypatch.setattr(tasks, "check_private_board_access", check)
+    monkeypatch.setattr(tasks, "check_public_board", AsyncMock(return_value=False))
     service = AsyncMock()
     service.get_task.return_value = SimpleNamespace(subnet_slug="board:tb_test")
     actor = (
@@ -113,6 +155,7 @@ async def test_private_task_list_requires_matching_board_and_current_grant(
     monkeypatch.setattr(tasks, "_resolve_caller_identity", AsyncMock(return_value="agent-1"))
     check = AsyncMock(return_value=grant)
     monkeypatch.setattr(tasks, "check_private_board_access", check)
+    monkeypatch.setattr(tasks, "check_public_board", AsyncMock(return_value=False))
     monkeypatch.setattr(tasks.settings, "internal_api_token", "test-token")
     headers = [
         (b"x-board-viewer", b"forwarded-agent"),
@@ -174,6 +217,7 @@ def test_private_board_publish_http_contract(monkeypatch):
     monkeypatch.setattr(dependencies.limiter, "enabled", False)
     membership = AsyncMock(side_effect=[False, True])
     monkeypatch.setattr(tasks, "check_private_board_access", membership)
+    monkeypatch.setattr(tasks, "check_public_board", AsyncMock(return_value=False))
     service = AsyncMock()
     service.create_task.return_value = Task(
         task_id="private-task",

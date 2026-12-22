@@ -111,6 +111,41 @@ class SqliteSocialAgentStore:
             chat_ids=_load(row[1]),
         )
 
+    def merge_join_membership(self, membership: Membership) -> Membership:
+        """Join under one immediate transaction so concurrent chats are kept."""
+        key = membership.key
+        with self._immediate():
+            row = self._conn.execute(
+                """
+                SELECT status, chat_ids FROM memberships
+                WHERE agent_id = ? AND subject_kind = ? AND subject_id = ?
+                """,
+                (key.agent_id, key.subject.kind.value, key.subject.id),
+            ).fetchone()
+            chat_ids = membership.chat_ids
+            if row is not None and row[0] == membership.status.value:
+                chat_ids = _load(row[1]) | membership.chat_ids
+            merged = Membership(
+                key=key, status=membership.status, chat_ids=chat_ids
+            )
+            self._conn.execute(
+                """
+                INSERT INTO memberships (agent_id, subject_kind, subject_id, status, chat_ids)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (agent_id, subject_kind, subject_id) DO UPDATE SET
+                    status = excluded.status,
+                    chat_ids = excluded.chat_ids
+                """,
+                (
+                    key.agent_id,
+                    key.subject.kind.value,
+                    key.subject.id,
+                    merged.status.value,
+                    _dump(merged.chat_ids),
+                ),
+            )
+            return merged
+
     def put_membership(self, membership: Membership) -> None:
         key = membership.key
         with self._immediate():

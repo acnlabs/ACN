@@ -186,3 +186,21 @@ class ILedgerRepository(ABC):
         Return True when this call wrote the closed body. Return False
         when another writer already closed or the row moved.
         """
+
+    @abstractmethod
+    async def book_capped_receipt(
+        self,
+        proposal: LedgerEntry,
+        *,
+        order_amount: str,
+        channel_succeeded: bool,
+        now: datetime,
+        session: AsyncSession | None = None,
+    ) -> LedgerEntry:
+        """Book one pay or refund without exceeding the order amount.
+
+        The read of existing rows and the insert or update commit
+        together. A receipt that does not fit is stored suspended with
+        its payload, not marked succeeded. Replays of a terminal row
+        return that row.
+        """

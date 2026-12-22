@@ -29,8 +29,30 @@ class PaymentChargeOccupied(ValueError):
     """Another charge attempt already holds this payment task."""
 
 
+class PaymentNotChargeable(ValueError):
+    """This payment task cannot start or resume a charge."""
+
+
+class PaymentIdentityConflict(ValueError):
+    """The same attempt key was reused with a different order identity."""
+
+
+_CHARGEABLE_STATUSES = frozenset(
+    {
+        PaymentTaskStatus.CREATED,
+        PaymentTaskStatus.PAYMENT_REQUESTED,
+        PaymentTaskStatus.PAYMENT_PENDING,
+        PaymentTaskStatus.PAYMENT_FAILED,
+    }
+)
+
+
 def _occupy_key(payment_task_id: str) -> str:
     return f"acn:payment:charge:{payment_task_id}"
+
+
+def _identity_key(payment_task_id: str, attempt_key: str) -> str:
+    return f"acn:payment:charge-id:{payment_task_id}:{attempt_key}"
 
 
 async def succeeded_debit_for_task(
@@ -53,7 +75,19 @@ async def refuse_if_already_paid(
     *,
     idempotency_key: str,
 ) -> None:
-    """Refuse a new charge when this task already succeeded."""
+    """Refuse a new charge when this task cannot start one.
+
+    Only created, requested, pending, and failed payments may start.
+    A same-key replay of an already succeeded debit is left for the
+    caller to resolve from the ledger. Cancelled and refunded payments
+    cannot be restarted.
+    """
+    if task.status is PaymentTaskStatus.CANCELLED:
+        raise PaymentNotChargeable("payment_cancelled")
+    if task.status is PaymentTaskStatus.REFUNDED:
+        raise PaymentNotChargeable("payment_refunded")
+    if task.status not in _CHARGEABLE_STATUSES and task.status not in _PAID_STATUSES:
+        raise PaymentNotChargeable("payment_not_chargeable")
     paid = await succeeded_debit_for_task(ledger, task.task_id)
     if paid is not None and paid.idempotency_key != idempotency_key:
         raise PaymentAlreadyCharged("payment_already_succeeded")
@@ -67,8 +101,13 @@ async def occupy_payment_charge(
     redis: object,
     payment_task_id: str,
     attempt_key: str,
-) -> None:
-    """Hold the payment task for this attempt, or refuse a competing one."""
+) -> bool:
+    """Hold the payment task for this attempt.
+
+    Return True when this call created the hold. The same attempt key
+    does not start a second hold; the caller must read the first result
+    instead of charging again. A different key is refused.
+    """
     key = _occupy_key(payment_task_id)
     created = await redis.set(  # type: ignore[attr-defined]
         key,
@@ -77,13 +116,40 @@ async def occupy_payment_charge(
         ex=_OCCUPY_TTL_SECONDS,
     )
     if created:
-        return
+        return True
     current = await redis.get(key)  # type: ignore[attr-defined]
     if isinstance(current, bytes):
         current = current.decode()
     if current == attempt_key:
-        return
+        return False
     raise PaymentChargeOccupied("payment_charge_in_progress")
+
+
+async def bind_charge_identity(
+    redis: object,
+    payment_task_id: str,
+    attempt_key: str,
+    identity: str,
+) -> None:
+    """Bind the first checkout or challenge identity to this attempt key."""
+    token = identity.strip()
+    if not token:
+        raise PaymentIdentityConflict("payment_identity_conflict")
+    key = _identity_key(payment_task_id, attempt_key)
+    created = await redis.set(  # type: ignore[attr-defined]
+        key,
+        token,
+        nx=True,
+        ex=_OCCUPY_TTL_SECONDS,
+    )
+    if created:
+        return
+    current = await redis.get(key)  # type: ignore[attr-defined]
+    if isinstance(current, bytes):
+        current = current.decode()
+    if current == token:
+        return
+    raise PaymentIdentityConflict("payment_identity_conflict")
 
 
 async def release_payment_charge(

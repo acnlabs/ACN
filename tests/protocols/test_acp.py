@@ -315,6 +315,55 @@ async def test_euro_receipt_cannot_confirm_a_dollar_order() -> None:
 
 
 @pytest.mark.asyncio
+async def test_same_stripe_receipt_cannot_confirm_two_orders() -> None:
+    manager = await _manager()
+    first = await _seed_task(manager)
+    second = await _seed_task(manager)
+    stripe = FakeStripeAuthority()
+    _seed_stripe(stripe)
+    protocol, _ledger, repo = _protocol(stripe=stripe, manager=manager)
+    accepted = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=first.task_id,
+        idempotency_key="acp-shared-a",
+        human_confirmed=True,
+        payment_intent_id=_PI,
+        now=_NOW,
+    )
+    assert accepted.verdict == "accepted"
+    with pytest.raises(AcpRejected):
+        await protocol.settle(
+            checkout_payload=_checkout(status="completed", id="cs_acp_2"),
+            payment_task_id=second.task_id,
+            idempotency_key="acp-shared-b",
+            human_confirmed=True,
+            payment_intent_id=_PI,
+            now=_NOW,
+        )
+    stored_second = await repo.get_by_idempotency_key("acp-shared-b")
+    assert stored_second is None or stored_second.status is not LedgerEntryStatus.SUCCEEDED
+    first_row = await repo.get_by_idempotency_key("acp-shared-a")
+    assert first_row is not None
+    assert first_row.status is LedgerEntryStatus.SUCCEEDED
+    assert first_row.channel_event_id == f"stripe:{_PI}"
+    second_task = await manager.get_task(second.task_id)
+    assert second_task is not None
+    assert second_task.status is not PaymentTaskStatus.PAYMENT_CONFIRMED
+    replay = await protocol.settle(
+        checkout_payload=_checkout(status="completed"),
+        payment_task_id=first.task_id,
+        idempotency_key="acp-shared-a",
+        human_confirmed=True,
+        payment_intent_id=_PI,
+        now=_NOW,
+    )
+    assert replay.verdict == "accepted"
+    assert replay.ledger_entry is not None
+    assert replay.ledger_entry.idempotency_key == "acp-shared-a"
+    assert repo.stored_count() == 1
+
+
+@pytest.mark.asyncio
 async def test_completed_checkout_cannot_charge_again() -> None:
     manager = await _manager()
     task = await _seed_task(manager)

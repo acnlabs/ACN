@@ -1205,6 +1205,7 @@ async def lifespan(app: FastAPI):
                 dlq_alert_webhook=settings.settlement_dlq_alert_webhook,
                 ledger_repository=_ledger_repository,
                 ledger_service=getattr(app.state, "ledger_service", None),
+                task_repository=task_repository,
             )
             await settlement_worker_instance.start()
 

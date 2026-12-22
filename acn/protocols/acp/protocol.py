@@ -22,6 +22,7 @@ import structlog
 from acn.core.entities.ledger_entry import (
     ChannelReceipt,
     LedgerChannel,
+    LedgerChannelEventConflict,
     LedgerDirection,
     LedgerEntry,
     LedgerEntryStatus,
@@ -31,6 +32,9 @@ from acn.services.ledger_service import LedgerService
 from acn.services.payment_charge_guard import (
     PaymentAlreadyCharged,
     PaymentChargeOccupied,
+    PaymentIdentityConflict,
+    PaymentNotChargeable,
+    bind_charge_identity,
     occupy_payment_charge,
     refuse_if_already_paid,
     release_payment_charge,
@@ -39,6 +43,7 @@ from acn.services.payment_order_binding import (
     OrderBindingRejected,
     bind_authority_receipt,
     bind_to_payment_task,
+    merge_task_metadata,
 )
 from acn.services.stripe_receipt import (
     StripeReceipt,
@@ -140,8 +145,18 @@ class AcpProtocol:
             await refuse_if_already_paid(
                 self._ledger, task, idempotency_key=key
             )
-        except PaymentAlreadyCharged as exc:
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
             raise AcpRejected(str(exc)) from exc
+        stored_session = str(
+            (task.task_metadata or {}).get("checkout_session_id") or ""
+        ).strip()
+        if stored_session and stored_session != checkout.checkout_session_id:
+            await self._note_rejected_identity(
+                payment_task_id,
+                "rejected_checkout_session_id",
+                checkout.checkout_session_id,
+            )
+            raise AcpRejected("payment_identity_conflict")
         try:
             bind_to_payment_task(
                 task,
@@ -192,13 +207,6 @@ class AcpProtocol:
         ):
             raise AcpRejected("stripe_authority_unavailable")
 
-        await self._attach_event(
-            task,
-            status=PaymentTaskStatus.PAYMENT_PENDING,
-            checkout=checkout,
-            verdict="parsed",
-        )
-
         if gate == "retrieve_only":
             if not payment_ref:
                 return await self._gate_outcome(
@@ -217,13 +225,51 @@ class AcpProtocol:
             raise AcpRejected("stripe_authority_required")
 
         try:
-            await occupy_payment_charge(
+            await bind_charge_identity(
+                self._payment_tasks.redis,
+                payment_task_id,
+                key,
+                checkout.checkout_session_id,
+            )
+            acquired = await occupy_payment_charge(
                 self._payment_tasks.redis, payment_task_id, key
             )
-        except PaymentChargeOccupied as exc:
+        except (PaymentChargeOccupied, PaymentIdentityConflict) as exc:
             raise AcpRejected(str(exc)) from exc
+        if not acquired:
+            existing = await self._ledger_terminal(
+                key, checkout=checkout, payment_task_id=payment_task_id
+            )
+            if existing is not None:
+                return existing
+            current = await self._require_task(payment_task_id)
+            return AcpSettlement(
+                verdict="pending",
+                checkout=checkout,
+                payment_task=current,
+                ledger_entry=None,
+                channel=LedgerChannel.STRIPE,
+                settlement_destination=SETTLEMENT_DESTINATION,
+                reason="payment_charge_in_progress",
+            )
+        fresh = await self._require_task(payment_task_id)
+        try:
+            await refuse_if_already_paid(
+                self._ledger, fresh, idempotency_key=key
+            )
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+            raise AcpRejected(str(exc)) from exc
+        await self._attach_event(
+            fresh,
+            status=PaymentTaskStatus.PAYMENT_PENDING,
+            checkout=checkout,
+            verdict="parsed",
+        )
 
-        charge_key = checkout.checkout_session_id
+        charge_key = key
         try:
             charged = await self._stripe_credential(
                 checkout=checkout,
@@ -245,6 +291,11 @@ class AcpProtocol:
                 self._payment_tasks.redis, payment_task_id, key
             )
             raise AcpRejected(str(exc) or "stripe_charge_rejected") from exc
+        except AcpRejected:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+            raise
 
         try:
             bind_authority_receipt(
@@ -255,6 +306,9 @@ class AcpProtocol:
                 order_id=checkout.order_id or checkout.checkout_session_id,
             )
         except OrderBindingRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             failed = await self._attach_event(
                 task,
                 status=PaymentTaskStatus.PAYMENT_FAILED,
@@ -288,15 +342,28 @@ class AcpProtocol:
             channel_target_ref=receipt.channel_target_ref,
             amount_unit=task.currency.strip().lower(),
             task_id=receipt.task_id,
+            account_identifier=receipt.account_identifier,
+            channel_event_id=receipt.channel_event_id,
         )
         receipt = _force_payload_claim(receipt, claimed=True)
-        return await self._park_and_backfill(
-            checkout=checkout,
-            receipt=receipt,
-            payment_task_id=payment_task_id,
-            payment_ref=charged.payment_intent_id or charged.charge_id,
-            now=moment,
-        )
+        try:
+            settled = await self._park_and_backfill(
+                checkout=checkout,
+                receipt=receipt,
+                payment_task_id=payment_task_id,
+                payment_ref=charged.payment_intent_id or charged.charge_id,
+                now=moment,
+            )
+        except LedgerChannelEventConflict as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+            raise AcpRejected(str(exc)) from exc
+        if settled.verdict == "failed":
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+        return settled
 
     async def _stripe_credential(
         self,
@@ -483,7 +550,14 @@ class AcpProtocol:
         if stored.status is LedgerEntryStatus.SUCCEEDED:
             if stored.payment_task_id and stored.payment_task_id != payment_task_id:
                 raise AcpRejected("idempotency_key_conflict")
+            if stored.direction is LedgerDirection.CREDIT:
+                raise AcpRejected("refund_entry_is_not_payment")
             task = await self._require_task(payment_task_id)
+            stored_session = str(
+                (task.task_metadata or {}).get("checkout_session_id") or ""
+            ).strip()
+            if stored_session and stored_session != checkout.checkout_session_id:
+                raise AcpRejected("payment_identity_conflict")
             return AcpSettlement(
                 verdict="accepted",
                 checkout=checkout,
@@ -507,6 +581,16 @@ class AcpProtocol:
                 reason="authority_failed",
             )
         return None
+
+    async def _note_rejected_identity(
+        self,
+        payment_task_id: str,
+        field: str,
+        value: str,
+    ) -> None:
+        task = await self._require_task(payment_task_id)
+        task.task_metadata = {**task.task_metadata, field: value}
+        await self._payment_tasks._save_task(task)
 
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)
@@ -539,7 +623,7 @@ class AcpProtocol:
         stored = await self._payment_tasks.get_task(updated.task_id)
         if stored is None:
             raise AcpRejected("payment_task_not_found")
-        stored.task_metadata = {**stored.task_metadata, **metadata}
+        stored.task_metadata = merge_task_metadata(stored.task_metadata, metadata)
         if payment_ref:
             stored.payment_id = payment_ref
         await self._payment_tasks._save_task(stored)
@@ -561,4 +645,6 @@ def _force_payload_claim(receipt: ChannelReceipt, *, claimed: bool) -> ChannelRe
         task_id=receipt.task_id,
         channel_target_ref=receipt.channel_target_ref,
         amount_unit=receipt.amount_unit,
+        account_identifier=receipt.account_identifier,
+        channel_event_id=receipt.channel_event_id,
     )

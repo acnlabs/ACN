@@ -292,7 +292,9 @@ class TestReviewParticipation:
             participation_id="part-001",
         )
 
-        mock_task_pool.batch_cancel_participations.assert_awaited_once_with("task-001")
+        mock_task_pool.batch_cancel_participations.assert_awaited_once_with(
+            "task-001", session=None
+        )
         # Task should be saved as COMPLETED
         mock_repo.save.assert_awaited()
         saved_task = mock_repo.save.call_args[0][0]

@@ -204,6 +204,7 @@ async def test_partial_release_marks_the_same_outbox_key() -> None:
             "task_id": "task-multi",
             "creator_id": "user-creator",
             "assignee_id": "agent-worker",
+            "participation_id": "part-1",
             "reward": "50",
             "reward_currency": "credits",
             "is_multi": True,
@@ -217,7 +218,9 @@ async def test_partial_release_marks_the_same_outbox_key() -> None:
     escrow.get_by_task.return_value = EscrowDetailResult(
         success=True, escrow_id="esc-m", status="in_progress"
     )
-    escrow.release_partial.return_value = ReleaseResult(success=True, agent_amount=40.0)
+    escrow.release_partial.return_value = ReleaseResult(
+        success=True, agent_amount=40.0, proof="rcpt-partial-1"
+    )
     worker = SettlementWorker(
         outbox=AsyncMock(spec=ISettlementOutboxRepository),
         escrow_provider=escrow,

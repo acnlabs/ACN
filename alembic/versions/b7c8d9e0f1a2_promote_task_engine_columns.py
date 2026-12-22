@@ -103,8 +103,23 @@ def upgrade() -> None:
             ELSE NULL
           END,
           group_id = NULLIF(metadata->>'group_id', ''),
-          max_resubmit_attempts = NULLIF(metadata->>'max_resubmit_attempts', '')::integer,
-          resubmit_count = COALESCE(NULLIF(metadata->>'resubmit_count', '')::integer, 0),
+          max_resubmit_attempts = CASE
+            WHEN btrim(metadata->>'max_resubmit_attempts') ~ '^[+-]?[0-9]+$'
+             AND btrim(metadata->>'max_resubmit_attempts')::numeric
+                 BETWEEN -2147483648 AND 2147483647
+            THEN btrim(metadata->>'max_resubmit_attempts')::integer
+            ELSE NULL
+          END,
+          resubmit_count = COALESCE(
+            CASE
+              WHEN btrim(metadata->>'resubmit_count') ~ '^[+-]?[0-9]+$'
+               AND btrim(metadata->>'resubmit_count')::numeric
+                   BETWEEN -2147483648 AND 2147483647
+              THEN btrim(metadata->>'resubmit_count')::integer
+              ELSE NULL
+            END,
+            0
+          ),
           completed_at = NULLIF(metadata->>'completed_at', '')::timestamptz,
           dispatch_address = COALESCE(
             NULLIF(metadata #>> '{extra_metadata,harness_url}', ''),

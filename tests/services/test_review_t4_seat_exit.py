@@ -151,3 +151,62 @@ async def test_confirm_aborts_reopen_when_escrow_clear_fails() -> None:
     assert stored.status == TaskStatus.IN_PROGRESS
     assert stored.assignee_id == "agent-old"
     assert stored.live_assignment_id() == "asg-old"
+    assert stored.seat_exit_assignment_id() is None
+    submitted = await service.submit_task("task-single", "agent-old", "still working")
+    assert submitted.status == TaskStatus.SUBMITTED
+
+
+@pytest.mark.asyncio
+async def test_same_assignment_cannot_reenter_occupy() -> None:
+    repo, service = await _wired()
+    await repo.save(_single())
+    first = await repo.occupy_seat_exit(
+        "task-single",
+        applicant_id="agent-old",
+        expected_assignment_id="asg-old",
+        require_offer=False,
+    )
+    second = await repo.occupy_seat_exit(
+        "task-single",
+        applicant_id="agent-old",
+        expected_assignment_id="asg-old",
+        require_offer=False,
+    )
+    assert first is True
+    assert second is False
+
+
+@pytest.mark.asyncio
+async def test_reopen_does_not_clear_a_later_assignment_offer() -> None:
+    repo, service = await _wired()
+    await repo.save(_single())
+    await service.offer_seat_release("task-single", "agent-old")
+    service.escrow = _escrow()
+    await service.confirm_seat_release("task-single", "creator-1")
+
+    nxt = await repo.find_by_id("task-single")
+    assert nxt is not None
+    nxt.status = TaskStatus.IN_PROGRESS
+    nxt.assignee_id = "agent-new"
+    nxt.assignee_name = "New"
+    nxt.assignee_type = "agent"
+    nxt.assigned_at = datetime(2026, 12, 2, tzinfo=UTC)
+    nxt.metadata = {
+        "assignment_id": "asg-new",
+        "seat_release_offer": {
+            "applicant_id": "agent-new",
+            "task_id": "task-single",
+            "assignment_id": "asg-new",
+        },
+    }
+    await repo.save(nxt)
+
+    await repo.clear_seat_release_offers(
+        "task-single",
+        expected_assignment_id="asg-old",
+    )
+    stored = await repo.find_by_id("task-single")
+    assert stored is not None
+    offer = (stored.metadata or {}).get("seat_release_offer")
+    assert isinstance(offer, dict)
+    assert offer["assignment_id"] == "asg-new"

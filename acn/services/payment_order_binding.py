@@ -7,7 +7,9 @@ its own amount are not the authority for those fields.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from acn.core.entities.ledger_entry import normalize_amount
 from acn.protocols.ap2.core import PaymentTask
@@ -179,3 +181,23 @@ def bind_refund_to_original_payment(
         raise OrderBindingRejected("refund_amount_invalid")
     if offered > remaining:
         raise OrderBindingRejected("refund_exceeds_remaining")
+
+
+_BOUND_IDENTITY_FIELDS = ("checkout_session_id", "checkout_id", "challenge_id")
+
+
+def merge_task_metadata(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge event metadata without replacing a bound order identity."""
+    merged: dict[str, Any] = {**existing, **incoming}
+    for field in _BOUND_IDENTITY_FIELDS:
+        current = existing.get(field)
+        offered = incoming.get(field)
+        current_text = str(current).strip() if current else ""
+        offered_text = str(offered).strip() if offered else ""
+        if current_text and offered_text and current_text != offered_text:
+            merged[field] = current
+            merged[f"rejected_{field}"] = offered
+    return merged

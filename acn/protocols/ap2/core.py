@@ -134,6 +134,61 @@ class PaymentTaskStatus(StrEnum):
     REFUNDED = "refunded"  # Payment refunded
 
 
+def _status_transition_allowed(
+    current: PaymentTaskStatus,
+    requested: PaymentTaskStatus,
+) -> bool:
+    """Return whether a freshly loaded row may move to ``requested``.
+
+    Confirmed and later payment states cannot be written back to pending
+    or failed. Cancelled, refunded, failed, and disputed rows stay put.
+    """
+    if requested is current:
+        return True
+    if current in {
+        PaymentTaskStatus.CANCELLED,
+        PaymentTaskStatus.REFUNDED,
+        PaymentTaskStatus.FAILED,
+        PaymentTaskStatus.DISPUTED,
+    }:
+        return False
+    blocked = {
+        PaymentTaskStatus.PAYMENT_CONFIRMED: {
+            PaymentTaskStatus.CREATED,
+            PaymentTaskStatus.PAYMENT_REQUESTED,
+            PaymentTaskStatus.PAYMENT_PENDING,
+            PaymentTaskStatus.PAYMENT_FAILED,
+            PaymentTaskStatus.FAILED,
+            PaymentTaskStatus.IN_PROGRESS,
+        },
+        PaymentTaskStatus.PAYMENT_RELEASED: {
+            PaymentTaskStatus.CREATED,
+            PaymentTaskStatus.PAYMENT_REQUESTED,
+            PaymentTaskStatus.PAYMENT_PENDING,
+            PaymentTaskStatus.PAYMENT_CONFIRMED,
+            PaymentTaskStatus.PAYMENT_FAILED,
+            PaymentTaskStatus.FAILED,
+            PaymentTaskStatus.IN_PROGRESS,
+            PaymentTaskStatus.TASK_IN_PROGRESS,
+        },
+        PaymentTaskStatus.TASK_COMPLETED: {
+            PaymentTaskStatus.CREATED,
+            PaymentTaskStatus.PAYMENT_REQUESTED,
+            PaymentTaskStatus.PAYMENT_PENDING,
+            PaymentTaskStatus.PAYMENT_CONFIRMED,
+            PaymentTaskStatus.PAYMENT_FAILED,
+            PaymentTaskStatus.FAILED,
+        },
+        PaymentTaskStatus.TASK_IN_PROGRESS: {
+            PaymentTaskStatus.CREATED,
+            PaymentTaskStatus.PAYMENT_REQUESTED,
+            PaymentTaskStatus.PAYMENT_PENDING,
+            PaymentTaskStatus.PAYMENT_FAILED,
+        },
+    }
+    return requested not in blocked.get(current, set())
+
+
 # Statuses considered terminal for retention purposes. Once a task
 # enters one of these, it will never advance further, so its Redis
 # row is safe to expire on a long TTL rather than live forever.
@@ -783,6 +838,14 @@ class PaymentTaskManager:
             raise ValueError(f"Task not found: {task_id}")
 
         old_status = task.status
+        loaded_version = int((task.task_metadata or {}).get("status_version") or 0)
+        if not _status_transition_allowed(old_status, status):
+            return task
+        if status is not old_status:
+            task.task_metadata = {
+                **(task.task_metadata or {}),
+                "status_version": loaded_version + 1,
+            }
         task.status = status
 
         # Update timestamps. Confirmation time is written once.

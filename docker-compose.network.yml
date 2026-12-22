@@ -34,6 +34,9 @@ services:
       REDIS_PORT: "6379"
       REDIS_DB: "0"
       DATABASE_URL: ""
+      SOCIAL_STORE_PATH: /app/data/social.sqlite
+    volumes:
+      - ./data:/app/data
     depends_on:
       redis:
         condition: service_healthy

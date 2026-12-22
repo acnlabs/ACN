@@ -229,6 +229,28 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         except httpx.RequestError as e:
             return EscrowDetailResult(success=False, error=str(e))
 
+    async def resubmit_v2(self, escrow_id: str) -> EscrowDetailResult:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+                response = await client.post(
+                    f"{self.backend_url}/api/labs/escrow/v2/{escrow_id}/resubmit",
+                    headers=self._get_headers(),
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    return EscrowDetailResult(
+                        success=True,
+                        escrow_id=data.get("escrow_id"),
+                        status=data.get("status"),
+                        auto_release_at=data.get("auto_release_at"),
+                    )
+                return EscrowDetailResult(
+                    success=False,
+                    error=self._extract_error(response),
+                )
+        except httpx.RequestError as e:
+            return EscrowDetailResult(success=False, error=str(e))
+
     async def get_by_task(self, task_id: str) -> EscrowDetailResult:
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
@@ -268,6 +290,7 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         recipient_type: str = "agent",
         amount: float = 0,
         notes: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ReleaseResult:
         """
         Release a partial amount with atomic 3-way split enforced by Backend.
@@ -279,10 +302,13 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
             return ReleaseResult(success=True)
 
         try:
+            headers = self._get_headers()
+            if idempotency_key:
+                headers["Idempotency-Key"] = idempotency_key
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
                 response = await client.post(
                     f"{self.backend_url}/api/labs/escrow/v2/{escrow_id}/release_partial",
-                    headers=self._get_headers(),
+                    headers=headers,
                     json={
                         "recipient_id": recipient_id,
                         "recipient_type": recipient_type,
@@ -291,14 +317,16 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
                     },
                 )
 
-                if response.status_code == 200:
-                    data = response.json()
+                if response.status_code == 200 or (
+                    response.status_code == 409 and idempotency_key
+                ):
+                    data = response.json() if response.content else {}
                     result = ReleaseResult(
                         success=True,
                         agent_amount=data.get("agent_amount", 0.0),
                         acn_amount=data.get("acn_amount", 0.0),
                         provider_amount=data.get("escrow_revenue_amount", 0.0),
-                        proof=data.get("receipt_id"),
+                        proof=data.get("receipt_id") or idempotency_key,
                     )
                     logger.info(
                         "escrow_release_partial",
@@ -329,6 +357,7 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         self,
         escrow_id: str,
         reason: str | None = None,
+        idempotency_key: str | None = None,
     ) -> EscrowDetailResult:
         """Refund a v2 escrow → backend ``POST /v2/{escrow_id}/refund``.
 
@@ -340,9 +369,12 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         """
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+                headers = self._get_headers()
+                if idempotency_key:
+                    headers["Idempotency-Key"] = idempotency_key
                 response = await client.post(
                     f"{self.backend_url}/api/labs/escrow/v2/{escrow_id}/refund",
-                    headers=self._get_headers(),
+                    headers=headers,
                     json={"reason": reason},
                 )
 
@@ -447,6 +479,7 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         task_id: str,
         amount: float,
         description: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ReleaseResult:
         """
         Release full reward with atomic 3-way split enforced by Backend.
@@ -459,9 +492,12 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+                headers = self._get_headers()
+                if idempotency_key:
+                    headers["Idempotency-Key"] = idempotency_key
                 response = await client.post(
                     f"{self.backend_url}/api/labs/escrow/release",
-                    headers=self._get_headers(),
+                    headers=headers,
                     json={
                         "creator_user_id": creator_user_id,
                         "agent_owner_user_id": agent_owner_user_id,
@@ -510,15 +546,19 @@ class AgentPlanetEscrowProvider(IEscrowProvider):
         task_id: str,
         amount: float,
         description: str | None = None,
+        idempotency_key: str | None = None,
     ) -> EscrowResult:
         if amount <= 0:
             return EscrowResult(success=True, message="No budget to refund")
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+                headers = self._get_headers()
+                if idempotency_key:
+                    headers["Idempotency-Key"] = idempotency_key
                 response = await client.post(
                     f"{self.backend_url}/api/labs/escrow/refund",
-                    headers=self._get_headers(),
+                    headers=headers,
                     json={
                         "user_id": user_id,
                         "task_id": task_id,

@@ -81,6 +81,9 @@ class TenantDirectory:
             added = current.chat_ids | added
 
         row = Membership(key=key, status=MembershipStatus.ACTIVE, chat_ids=added)
+        merge = getattr(self._store, "merge_join_membership", None)
+        if callable(merge):
+            return merge(row)
         self._store.put_membership(row)
         return row
 

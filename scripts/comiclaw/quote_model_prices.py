@@ -82,6 +82,11 @@ def _norm_id(mid: str) -> str:
     return mid if "/" in mid else f"{PROVIDER}/{mid}"
 
 
+def _quote_key(mid: str) -> str:
+    """Full model id. Path tails are not cache or lookup keys."""
+    return _norm_id(mid).lower()
+
+
 def _row_prices_cny(row: dict[str, Any]) -> tuple[float, float] | None:
     """Extract a CNY pair from a catalog / book row."""
     # Prefer explicit CNY keys.
@@ -156,11 +161,10 @@ def load_local_book() -> dict[str, tuple[float, float]]:
     for row in raw:
         if not isinstance(row, dict):
             continue
-        mid = _norm_id(str(row.get("model_id") or ""))
+        mid = _quote_key(str(row.get("model_id") or ""))
         pair = _row_prices_cny(row)
         if mid and pair is not None:
-            out[mid.lower()] = pair
-            out[_bare(mid).lower()] = pair
+            out[mid] = pair
     return out
 
 
@@ -213,10 +217,29 @@ def index_catalog(rows: list[dict[str, Any]]) -> dict[str, tuple[float, float]]:
         pair = _row_prices_cny(row)
         if not pair:
             continue
-        full = _norm_id(rid)
-        idx[full.lower()] = pair
-        idx[_bare(rid).lower()] = pair
+        idx[_quote_key(rid)] = pair
     return idx
+
+
+def lookup_price(
+    book: dict[str, tuple[float, float]], mid: str
+) -> tuple[float, float] | None:
+    """Exact nested id first. A colliding short name is not a fallback."""
+    key = mid.strip().lower()
+    if not key:
+        return None
+    if key in book:
+        return book[key]
+    bare = _bare(mid).lower()
+    if bare != key and bare in book:
+        owners = [
+            name
+            for name in book
+            if name == bare or name.endswith("/" + bare) or _bare(name).lower() == bare
+        ]
+        if len(set(owners)) == 1:
+            return book[bare]
+    return None
 
 
 def _page_slug(mid: str) -> str:
@@ -292,16 +315,10 @@ def main() -> int:
     catalog_idx = index_catalog(fetch_catalog())
     prices = []
     for mid in model_ids:
-        key = mid.lower()
-        bare = _bare(mid).lower()
-        tail = bare.rsplit("/", 1)[-1]
-        from_local = local.get(key) or local.get(bare) or local.get(tail)
-        pair_cny = (
-            from_local
-            or catalog_idx.get(key)
-            or catalog_idx.get(bare)
-            or catalog_idx.get(tail)
-        )
+        # Match the full id in the local book, then the catalog. A shared
+        # path tail must not hide the other source's exact quote.
+        key = _quote_key(mid)
+        pair_cny = local.get(key) or catalog_idx.get(key)
         looked_up = False
         if pair_cny is None:
             pair_cny = fetch_tokenplan_page(mid)
