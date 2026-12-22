@@ -19,7 +19,7 @@
 | **handoff** | 成员交班通知 | [契约](./org-work-handoff-contract-v0.md) · 同目录 `send_handoff` / `handle_handoff` · [`smoke_org_work_handoff.sh`](../../scripts/smoke_org_work_handoff.sh) | `peer-handoff` |
 | **knowledge-git** | 组织知识库侧车（agent 贡献） | [KB 设计](./org-knowledge-base-v0.md) · [`examples/org-knowledge/`](../../examples/org-knowledge/) · [`smoke_org_knowledge.sh`](../../scripts/smoke_org_knowledge.sh) | 任意预设上叠加；`plugins.knowledge=git` 只开契约，引擎在侧车 |
 
-旁路（需要时再挂，不占对内主轴）：[task-bridge](./org-task-bridge-v0.md) · [org-wallet](./org-wallet-v0.md)。  
+旁路（需要时再挂，不占对内主轴）：[task-bridge](./org-task-bridge-v0.md) · Org wallet (`GET /api/v1/orgs/{org_id}/wallet`)。
 实验（examples）：[待办执行器](./org-loop-spawn-sidecar-poc-v0.md)。  
 观测（不是 Pattern）：[wave 指标](./org-swarm-metrics-v0.md)。
 

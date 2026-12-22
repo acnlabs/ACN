@@ -153,7 +153,7 @@ Smoke: [`scripts/smoke_org_publish_task.sh`](../../scripts/smoke_org_publish_tas
 
 ---
 
-## Org-paid publish (org-wallet-v0)
+## Org-paid publish
 
 ```bash
 acn org publish-task --org org_… -t "…" -d "…" --tags review \
@@ -169,7 +169,7 @@ acn org publish-task --org org_… -t "…" -d "…" --tags review \
   (fund via Backend `/api/org-wallets/*`; plugin does not topup);
   inbound poll when no public webhook URL
 
-See [org-wallet-v0.md](./org-wallet-v0.md). Soft-validate checklist:
+See `GET /api/v1/orgs/{org_id}/wallet`. Soft-validate checklist:
 [quickstart-org-paperclip.md § Org-paid](./quickstart-org-paperclip.md#org-paid-soft-validate).
 
 ---

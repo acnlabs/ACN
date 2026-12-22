@@ -279,9 +279,7 @@ class TestAgentService:
 
         assert agent.agent_id == "acn_test"
         # Agent.status field has been removed; liveness is read from the
-        # Redis alive-key via ``service.is_alive(agent_id)``. See
-        # ``docs/agent-registry-removal.md`` for the alive-as-SSOT
-        # contract.
+        # Redis alive-key via ``service.is_alive(agent_id)``.
 
     async def test_register_agent_natural_key_idempotent(self, service, repository):
         """Re-registering with same (owner, endpoint) returns the existing agent."""
@@ -305,8 +303,7 @@ class TestAgentService:
 
 > ℹ️ The legacy `acn.registry.AgentRegistry` class was removed in 2026-05.
 > All new tests should be written against `acn.services.AgentService` with
-> a mocked `IAgentRepository`. See `docs/agent-registry-removal.md` for the
-> migration record and the `find_agent` / `get_agent` contract.
+> a mocked `IAgentRepository`.
 
 ---
 

@@ -17,7 +17,6 @@
 |---|---|
 | **[quickstart-org-paperclip.md](./quickstart-org-paperclip.md)** | **对内闭环：Org work ↔ Paperclip（hosted / 本地 e2e）** |
 | **[org-task-bridge-v0.md](./org-task-bridge-v0.md)** | **对外发布 + 导入：Org ↔ Task Pool（≠ P2b）** |
-| **[org-wallet-v0.md](./org-wallet-v0.md)** | **Org 钱包（decisions accepted）：`WalletType.ORG` + Org-paid publish** |
 
 ## 主文档
 
@@ -44,8 +43,7 @@
 | [`examples/org-orchestrator/`](../../examples/org-orchestrator/) | 编排器侧车 + `handle_wake.py` + smoke |
 | [clawteam-org-loop-adapter-v0.md](./clawteam-org-loop-adapter-v0.md) | ClawTeam ↔ Org Loop 适配器选型（编排器的可选实现；≠ 待办执行器） |
 | [org-task-bridge-v0.md](./org-task-bridge-v0.md) | Org → Task Pool 发布约定（约定桥，不是 Work Port） |
-| [../sparse-collab-contract-v0.md](../sparse-collab-contract-v0.md) | **全网稀疏协作契约（Accepted 2026-07-30；Candidate→Active→Settle；与 wave 正交）** |
-| [../auto-collab-pull-mvp-v0.md](../auto-collab-pull-mvp-v0.md) | **自动拉人最小版（MVP-1 示例已落地；MVP-2 技能检索未做）** |
+| [`examples/auto-collab-pull/`](../../examples/auto-collab-pull/) | Task Pool 自动拉人示例 |
 
 理论草稿（隐喻 / 协议史）：
 
@@ -72,9 +70,9 @@ L1 harness（含会话级 fan-out）: 成员自带，不进 Org Harness Kernel
 ## 下一步
 
 - **已完成：** Phase 1 Kernel；Phase 2a（Work Port + `builtin_work`）；P2c（Paperclip Org work）；Org wallet **S0–S6**；Paperclip **`@acnlabs/paperclip-plugin-acn@0.3.5`**（Org-paid · 余额显示 · poll 入站 · 充值指引）。  
-- **试用入口：** [quickstart-org-paperclip.md](./quickstart-org-paperclip.md)（本地可不填公网 URL；含 Org-paid 软验与 topup curl）。  
+- **试用入口：** [quickstart-org-paperclip.md](./quickstart-org-paperclip.md)（本地可不填公网 URL；含 Org-paid 软验）。  
 - **对外发布 / 导入（v0）：** [org-task-bridge-v0.md](./org-task-bridge-v0.md)（`publish-task` / `import-task`；**不是** P2b）。  
-- **经济主体：** [org-wallet-v0.md](./org-wallet-v0.md) — **v0 收线**（S6b 插件内 topup **deferred**；外置 Backend 充值即可）。  
+- **经济主体：** Org 钱包通过 `GET /api/v1/orgs/{org_id}/wallet` 读取；充值走 Backend 的人类 JWT topup。
 - **插件冷启动：** [plugin-catalog-v0.md](./plugin-catalog-v0.md)（官方短名单；Knowledge / Memory 等 adapter-planned）。  
 - **Org 知识库：** [org-knowledge-base-v0.md](./org-knowledge-base-v0.md)（**agent 主贡献**；`plugins.knowledge` K3 + 读 K1/K2 + **写 K4**）· [侧车](../../examples/org-knowledge/) · [`smoke_org_knowledge.sh`](../../scripts/smoke_org_knowledge.sh)。  
 - **按需（有真实卡住再开）：** P2b；自动 receive；按 `org_id` 列表 Tasks；Memory/Capability 薄适配；知识库 K5（`llm_wiki`）。  

@@ -514,7 +514,7 @@ Coordinated major with ACN server **1.0.0**.
 - **In-process dedupe** (default on; `--no-dedupe`, `--dedupe-ttl`) by
   `task_id ?? message_id`. Restart clears the window. Wake failure
   releases the slot so at-least-once retries can wake again.
-- Design: [`docs/features/acn-local-receiver-mvp.md`](../../docs/features/acn-local-receiver-mvp.md).
+- Design: local listen runtime for Mode B receivers.
 
 ### Changed
 

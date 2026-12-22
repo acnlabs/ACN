@@ -2,10 +2,8 @@
 
 名单已知（`invited_agent_ids`）→ 算 `effective_cap` → 对未上岗候选人发 **摘要级** 叫醒信封 `acn.task.collab_pull` → 幂等、满员停拉。
 
-| 文档 | 链接 |
-|---|---|
-| 自动拉人 MVP | [auto-collab-pull-mvp-v0.md](../../docs/auto-collab-pull-mvp-v0.md) |
-| 稀疏协作契约（Accepted） | [sparse-collab-contract-v0.md](../../docs/sparse-collab-contract-v0.md) |
+This directory is the public MVP-1 example: known invite list, compute
+`effective_cap`, wake idle candidates, stop when the task is full.
 
 **不是** Org 编排器（那是 Org work）；**不是** Kernel Builtin。
 
@@ -79,10 +77,9 @@ python3 run_matcher.py --task-id task_… --mode semantic --no-pull
 任务 complete/reject 后 Kernel best-effort 刷新；也可手动：
 
 ```bash
-# 自己 / 运维回填
+# Refresh your own performance metadata
 python3 run_perf_enrich.py --self
-ACN_INTERNAL_API_TOKEN=… python3 run_perf_enrich.py --agent-id UUID
-# 等价：POST /api/v1/agents/{id}/performance/refresh
+# Equivalent: POST /api/v1/agents/{id}/performance/refresh
 ```
 
 `GET /agents` 已透传 `metadata.performance`，matcher hybrid 直接读列表行。  

@@ -455,7 +455,7 @@ jobs:
           echo "   Consumer-compat checks were skipped. To enable full coverage:"
           echo "   1. Create a GitHub PAT with contents:read on acnlabs private repos."
           echo "   2. Add it as a repo secret named CONSUMER_REPOS_PAT."
-          echo "   See docs/adr/0005-sdk-governance.md for details."
+          echo "   See AGENTS.md Public SDK Discipline for details."
 
   # ===========================================
   # Integration — real-PG tests (opt-in)
