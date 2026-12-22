@@ -138,3 +138,43 @@ async def test_list_page_scans_past_hidden_rows_and_advances_by_scan():
     )
     assert [task.task_id for task in second] == ["pub-b"]
     assert cursor2 == 5
+
+
+@pytest.mark.asyncio
+async def test_paging_has_no_duplicates_or_early_end():
+    hidden = [
+        _task(f"priv-{index}", subnet_slug="board:priv", board_id="priv")
+        for index in range(4)
+    ]
+    visible = [_task(f"pub-{index}") for index in range(5)]
+    rows = hidden[:2] + visible[:2] + hidden[2:] + visible[2:]
+    pool = AsyncMock()
+
+    async def _open(*, mode, tags, limit, offset, requesting_agent_id):
+        return rows[offset : offset + limit]
+
+    pool.get_open_tasks.side_effect = _open
+    repo = AsyncMock()
+    repo.find_by_id.return_value = None
+    service = _service(repo, pool)
+    seen: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        page, has_more, next_offset = await service.list_visible_page(
+            limit=2,
+            offset=offset,
+            requesting_agent_id="stranger",
+        )
+        ids = [task.task_id for task in page]
+        assert ids
+        assert not set(ids) & set(seen)
+        seen.extend(ids)
+        pages += 1
+        if not has_more:
+            break
+        assert next_offset > offset
+        offset = next_offset
+        assert pages < 10
+    assert seen == [f"pub-{index}" for index in range(5)]
+    assert pages >= 3

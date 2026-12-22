@@ -336,6 +336,7 @@ def test_private_board_non_member_is_hidden(monkeypatch):
     wired = _wire(monkeypatch, clear_ok=True, task=task)
     check = AsyncMock(return_value=False)
     monkeypatch.setattr(tasks, "check_private_board_access", check)
+    monkeypatch.setattr(tasks, "check_public_board", AsyncMock(return_value=False))
 
     with TestClient(app) as http:
         hidden = http.post(
