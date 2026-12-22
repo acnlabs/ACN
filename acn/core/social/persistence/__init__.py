@@ -33,8 +33,18 @@ def default_store() -> InMemorySocialAgentStore:
 
 def network_store_path() -> Path:
     """Return the shared SQLite path used by join and social_entry."""
-    raw = os.environ.get("SOCIAL_STORE_PATH", _DEFAULT_STORE_PATH).strip()
-    return Path(raw or _DEFAULT_STORE_PATH)
+    env = os.environ.get("SOCIAL_STORE_PATH")
+    if env is not None and env.strip():
+        return Path(env.strip())
+    try:
+        from acn.config import get_settings
+
+        configured = get_settings().social_store_path.strip()
+        if configured:
+            return Path(configured)
+    except Exception:
+        pass
+    return Path(_DEFAULT_STORE_PATH)
 
 
 def network_store() -> SqliteSocialAgentStore:

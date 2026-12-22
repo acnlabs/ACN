@@ -35,6 +35,7 @@ RUN pip install --no-cache-dir ${PIP_INDEX_URL:+-i $PIP_INDEX_URL} .
 
 # Run as non-root user for security
 RUN useradd --no-create-home --shell /bin/false appuser \
+    && mkdir -p /app/data \
     && chown -R appuser:appuser /app
 USER appuser
 
