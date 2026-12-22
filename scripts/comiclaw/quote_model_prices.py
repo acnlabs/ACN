@@ -82,6 +82,11 @@ def _norm_id(mid: str) -> str:
     return mid if "/" in mid else f"{PROVIDER}/{mid}"
 
 
+def _quote_key(mid: str) -> str:
+    """Full model id. Path tails are not cache or lookup keys."""
+    return _norm_id(mid).lower()
+
+
 def _row_prices_cny(row: dict[str, Any]) -> tuple[float, float] | None:
     """Extract a CNY pair from a catalog / book row."""
     # Prefer explicit CNY keys.
@@ -156,11 +161,10 @@ def load_local_book() -> dict[str, tuple[float, float]]:
     for row in raw:
         if not isinstance(row, dict):
             continue
-        mid = _norm_id(str(row.get("model_id") or ""))
+        mid = _quote_key(str(row.get("model_id") or ""))
         pair = _row_prices_cny(row)
         if mid and pair is not None:
-            out[mid.lower()] = pair
-            out[_bare(mid).lower()] = pair
+            out[mid] = pair
     return out
 
 
@@ -213,9 +217,7 @@ def index_catalog(rows: list[dict[str, Any]]) -> dict[str, tuple[float, float]]:
         pair = _row_prices_cny(row)
         if not pair:
             continue
-        full = _norm_id(rid)
-        idx[full.lower()] = pair
-        idx[_bare(rid).lower()] = pair
+        idx[_quote_key(rid)] = pair
     return idx
 
 
@@ -313,7 +315,10 @@ def main() -> int:
     catalog_idx = index_catalog(fetch_catalog())
     prices = []
     for mid in model_ids:
-        pair_cny = lookup_price(local, mid) or lookup_price(catalog_idx, mid)
+        # Match the full id in the local book, then the catalog. A shared
+        # path tail must not hide the other source's exact quote.
+        key = _quote_key(mid)
+        pair_cny = local.get(key) or catalog_idx.get(key)
         looked_up = False
         if pair_cny is None:
             pair_cny = fetch_tokenplan_page(mid)

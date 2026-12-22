@@ -144,3 +144,15 @@ class NonDurableLedgerRepository(ILedgerRepository):
     ) -> bool:
         del entry, session
         self._refuse()
+
+    async def book_capped_receipt(
+        self,
+        proposal: LedgerEntry,
+        *,
+        order_amount: str,
+        channel_succeeded: bool,
+        now: datetime,
+        session: AsyncSession | None = None,
+    ) -> LedgerEntry:
+        del proposal, order_amount, channel_succeeded, now, session
+        self._refuse()

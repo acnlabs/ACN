@@ -32,7 +32,7 @@
 - 付款幂等：`seat_pay_key` = `seat-pay-{task_id}-{participation_id}`（`labs_tasks.py`）。`participation_already_paid` 认一组旧前缀。`review_task` 捕到 `DuplicateReleaseError` 后不再付款。webhook `_release_approved_pool_seat` 同样直接返回。单席 `release_single_seat_approved_on_acn` 在 `released` / `refunded` 时直接返回。
 - 第二笔批准的报错在状态机，不在付款。单席并发：`complete_task` 的 CAS 输家返回当前任务，不报错，也不再付款。单席顺序重试：任务已不是 `submitted` 时 `Task.complete()` 抛 `ValueError`，ACN `review_task` 返回 400。多席 `atomic_complete_participation` 在状态不是 `submitted` 时抛 `NOT_SUBMITTED`（Postgres）或 `Participation is not in submitted status`（Redis），路由同样 400。Labs `review_task` 用 `raise_for_status` 把这个 400 交给调用方。直连 ACN 的客户端仍会看到 400；本计划只改 Labs 这一跳。
 - 竞价席位不存在。`require_join_approval` 是入席申请：`approve_applicant` 会直接把申请人写成 assignee，并取消其他 `applied`。那不是「提名，再由发布者最终选择」。
-- 整单取消的退款在 `refund_cancelled_on_acn`，由 ACN `task.cancelled` 进 `acn_webhooks._handle_task_cancelled`。已提交的单席不在这里退，等到原来的自动释放。这条路径保持不动。
+- 整单取消的退款在 `refund_cancelled_on_acn`，由 ACN `task.cancelled` 进 `acn_webhooks._handle_task_cancelled`。已提交的单席不在这里退，等到原来的自动释放。已接单且开工后发布者不可取消；仍允许取消时（无人开工）才退剩余赏金。这条路径按路径 10 的新规则改，不保持旧的「进行中一律退款」。
 - 私密板：ACN `_assert_private_board_access` 在 `subnet_slug` 以 `board:` 开头且调用者不是成员时抛 404 `TASK_NOT_FOUND`。成员查询打到 backend `POST /admin/labs/boards/{board_id}/access`。Labs 读任务时 `_assert_task_visible` / `_can_view_task_board` 对私密板也是 404。非板子的私有子网今天仍可能 403（「Private task access required」）；新路由不新增这种 403。
 - `ITaskProvider`（`acn/core/interfaces/task_provider.py`）的方法是 create / get / list / join / submit / review / cancel。`cancel_task` 不退款。树里没有 `IBoardProvider`。
 
@@ -250,7 +250,7 @@ ACN 直连 `accept` 仍可能先写下 ACN assignee，再在 `accept_v2` 失败�
 - `refund_unfinished_pool_seats` 里到期有人占着的席：可以取消该 participation，让席位空出来（这是扫描放席，不是获准离开）。取消之后**不** `refund_partial`。该席账为 `vacated`，份额留在池里。deadline 之后没人占的份额也不再 `refund_partial`。那些份额留到任务关闭。
 - `refund_expired_unclaimed_escrows`：不再 `refund`，也不再取消 ACN 任务。没有离开的人，谈不上付给放弃者。钱留在仍为 `locked` 的那一行。空任务过期算不算「任务关闭」：未定。在有单独的关闭动作之前，这个函数不移动 `refunded_amount`。
 - `main.py` 循环继续调用这三个函数。改注释：它们不再「关闭并退款」。
-- `refund_cancelled_on_acn` 与 `_handle_task_cancelled` 保持整单取消的退款。关闭时把对应席标成 `closed`。发布者取消整单仍然可以退未提交的钱。那不是沉默，也不是换人。
+- `refund_cancelled_on_acn` 与 `_handle_task_cancelled` 保持整单取消的退款。关闭时把对应席标成 `closed`。只在仍允许取消时退款。已接单且开工后发布者不可取消，也不退未提交的钱。仍允许取消时（无人开工）取消即退剩余赏金。那不是沉默，也不是换人。
 
 已提交的席：三条扫描今天就会跳过或改记提交。保持不退、不放席。
 
@@ -261,7 +261,7 @@ ACN 直连 `accept` 仍可能先写下 ACN assignee，再在 `accept_v2` 失败�
 - 单席过了 `claim_due_at`、没有提交、没有离开标记：`refunded_amount` 不变，状态回到 `locked`，承接人为空，ACN 取消接口未被调用。
 - 多席到期未提交：该席 `vacated`，`refunded_amount` 不变，不出现 `pool-unsubmitted-` 退款。
 - 无人承接且任务在 ACN 上已过期：`refunded_amount` 不变，状态仍是 `locked`，不取消 ACN。
-- `refund_cancelled_on_acn` 对未提交单席仍然退款（回归，证明关闭时刻还在）。
+- `refund_cancelled_on_acn` 仅在无人开工、仍允许取消时，对未提交单席退剩余赏金；已接单且开工、还没提交的单席不得因发布者取消而退款。（回归，证明关闭时刻还在。）
 
 **依赖哪一步**
 

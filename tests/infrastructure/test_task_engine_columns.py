@@ -396,3 +396,78 @@ def test_migration_copies_engine_fields_and_keeps_business_keys() -> None:
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
+
+
+def test_migration_keeps_running_when_resubmit_values_are_out_of_range() -> None:
+    """Historical values outside int4 must not abort the column promotion."""
+    engine = _postgres_engine()
+    schema = "acn_mig_b7c8d9e0f1a2_range"
+    migration = _migration()
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            conn.execute(text(f'SET search_path TO "{schema}"'))
+            conn.execute(
+                text(
+                    "CREATE TABLE tasks ("
+                    "task_id text PRIMARY KEY, "
+                    "mode text NOT NULL, "
+                    "subnet_slug text, "
+                    "metadata jsonb)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO tasks (task_id, mode, metadata) "
+                    "VALUES (:task_id, 'open', CAST(:metadata AS jsonb))"
+                ),
+                [
+                    {
+                        "task_id": "too-big",
+                        "metadata": json.dumps(
+                            {
+                                "max_resubmit_attempts": 2147483648,
+                                "resubmit_count": 1,
+                            }
+                        ),
+                    },
+                    {
+                        "task_id": "huge-text",
+                        "metadata": json.dumps(
+                            {
+                                "max_resubmit_attempts": "9999999999999",
+                                "resubmit_count": "9999999999999",
+                            }
+                        ),
+                    },
+                    {
+                        "task_id": "in-range",
+                        "metadata": json.dumps(
+                            {"max_resubmit_attempts": 2, "resubmit_count": 3}
+                        ),
+                    },
+                ],
+            )
+            context = MigrationContext.configure(conn)
+            with Operations.context(context):
+                migration.upgrade()
+            rows = {
+                row.task_id: row
+                for row in conn.execute(
+                    text(
+                        "SELECT task_id, max_resubmit_attempts, resubmit_count "
+                        "FROM tasks"
+                    )
+                )
+            }
+        assert rows["too-big"].max_resubmit_attempts is None
+        assert rows["too-big"].resubmit_count == 1
+        assert rows["huge-text"].max_resubmit_attempts is None
+        assert rows["huge-text"].resubmit_count == 0
+        assert rows["in-range"].max_resubmit_attempts == 2
+        assert rows["in-range"].resubmit_count == 3
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()

@@ -31,20 +31,33 @@ def default_store() -> InMemorySocialAgentStore:
     return InMemorySocialAgentStore()
 
 
+def _absolute_store_path(raw: str) -> Path:
+    """Freeze a relative ledger path against the current working directory.
+
+    Settings and ``.env`` may name ``./data/social.sqlite``. Opening that
+    string later, after the process changes directory, creates or misses a
+    different file. An absolute path keeps join and social_entry on one file.
+    """
+    path = Path(raw.strip()).expanduser()
+    if path.is_absolute():
+        return path
+    return (Path.cwd() / path).resolve()
+
+
 def network_store_path() -> Path:
     """Return the shared SQLite path used by join and social_entry."""
     env = os.environ.get("SOCIAL_STORE_PATH")
     if env is not None and env.strip():
-        return Path(env.strip())
+        return _absolute_store_path(env)
     try:
         from acn.config import get_settings
 
         configured = get_settings().social_store_path.strip()
         if configured:
-            return Path(configured)
+            return _absolute_store_path(configured)
     except Exception:
         pass
-    return Path(_DEFAULT_STORE_PATH)
+    return _absolute_store_path(_DEFAULT_STORE_PATH)
 
 
 def network_store() -> SqliteSocialAgentStore:

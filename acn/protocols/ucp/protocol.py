@@ -57,6 +57,7 @@ from acn.services.payment_order_binding import (
     bind_authority_receipt,
     bind_refund_to_original_payment,
     bind_to_payment_task,
+    merge_task_metadata,
     remaining_refundable_amount,
 )
 from acn.services.payment_refund_guard import (
@@ -220,6 +221,24 @@ class UcpProtocol:
                 order_id=checkout.checkout_id,
             )
         except OrderBindingRejected as exc:
+            if str(exc) == "order_mismatch":
+                await self._note_rejected_identity(
+                    payment_task_id,
+                    "rejected_checkout_id",
+                    checkout.checkout_id,
+                )
+                fresh = await self._require_task(payment_task_id)
+                return UcpSettlement(
+                    verdict="failed",
+                    discovery=None,
+                    checkout=checkout,
+                    after_sales=None,
+                    payment_task=fresh,
+                    ledger_entry=None,
+                    channel=LedgerChannel.GOOGLE_PAY,
+                    settlement_destination=SETTLEMENT_DESTINATION,
+                    reason=str(exc),
+                )
             return await self._fail_without_success(
                 checkout=checkout,
                 payment_task_id=payment_task_id,
@@ -355,6 +374,7 @@ class UcpProtocol:
                 payment_ref=pay_id,
                 now=moment,
                 confirm_original=True,
+                order_amount=normalize_amount(task.amount),
             )
         except Exception:
             await release_payment_charge(
@@ -568,6 +588,7 @@ class UcpProtocol:
             confirm_original=False,
             preserve_status=original_status,
             original_payment=original_payment,
+            order_amount=normalize_amount(original_payment.amount),
         )
         await self._restore_original_status(
             payment_task_id,
@@ -703,6 +724,7 @@ class UcpProtocol:
         payment_ref: str | None,
         now: datetime,
         confirm_original: bool,
+        order_amount: str,
         preserve_status: PaymentTaskStatus | None = None,
         original_payment: LedgerEntry | None = None,
     ) -> UcpSettlement:
@@ -712,7 +734,11 @@ class UcpProtocol:
             else PaymentTaskStatus.PAYMENT_PENDING
         )
         try:
-            parked = await self._ledger.note_receipt_arrived(receipt, now=now)
+            filled = await self._ledger.book_within_order_cap(
+                receipt,
+                order_amount=order_amount,
+                now=now,
+            )
         except GooglePayRequiresConfirmation:
             current = await self._require_task(payment_task_id)
             task = await self._attach_event(
@@ -765,7 +791,25 @@ class UcpProtocol:
                 reason=str(exc),
             )
 
-        filled = await self._ledger.backfill_from_receipt(receipt, now=now)
+        if filled.status is LedgerEntryStatus.SUSPENDED:
+            current = await self._require_task(payment_task_id)
+            logger.info(
+                "ucp_order_cap_held",
+                payment_task_id=payment_task_id,
+                idempotency_key=filled.idempotency_key,
+                direction=filled.direction.value,
+            )
+            return UcpSettlement(
+                verdict="pending",
+                discovery=None,
+                checkout=checkout,
+                after_sales=after_sales,
+                payment_task=current,
+                ledger_entry=filled,
+                channel=receipt.channel,
+                settlement_destination=SETTLEMENT_DESTINATION,
+                reason="order_cap_manual_review",
+            )
         if filled.status is LedgerEntryStatus.SUCCEEDED:
             verdict: SettlementVerdict = "accepted"
             reason = "authority_accepted"
@@ -807,7 +851,6 @@ class UcpProtocol:
             payment_task_id=payment_task_id,
             verdict=verdict,
             ledger_status=filled.status.value,
-            parked_status=parked.status.value,
             destination=SETTLEMENT_DESTINATION,
         )
         return UcpSettlement(
@@ -831,6 +874,16 @@ class UcpProtocol:
         if current in _PAID_TASK_STATUSES:
             return current
         return desired
+
+    async def _note_rejected_identity(
+        self,
+        payment_task_id: str,
+        field: str,
+        value: str,
+    ) -> None:
+        task = await self._require_task(payment_task_id)
+        task.task_metadata = {**task.task_metadata, field: value}
+        await self._payment_tasks._save_task(task)
 
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)
@@ -978,7 +1031,7 @@ class UcpProtocol:
         stored = await self._payment_tasks.get_task(updated.task_id)
         if stored is None:
             raise UcpRejected("payment_task_not_found")
-        stored.task_metadata = {**stored.task_metadata, **metadata}
+        stored.task_metadata = merge_task_metadata(stored.task_metadata, metadata)
         if payment_ref and after_sales is None:
             stored.payment_id = payment_ref
         elif payment_ref and after_sales is not None:

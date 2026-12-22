@@ -178,3 +178,66 @@ async def test_paging_has_no_duplicates_or_early_end():
         assert pages < 10
     assert seen == [f"pub-{index}" for index in range(5)]
     assert pages >= 3
+
+
+
+@pytest.mark.asyncio
+async def test_creator_pages_reach_every_task_without_memory_cap():
+    """Author queries used to fetch at most limit*4 rows and stop."""
+    rows = [_task(f"t{index:03d}") for index in range(101)]
+    calls: list[tuple[int, int]] = []
+
+    async def _by_creator(creator_id, limit=50, offset=0):
+        assert creator_id == "author"
+        calls.append((limit, offset))
+        return rows[offset : offset + limit]
+
+    repo = AsyncMock()
+    repo.find_by_id.return_value = None
+    repo.find_by_creator.side_effect = _by_creator
+    service = _service(repo)
+    seen: list[str] = []
+    offset = 0
+    while True:
+        page, has_more, next_offset = await service.list_visible_page(
+            limit=20,
+            offset=offset,
+            creator_id="author",
+        )
+        ids = [task.task_id for task in page]
+        assert ids
+        assert not set(ids) & set(seen)
+        seen.extend(ids)
+        if not has_more:
+            break
+        assert next_offset > offset
+        offset = next_offset
+        assert offset < 500
+    assert seen == [task.task_id for task in rows]
+    assert calls
+    assert all(limit <= 20 for limit, _offset in calls)
+    assert calls[-1][1] >= 100
+
+
+@pytest.mark.asyncio
+async def test_match_passes_member_subnets_before_the_candidate_limit():
+    subnet_task = _task("in-subnet", subnet_slug="sec")
+    pool = AsyncMock()
+    pool.find_tasks_for_agent.return_value = [subnet_task]
+    repo = AsyncMock()
+    repo.find_by_id.return_value = None
+    service = _service(repo, pool)
+    agent_repo = AsyncMock()
+    agent_repo.find_by_id.return_value = type("Agent", (), {"subnet_ids": ["sec"]})()
+    service.agent_repository = agent_repo
+
+    found = await service.get_tasks_for_agent(
+        ["python"],
+        limit=1,
+        principal_id="agent-1",
+    )
+    assert [task.task_id for task in found] == ["in-subnet"]
+    kwargs = pool.find_tasks_for_agent.await_args.kwargs
+    assert kwargs.get("requesting_agent_id") == "agent-1"
+    assert tuple(kwargs.get("subnet_slugs") or ()) == ("sec",)
+    assert kwargs.get("limit") == 1 or pool.find_tasks_for_agent.await_args.args[-1:] == (1,)

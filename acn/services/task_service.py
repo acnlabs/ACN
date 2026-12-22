@@ -103,11 +103,16 @@ class TaskStatusConflict(Exception):
 
 
 class EscrowClearFailed(Exception):
-    """The escrow assignee was not cleared, so the ACN seat stays occupied."""
+    """The escrow assignee was not cleared, so the ACN seat stays occupied.
 
-    def __init__(self, task_id: str, reason: str) -> None:
+    ``definite`` is False when a follow-up read could not show whether the
+    clear landed. The exit hold stays until a later read can tell.
+    """
+
+    def __init__(self, task_id: str, reason: str, *, definite: bool = True) -> None:
         self.task_id = task_id
         self.reason = reason
+        self.definite = definite
         super().__init__(f"Escrow assignee for task {task_id} was not cleared: {reason}")
 
 
@@ -139,6 +144,37 @@ def _restore_single_seat(task: Task, snap: dict[str, Any]) -> None:
     task.assignee_type = snap["assignee_type"]
     task.assigned_at = snap["assigned_at"]
     task.metadata = snap["metadata"]
+
+
+# Escrow states that mean this delivery was accepted. ``released`` covers
+# auto-release-on-submit, which leaves IN_PROGRESS in the same request.
+_ESCROW_DELIVERY_LANDED = frozenset({"submitted", "released"})
+_ESCROW_DELIVERY_OPEN = frozenset({"locked", "in_progress"})
+
+
+def _escrow_status_name(info: object) -> str:
+    return str(getattr(info, "status", "") or "").strip().lower()
+
+
+def _escrow_delivery_landed(info: object) -> bool:
+    return _escrow_status_name(info) in _ESCROW_DELIVERY_LANDED
+
+
+def _escrow_delivery_open(info: object) -> bool:
+    return _escrow_status_name(info) in _ESCROW_DELIVERY_OPEN
+
+
+def _same_stored_delivery(
+    task: Task,
+    submission: str,
+    artifacts: list[dict] | None,
+) -> bool:
+    """True when this call repeats the delivery already stored on the task."""
+    if task.status != TaskStatus.SUBMITTED:
+        return False
+    if task.submission != submission:
+        return False
+    return list(task.submission_artifacts or []) == list(artifacts or [])
 
 
 def _task_board_id(task: Task) -> str | None:
@@ -628,53 +664,20 @@ class TaskService:
         try:
             await self.task_pool.add(task)
         except Exception:
-            stored = None
-            lookup_failed = False
-            try:
-                stored = await self.repository.find_by_id(task_id)
-            except Exception as lookup_exc:
-                lookup_failed = True
-                logger.error(
-                    "task_create_lookup_failed",
-                    task_id=task_id,
-                    error=str(lookup_exc),
-                )
-            if stored is not None:
-                logger.error(
-                    "task_create_write_landed_despite_error",
-                    task_id=task_id,
-                    escrow_id=locked_escrow_id,
-                )
-            elif lookup_failed:
-                logger.error(
-                    "task_create_result_unknown",
-                    task_id=task_id,
-                    escrow_id=locked_escrow_id,
-                )
-            elif locked_escrow_id and self.escrow is not None:
-                try:
-                    refunded = await self.escrow.refund_v2(
-                        locked_escrow_id,
-                        reason="task create failed after escrow lock",
-                        idempotency_key=seat_dedup_key(
-                            task_id, "task", "refund"
-                        ),
-                    )
-                    if not refunded.success:
-                        logger.error(
-                            "escrow_compensate_failed",
-                            task_id=task_id,
-                            escrow_id=locked_escrow_id,
-                            error=refunded.error,
-                        )
-                except Exception as refund_exc:
-                    logger.error(
-                        "escrow_compensate_error",
-                        task_id=task_id,
-                        escrow_id=locked_escrow_id,
-                        error=str(refund_exc),
-                    )
-            raise
+            # A lost response is not a failed write. Refund only when the
+            # row is confirmed absent; an unreadable row keeps the lock.
+            landed, persisted = await self._read_created_task(task_id)
+            if landed is not True:
+                if landed is False and locked_escrow_id and self.escrow is not None:
+                    await self._refund_create_escrow(task_id, locked_escrow_id)
+                raise
+            if persisted is not None:
+                task = persisted
+            logger.info(
+                "task_create_recovered_after_lost_response",
+                task_id=task_id,
+                escrow_id=locked_escrow_id,
+            )
         await self._notify_webhook(WebhookEventType.TASK_CREATED, task)
 
         if self.activity and _shows_in_activity(task):
@@ -697,6 +700,52 @@ class TaskService:
         )
 
         return task
+
+    async def _read_created_task(self, task_id: str) -> tuple[bool | None, Task | None]:
+        """Return whether the create row landed.
+
+        ``True`` plus the row means the write is visible. ``False`` means the
+        row is absent. ``None`` means the read failed, so the lock must stay.
+        """
+        try:
+            found = await self.repository.find_by_id(task_id)
+        except Exception as exc:
+            logger.error(
+                "task_create_write_outcome_unknown",
+                task_id=task_id,
+                error=str(exc),
+            )
+            return None, None
+        if isinstance(found, Task) and found.task_id == task_id:
+            return True, found
+        if isinstance(found, Task):
+            return None, None
+        return False, None
+
+    async def _refund_create_escrow(self, task_id: str, escrow_id: str) -> None:
+        """Return a lock only after the task row is confirmed absent."""
+        if self.escrow is None:
+            return
+        try:
+            refunded = await self.escrow.refund_v2(
+                escrow_id,
+                reason="task create failed after escrow lock",
+                idempotency_key=seat_dedup_key(task_id, "task", "refund"),
+            )
+            if not refunded.success:
+                logger.error(
+                    "escrow_compensate_failed",
+                    task_id=task_id,
+                    escrow_id=escrow_id,
+                    error=refunded.error,
+                )
+        except Exception as refund_exc:
+            logger.error(
+                "escrow_compensate_error",
+                task_id=task_id,
+                escrow_id=escrow_id,
+                error=str(refund_exc),
+            )
 
     async def _ensure_new_parent(self, child_id: str, parent_id: str) -> None:
         """Load the ancestor chain and reject a missing parent or a cycle."""
@@ -1322,6 +1371,22 @@ class TaskService:
         if att_blob:
             self._hang_attestation_metadata(task, att_blob, agent_id=agent_id)
 
+        if _same_stored_delivery(task, submission, artifacts):
+            # Same delivery version is already stored. Reconcile escrow
+            # instead of writing a second submission or rolling this one back.
+            if self.escrow and task.reward_currency.lower() in PLATFORM_CURRENCIES:
+                await self._sync_submission_escrow(
+                    task,
+                    rollback=False,
+                    prior_status=task.status,
+                    prior_submission=task.submission,
+                    prior_artifacts=list(task.submission_artifacts or []),
+                    prior_submitted_at=task.submitted_at,
+                    prior_resubmit_count=task.resubmit_count,
+                    assignment_id=task.live_assignment_id(),
+                )
+            return await self._finish_submitted_task(task, agent_id)
+
         # Snapshot the pre-transition status for the CAS below.
         # Two concurrent submits can both pass the assignee check, both call
         # task.submit() / task.resubmit(), and both reach the escrow call,
@@ -1379,94 +1444,21 @@ class TaskService:
                 latest.status.value,
             )
 
-        # Sync escrow status. A failed sync must not leave ACN submitted
-        # while escrow is still in_progress or locked.
+        # Sync escrow. Roll the delivery back only when a follow-up read
+        # shows the escrow is still open. A lost response is not a failure.
         if self.escrow and task.reward_currency.lower() in PLATFORM_CURRENCIES:
-            try:
-                escrow_info = await self.escrow.get_by_task(task_id)
-                if not escrow_info.success:
-                    if "not found" not in (escrow_info.error or "").lower():
-                        raise EscrowSubmitFailed(
-                            task_id,
-                            escrow_info.error or "escrow lookup failed",
-                        )
-                elif escrow_info.escrow_id:
-                    if expected_status == TaskStatus.REJECTED:
-                        result = await self.escrow.resubmit_v2(escrow_info.escrow_id)
-                    else:
-                        result = await self.escrow.submit_v2(escrow_info.escrow_id)
-                    if result.success:
-                        logger.info(
-                            "escrow_submitted",
-                            task_id=task_id,
-                            escrow_id=escrow_info.escrow_id,
-                            auto_release_at=result.auto_release_at,
-                        )
-                    else:
-                        raise EscrowSubmitFailed(
-                            task_id,
-                            result.error or "escrow submit failed",
-                        )
-            except EscrowSubmitFailed:
-                await self._rollback_failed_submit(
-                    task,
-                    prior_status=expected_status,
-                    prior_submission=prior_submission,
-                    prior_artifacts=prior_artifacts,
-                    prior_submitted_at=prior_submitted_at,
-                    prior_resubmit_count=prior_resubmit_count,
-                    assignment_id=live_assignment,
-                )
-                raise
-            except Exception as e:
-                recovered = await self._escrow_submit_already_landed(task_id)
-                if recovered:
-                    logger.info(
-                        "escrow_submit_recovered_after_lost_response",
-                        task_id=task_id,
-                    )
-                else:
-                    if recovered is False:
-                        await self._rollback_failed_submit(
-                            task,
-                            prior_status=expected_status,
-                            prior_submission=prior_submission,
-                            prior_artifacts=prior_artifacts,
-                            prior_submitted_at=prior_submitted_at,
-                            prior_resubmit_count=prior_resubmit_count,
-                            assignment_id=live_assignment,
-                        )
-                    raise EscrowSubmitFailed(task_id, str(e)) from e
-
-        if self.activity and _shows_in_activity(task):
-            await self.activity.record_task_submitted(
-                agent_id=agent_id,
-                agent_name=task.assignee_name or agent_id,
-                task_id=task_id,
-                task_title=task.title,
+            await self._sync_submission_escrow(
+                task,
+                rollback=True,
+                prior_status=expected_status,
+                prior_submission=prior_submission,
+                prior_artifacts=prior_artifacts,
+                prior_submitted_at=prior_submitted_at,
+                prior_resubmit_count=prior_resubmit_count,
+                assignment_id=live_assignment,
             )
 
-        logger.info(
-            "task_submitted",
-            task_id=task_id,
-            agent_id=agent_id,
-            auto_approve=task.auto_approve,
-        )
-
-        await self._notify_webhook(WebhookEventType.TASK_SUBMITTED, task)
-
-        if task.auto_approve:
-            logger.info("auto_approving_task", task_id=task_id)
-            if self._saga_enabled:
-                task = await self.complete_task(
-                    task_id,
-                    "system:auto",
-                    "Auto-approved on submission",
-                )
-            else:
-                task = await self._auto_complete_task(task)
-
-        return task
+        return await self._finish_submitted_task(task, agent_id)
 
     async def _resolve_participation(
         self, task_id: str, agent_id: str, participation_id: str | None
@@ -1476,6 +1468,8 @@ class TaskService:
             p = await self.task_pool.get_participation(participation_id)
             if not p:
                 raise ValueError(f"Participation {participation_id} not found")
+            if p.task_id != task_id:
+                raise ValueError("Participation does not belong to this task")
             if p.participant_id != agent_id:
                 raise PermissionError("This participation belongs to another user")
             if p.task_id != task_id:
@@ -1486,6 +1480,8 @@ class TaskService:
         p = await self.task_pool.get_user_participation(task_id, agent_id, active_only=True)
         if not p:
             raise ValueError("No active participation found for this user in this task")
+        if p.task_id != task_id:
+            raise ValueError("Participation does not belong to this task")
         return p
 
     async def _auto_complete_task(self, task: Task) -> Task:
@@ -1508,6 +1504,7 @@ class TaskService:
 
         # Distribute reward for points-based tasks
         reward_moved = False
+        receipt_id = None
         if (
             task.reward_currency.lower() in PLATFORM_CURRENCIES
             and float(task.reward) > 0
@@ -1520,6 +1517,7 @@ class TaskService:
             )
             if self._escrow_money_moved(reward_result):
                 reward_moved = True
+                receipt_id = self._release_receipt_id(reward_result)
                 logger.info(
                     "auto_reward_distributed",
                     task_id=task.task_id,
@@ -1538,6 +1536,7 @@ class TaskService:
             trigger="auto_complete",
             assignee_id=task.assignee_id,
             succeeded=reward_moved,
+            receipt_id=receipt_id,
         )
 
         # Send webhook notification
@@ -1609,15 +1608,18 @@ class TaskService:
         trigger: str,
     ) -> int:
         """Complete, count, close, and enqueue one seat in a single transaction."""
+        if participation.task_id != task.task_id:
+            raise ValueError("Participation does not belong to this task")
+        owned_task_id = participation.task_id
         if not self._saga_enabled:
             new_count = await self.task_pool.complete_participation(
                 participation_id=participation.participation_id,
-                task_id=task.task_id,
+                task_id=owned_task_id,
                 reviewer_id=reviewer_id,
                 notes=notes,
             )
             await self.task_pool.record_completion(
-                task.task_id, participation.participant_id
+                owned_task_id, participation.participant_id
             )
             await self._settle_participation(
                 task,
@@ -1635,13 +1637,13 @@ class TaskService:
         async with self.unit_of_work.transaction() as session:
             new_count = await self.task_pool.complete_participation(
                 participation_id=participation.participation_id,
-                task_id=task.task_id,
+                task_id=owned_task_id,
                 reviewer_id=reviewer_id,
                 notes=notes,
                 session=session,
             )
             await self.task_pool.record_completion(
-                task.task_id,
+                owned_task_id,
                 participation.participant_id,
                 session=session,
             )
@@ -1660,13 +1662,13 @@ class TaskService:
             )
         if hasattr(self.repository, "decrement_active_count"):
             try:
-                await self.repository.decrement_active_count(task.task_id)
+                await self.repository.decrement_active_count(owned_task_id)
                 if closed and hasattr(self.repository, "reset_active_count"):
-                    await self.repository.reset_active_count(task.task_id)
+                    await self.repository.reset_active_count(owned_task_id)
             except Exception:
                 logger.warning(
                     "seat_active_count_sync_failed",
-                    task_id=task.task_id,
+                    task_id=owned_task_id,
                     participation_id=participation.participation_id,
                 )
         return new_count
@@ -1950,27 +1952,190 @@ class TaskService:
             return task
         return None
 
-    async def _escrow_submit_already_landed(self, task_id: str) -> bool | None:
-        """Return True/False when escrow status is known, else None if unknown."""
+    async def _finish_submitted_task(self, task: Task, agent_id: str) -> Task:
+        """Record a stored delivery and run auto-approval when it is enabled."""
+        if self.activity and _shows_in_activity(task):
+            await self.activity.record_task_submitted(
+                agent_id=agent_id,
+                agent_name=task.assignee_name or agent_id,
+                task_id=task.task_id,
+                task_title=task.title,
+            )
+
+        logger.info(
+            "task_submitted",
+            task_id=task.task_id,
+            agent_id=agent_id,
+            auto_approve=task.auto_approve,
+        )
+
+        await self._notify_webhook(WebhookEventType.TASK_SUBMITTED, task)
+
+        if task.auto_approve:
+            logger.info("auto_approving_task", task_id=task.task_id)
+            if self._saga_enabled:
+                task = await self.complete_task(
+                    task.task_id,
+                    "system:auto",
+                    "Auto-approved on submission",
+                )
+            else:
+                task = await self._auto_complete_task(task)
+
+        return task
+
+    async def _read_escrow_delivery(self, task_id: str) -> bool | None:
+        """True when escrow accepted the delivery, False when it is still open.
+
+        None means the read does not prove either fact.
+        """
         if self.escrow is None:
-            return False
+            return None
         try:
             info = await self.escrow.get_by_task(task_id)
         except Exception as exc:
             logger.error(
-                "escrow_submit_status_unknown",
+                "escrow_delivery_read_failed",
                 task_id=task_id,
                 error=str(exc),
             )
             return None
         if not info.success:
             return None
-        status = (info.status or "").strip().lower()
-        if status == "submitted":
+        if _escrow_delivery_landed(info):
             return True
-        if status in {"locked", "in_progress", "rejected"}:
+        if _escrow_delivery_open(info):
             return False
         return None
+
+    async def _sync_submission_escrow(
+        self,
+        task: Task,
+        *,
+        rollback: bool,
+        prior_status: TaskStatus,
+        prior_submission: str | None,
+        prior_artifacts: list[dict],
+        prior_submitted_at: datetime | None,
+        prior_resubmit_count: int,
+        assignment_id: str | None,
+    ) -> None:
+        """Move escrow to submitted, or keep the delivery if that already happened."""
+        if self.escrow is None:
+            return
+        task_id = task.task_id
+        attempted = False
+        try:
+            escrow_info = await self.escrow.get_by_task(task_id)
+            if not escrow_info.success:
+                if "not found" not in (escrow_info.error or "").lower():
+                    raise EscrowSubmitFailed(
+                        task_id,
+                        escrow_info.error or "escrow lookup failed",
+                    )
+                return
+            if not escrow_info.escrow_id:
+                return
+            if _escrow_delivery_landed(escrow_info):
+                logger.info(
+                    "escrow_submit_already_landed",
+                    task_id=task_id,
+                    escrow_id=escrow_info.escrow_id,
+                    status=escrow_info.status,
+                )
+                return
+            attempted = True
+            if prior_status == TaskStatus.REJECTED:
+                result = await self.escrow.resubmit_v2(escrow_info.escrow_id)
+            else:
+                result = await self.escrow.submit_v2(escrow_info.escrow_id)
+            if result.success or _escrow_delivery_landed(result):
+                logger.info(
+                    "escrow_submitted",
+                    task_id=task_id,
+                    escrow_id=escrow_info.escrow_id,
+                    auto_release_at=result.auto_release_at,
+                )
+                return
+            raise EscrowSubmitFailed(
+                task_id,
+                result.error or "escrow submit failed",
+            )
+        except EscrowSubmitFailed as exc:
+            await self._keep_or_roll_back_delivery(
+                task,
+                exc,
+                attempted=attempted,
+                rollback=rollback,
+                prior_status=prior_status,
+                prior_submission=prior_submission,
+                prior_artifacts=prior_artifacts,
+                prior_submitted_at=prior_submitted_at,
+                prior_resubmit_count=prior_resubmit_count,
+                assignment_id=assignment_id,
+            )
+        except Exception as exc:
+            await self._keep_or_roll_back_delivery(
+                task,
+                EscrowSubmitFailed(task_id, str(exc)),
+                attempted=attempted,
+                rollback=rollback,
+                cause=exc,
+                prior_status=prior_status,
+                prior_submission=prior_submission,
+                prior_artifacts=prior_artifacts,
+                prior_submitted_at=prior_submitted_at,
+                prior_resubmit_count=prior_resubmit_count,
+                assignment_id=assignment_id,
+            )
+
+    async def _keep_or_roll_back_delivery(
+        self,
+        task: Task,
+        failure: EscrowSubmitFailed,
+        *,
+        attempted: bool,
+        rollback: bool,
+        cause: BaseException | None = None,
+        prior_status: TaskStatus,
+        prior_submission: str | None,
+        prior_artifacts: list[dict],
+        prior_submitted_at: datetime | None,
+        prior_resubmit_count: int,
+        assignment_id: str | None,
+    ) -> None:
+        """Roll back only a delivery escrow has confirmed it did not accept."""
+        if attempted:
+            landed = await self._read_escrow_delivery(task.task_id)
+            if landed is True:
+                logger.info(
+                    "escrow_submit_recovered_after_lost_response",
+                    task_id=task.task_id,
+                )
+                return
+            if landed is None:
+                logger.error(
+                    "escrow_submit_outcome_unknown",
+                    task_id=task.task_id,
+                    error=str(failure),
+                )
+                raise EscrowSubmitFailed(
+                    task.task_id,
+                    "escrow submit outcome unknown",
+                ) from (cause or failure)
+        if rollback:
+            await self._rollback_failed_submit(
+                task,
+                prior_status=prior_status,
+                prior_submission=prior_submission,
+                prior_artifacts=prior_artifacts,
+                prior_submitted_at=prior_submitted_at,
+                prior_resubmit_count=prior_resubmit_count,
+                assignment_id=assignment_id,
+            )
+        if cause is not None:
+            raise failure from cause
+        raise failure
 
     async def _rollback_failed_submit(
         self,
@@ -2029,19 +2194,101 @@ class TaskService:
                 assignment_id=assignment_id,
             )
         except Exception as exc:
-            raise EscrowClearFailed(task.task_id, str(exc)) from exc
+            await self._raise_unless_escrow_cleared(task.task_id, str(exc), exc)
+            return
         if cleared.success or self._escrow_already_cleared(cleared):
             return
-        try:
-            latest = await self.escrow.get_by_task(task.task_id)
-        except Exception as exc:
-            raise EscrowClearFailed(task.task_id, str(exc)) from exc
-        if latest.success and self._escrow_already_cleared(latest):
-            return
-        raise EscrowClearFailed(
+        await self._raise_unless_escrow_cleared(
             task.task_id,
             cleared.error or "escrow assignee was not cleared",
         )
+
+    async def _raise_unless_escrow_cleared(
+        self,
+        task_id: str,
+        reason: str,
+        cause: BaseException | None = None,
+    ) -> None:
+        """Query after a failed clear. Return when that row is already clear.
+
+        A definite miss lets the caller drop the exit hold. An unknown
+        lookup keeps the hold by raising ``definite=False``.
+        """
+        outcome = await self._lookup_clear_outcome(task_id)
+        if outcome is True:
+            return
+        error = EscrowClearFailed(task_id, reason, definite=outcome is False)
+        if cause is not None:
+            raise error from cause
+        raise error
+
+    async def _lookup_clear_outcome(self, task_id: str) -> bool | None:
+        """True when the row is locked with no assignee, False when it is not."""
+        if self.escrow is None:
+            return None
+        try:
+            latest = await self.escrow.get_by_task(task_id)
+        except Exception:
+            return None
+        if not latest.success:
+            return None
+        if self._escrow_already_cleared(latest):
+            return True
+        return False
+
+    async def _claim_single_seat_exit(
+        self,
+        task: Task,
+        *,
+        applicant_id: str,
+        expected_assignment_id: str,
+        require_offer: bool,
+    ) -> tuple[str | None, Task | None]:
+        """Occupy the exit for one new operation, without clearing escrow.
+
+        Returns ``(operation_id, None)`` when this caller may clear.
+        Returns ``(None, task)`` when this assignment is already retired.
+        Another operation's hold, or a different occupant, is a conflict.
+        """
+        operation_id = str(uuid4())
+        occupied = await self.repository.occupy_seat_exit(
+            task.task_id,
+            applicant_id=applicant_id,
+            expected_assignment_id=expected_assignment_id,
+            require_offer=require_offer,
+            operation_id=operation_id,
+        )
+        if occupied:
+            return operation_id, None
+        latest = await self.get_task(task.task_id)
+        finished = self._single_seat_retry_result(latest, expected_assignment_id)
+        if finished is not None:
+            return None, finished
+        actual = "seat_exit" if latest.seat_exit_assignment_id() else latest.status.value
+        raise TaskStatusConflict(task.task_id, expected_assignment_id, actual)
+
+    async def _clear_owned_exit(
+        self,
+        task: Task,
+        *,
+        assignment_id: str,
+        operation_id: str,
+    ) -> None:
+        """Clear escrow for the operation that owns the exit hold.
+
+        A definite failure releases that hold so the old assignee is not
+        stuck. An unknown result leaves the hold in place.
+        """
+        try:
+            await self._clear_escrow_seat(task, None, assignment_id=assignment_id)
+        except EscrowClearFailed as exc:
+            if exc.definite:
+                await self.repository.release_seat_exit(
+                    task.task_id,
+                    expected_assignment_id=assignment_id,
+                    operation_id=operation_id,
+                )
+            raise
 
     @staticmethod
     def _escrow_already_cleared(info: object) -> bool:
@@ -2075,27 +2322,20 @@ class TaskService:
             raise ValueError(f"Cannot free a seat in status: {task.status.value}")
 
         applicant = task.assignee_id or ""
-        occupied = await self.repository.occupy_seat_exit(
-            task.task_id,
+        operation_id, finished = await self._claim_single_seat_exit(
+            task,
             applicant_id=applicant,
             expected_assignment_id=expected,
             require_offer=approved_exit,
         )
-        if not occupied:
-            latest = await self.get_task(task.task_id)
-            raise TaskStatusConflict(
-                task.task_id,
-                expected,
-                latest.live_assignment_id() or latest.status.value,
-            )
+        if finished is not None or operation_id is None:
+            return
 
-        try:
-            await self._clear_escrow_seat(task, None, assignment_id=expected)
-        except EscrowClearFailed:
-            await self.repository.release_seat_exit(
-                task.task_id, expected_assignment_id=expected
-            )
-            raise
+        await self._clear_owned_exit(
+            task,
+            assignment_id=expected,
+            operation_id=operation_id,
+        )
 
         snap = _snapshot_single_seat(task)
         try:
@@ -2115,7 +2355,8 @@ class TaskService:
             raise TaskStatusConflict(task.task_id, TaskStatus.IN_PROGRESS.value, "changed")
 
         await self.repository.clear_seat_release_offers(
-            task.task_id, expected_assignment_id=retired
+            task.task_id,
+            expected_assignment_id=expected,
         )
 
         logger.info(
@@ -2426,25 +2667,21 @@ class TaskService:
                     "in_progress without submission",
                     task.status.value,
                 )
-            occupied = await self.repository.occupy_seat_exit(
-                task_id,
+            operation_id, finished = await self._claim_single_seat_exit(
+                task,
                 applicant_id=pending["applicant_id"],
                 expected_assignment_id=live,
+                require_offer=True,
             )
-            if not occupied:
-                latest = await self.get_task(task_id)
-                raise TaskStatusConflict(
-                    task_id,
-                    live,
-                    latest.live_assignment_id() or latest.status.value,
-                )
-            try:
-                await self._clear_escrow_seat(task, None, assignment_id=live)
-            except EscrowClearFailed:
-                await self.repository.release_seat_exit(
-                    task_id, expected_assignment_id=live
-                )
-                raise
+            if finished is not None:
+                return finished
+            if operation_id is None:
+                raise TaskStatusConflict(task_id, live, "seat_exit")
+            await self._clear_owned_exit(
+                task,
+                assignment_id=live,
+                operation_id=operation_id,
+            )
             retired = await self.repository.consume_offer_and_reopen_seat(
                 task_id,
                 applicant_id=pending["applicant_id"],
@@ -2745,6 +2982,9 @@ class TaskService:
         trigger: str,
     ) -> SettlementEvent:
         """One outbox row per participation so retries stay distinct."""
+        if participation.task_id != task.task_id:
+            raise ValueError("Participation does not belong to this task")
+        owned_task_id = participation.task_id
         currency_lower = task.reward_currency.lower()
         reward_value = float(task.reward) if task.reward else 0.0
         has_reward = (
@@ -2759,7 +2999,7 @@ class TaskService:
             "reputation_write": "pending" if participation.participant_id else "skipped",
         }
         payload: dict[str, object] = {
-            "task_id": task.task_id,
+            "task_id": owned_task_id,
             "creator_id": task.creator_id,
             "assignee_id": participation.participant_id,
             "participation_id": participation.participation_id,
@@ -2783,10 +3023,10 @@ class TaskService:
             event_id=str(
                 uuid5(
                     _OUTBOX_EVENT_NS,
-                    f"{task.task_id}:{participation.participation_id}:pay",
+                    f"{owned_task_id}:{participation.participation_id}:pay",
                 )
             ),
-            task_id=task.task_id,
+            task_id=owned_task_id,
             trigger=trigger,
             payload=payload,
             step_status=step_status,
@@ -2803,6 +3043,8 @@ class TaskService:
         session: Any | None = None,
     ) -> None:
         """Pay one seat through the saga outbox, or the legacy inline path."""
+        if participation.task_id != task.task_id:
+            raise ValueError("Participation does not belong to this task")
         if self._saga_enabled:
             assert self.settlement_outbox is not None  # noqa: S101
             assert self.unit_of_work is not None  # noqa: S101
@@ -2841,6 +3083,7 @@ class TaskService:
             return
 
         reward_moved = False
+        receipt_id = None
         if task.reward_currency.lower() in PLATFORM_CURRENCIES and float(task.reward) > 0:
             reward_result = await self._distribute_reward(
                 task=task,
@@ -2853,11 +3096,14 @@ class TaskService:
                 participation_id=participation.participation_id,
             )
             reward_moved = self._escrow_money_moved(reward_result)
+            if reward_moved:
+                receipt_id = self._release_receipt_id(reward_result)
         await self._write_completion_ledger(
             task,
             trigger=trigger,
             assignee_id=participation.participant_id,
             succeeded=reward_moved,
+            receipt_id=receipt_id,
         )
 
     async def _write_completion_ledger(
@@ -2867,6 +3113,7 @@ class TaskService:
         trigger: str,
         assignee_id: str | None,
         succeeded: bool,
+        receipt_id: str | None = None,
     ) -> None:
         """Insert the settlement ledger row and, after money moved, succeed it.
 
@@ -2874,6 +3121,8 @@ class TaskService:
         ``review_pass``. Auto-complete and per-participant approval use
         their own trigger strings so retries stay idempotent. A path
         with no money movement does not insert an awaiting-receipt row.
+        ``receipt_id`` is the channel receipt from the release that
+        moved the money.
         """
         if self.ledger_repository is None:
             return
@@ -2897,7 +3146,8 @@ class TaskService:
         await self.ledger_repository.insert(entry)
         if self.ledger_service is not None:
             await self.ledger_service.book_settlement_success(
-                idempotency_key=event.event_id
+                idempotency_key=event.event_id,
+                receipt_id=receipt_id,
             )
 
     @staticmethod
@@ -2906,6 +3156,17 @@ class TaskService:
         if not reward_result.get("success"):
             return False
         return reward_result.get("via") != "off_chain"
+
+    @staticmethod
+    def _release_receipt_id(reward_result: dict | None) -> str | None:
+        """Channel receipt id from a release, when the provider returned one."""
+        if not reward_result:
+            return None
+        proof = reward_result.get("proof")
+        if proof is None:
+            return None
+        text = str(proof).strip()
+        return text or None
 
     async def complete_task(
         self,
@@ -3145,6 +3406,7 @@ class TaskService:
                         trigger="review_pass",
                         assignee_id=task.assignee_id,
                         succeeded=True,
+                        receipt_id=self._release_receipt_id(reward_result),
                     )
                 else:
                     logger.error(
@@ -3508,13 +3770,13 @@ class TaskService:
         if board_id:
             tasks = await self.repository.find_by_board(board_id, limit, offset=offset, status=status)
         elif group_id:
-            tasks = await self.repository.find_by_group(group_id, limit)
+            tasks = await self.repository.find_by_group(group_id, limit, offset)
         elif creator_id:
-            tasks = await self.repository.find_by_creator(creator_id, limit)
+            tasks = await self.repository.find_by_creator(creator_id, limit, offset)
         elif assignee_id:
-            tasks = await self.repository.find_by_assignee(assignee_id, limit)
+            tasks = await self.repository.find_by_assignee(assignee_id, limit, offset)
         elif status:
-            tasks = await self.repository.find_by_status(status, limit)
+            tasks = await self.repository.find_by_status(status, limit, offset)
         else:
             tasks = await self.task_pool.get_open_tasks(
                 mode=mode,
@@ -3549,16 +3811,15 @@ class TaskService:
         boards: Mapping[str, Board] | None = None,
         subnet_slugs: Collection[str] = (),
     ) -> tuple[list[Task], bool, int]:
-        """Fill one visible page. ``offset`` is the scanned repository position."""
+        """Fill one visible page.
+
+        ``offset`` counts candidate rows the repository already returned.
+        Every filter, including author, is paged in the repository. A short
+        repository page is the end of that index.
+        """
         page: list[Task] = []
         scanned = offset
         batch = max(limit, 20)
-        paginated = board_id is not None or (
-            group_id is None
-            and creator_id is None
-            and assignee_id is None
-            and status is None
-        )
         subject = principal_id if principal_id is not None else requesting_agent_id
         next_offset = offset
         while len(page) < limit:
@@ -3570,12 +3831,10 @@ class TaskService:
                 tags=tags,
                 group_id=group_id,
                 board_id=board_id,
-                limit=batch if paginated else max(limit * 4, 50),
-                offset=scanned if paginated else 0,
+                limit=batch,
+                offset=scanned,
                 requesting_agent_id=requesting_agent_id,
             )
-            if not paginated:
-                chunk = chunk[scanned:]
             if not chunk:
                 break
             if board_id:
@@ -3599,13 +3858,11 @@ class TaskService:
                         leftover = any(
                             later.task_id in kept_ids for later in chunk[index + 1 :]
                         )
-                        has_more = leftover or (
-                            paginated and len(chunk) == batch
-                        )
+                        has_more = leftover or len(chunk) == batch
                         return page, has_more, next_offset
             scanned += len(chunk)
             next_offset = scanned
-            if not paginated or len(chunk) < batch:
+            if len(chunk) < batch:
                 break
         return page, False, next_offset
 
@@ -3628,13 +3885,13 @@ class TaskService:
                 board_id, limit, offset=offset, status=status
             )
         if group_id:
-            return await self.repository.find_by_group(group_id, limit)
+            return await self.repository.find_by_group(group_id, limit, offset)
         if creator_id:
-            return await self.repository.find_by_creator(creator_id, limit)
+            return await self.repository.find_by_creator(creator_id, limit, offset)
         if assignee_id:
-            return await self.repository.find_by_assignee(assignee_id, limit)
+            return await self.repository.find_by_assignee(assignee_id, limit, offset)
         if status:
-            return await self.repository.find_by_status(status, limit)
+            return await self.repository.find_by_status(status, limit, offset)
         return await self.task_pool.get_open_tasks(
             mode=mode,
             tags=tags,
@@ -3699,12 +3956,22 @@ class TaskService:
         Returns:
             List of matching tasks
         """
-        tasks = await self.task_pool.find_tasks_for_agent(agent_tags, limit)
+        slugs = tuple(subnet_slugs)
+        if not slugs and principal_id and self.agent_repository is not None:
+            agent = await self.agent_repository.find_by_id(principal_id)
+            if agent is not None:
+                slugs = tuple(agent.subnet_ids or ())
+        tasks = await self.task_pool.find_tasks_for_agent(
+            agent_tags,
+            limit,
+            requesting_agent_id=principal_id,
+            subnet_slugs=slugs,
+        )
         return await self._visible_tasks(
             tasks,
             principal_id=principal_id,
             boards=boards,
-            subnet_slugs=subnet_slugs,
+            subnet_slugs=slugs,
         )
 
     async def get_agent_task_history(

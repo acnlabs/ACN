@@ -414,6 +414,7 @@ class Task:
         meta.pop("seat_release_offer", None)
         meta.pop("seat_release_offers", None)
         meta.pop("seat_exit_assignment_id", None)
+        meta.pop("seat_exit_operation_id", None)
         meta["assignment_id"] = str(uuid4())
         self.metadata = meta
 
@@ -580,6 +581,7 @@ class Task:
         meta.pop("assignment_id", None)
         meta.pop("approved_exit", None)
         meta.pop("seat_exit_assignment_id", None)
+        meta.pop("seat_exit_operation_id", None)
         self.metadata = meta
         return current
 

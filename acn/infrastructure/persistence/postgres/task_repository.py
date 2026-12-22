@@ -4,6 +4,7 @@ Persistent task storage backed by Railway PostgreSQL.
 active_participants_count is NOT stored here — Redis Counter is authoritative.
 """
 
+from collections.abc import Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -18,6 +19,15 @@ from ....core.entities import Participation, Task, TaskStatus
 from ....core.entities.task import ParticipationStatus, dispatch_key_reference
 from ....core.interfaces import ITaskRepository
 from ....services.task_parent import backfill_parent_task_id
+from ..seat_exit import (
+    claim_seat_exit as claim_exit_metadata,
+)
+from ..seat_exit import (
+    release_seat_exit as release_exit_metadata,
+)
+from ..seat_exit import (
+    single_offer_clear_allowed,
+)
 from .models import ParticipationModel, TaskModel
 
 logger = structlog.get_logger()
@@ -492,6 +502,7 @@ class PostgresTaskRepository(ITaskRepository):
         applicant_id: str,
         expected_assignment_id: str,
         require_offer: bool = True,
+        operation_id: str | None = None,
     ) -> bool:
         async with self._session_scope(None) as sess:
             row = await sess.get(TaskModel, task_id, with_for_update=True)
@@ -501,20 +512,14 @@ class PostgresTaskRepository(ITaskRepository):
                 return False
             meta = dict(row.task_metadata or {})
             bag = dict(meta.get("extra_metadata") or {})
-            if bag.get("assignment_id") != expected_assignment_id:
+            if not claim_exit_metadata(
+                bag,
+                applicant_id=applicant_id,
+                expected_assignment_id=expected_assignment_id,
+                require_offer=require_offer,
+                operation_id=operation_id,
+            ):
                 return False
-            if require_offer:
-                offer = bag.get("seat_release_offer")
-                if not isinstance(offer, dict):
-                    return False
-                if offer.get("applicant_id") != applicant_id:
-                    return False
-                if offer.get("assignment_id") != expected_assignment_id:
-                    return False
-            held = bag.get("seat_exit_assignment_id")
-            if isinstance(held, str) and held:
-                return False
-            bag["seat_exit_assignment_id"] = expected_assignment_id
             meta["extra_metadata"] = bag
             row.task_metadata = meta
             return True
@@ -524,6 +529,7 @@ class PostgresTaskRepository(ITaskRepository):
         task_id: str,
         *,
         expected_assignment_id: str,
+        operation_id: str,
     ) -> bool:
         async with self._session_scope(None) as sess:
             row = await sess.get(TaskModel, task_id, with_for_update=True)
@@ -531,10 +537,13 @@ class PostgresTaskRepository(ITaskRepository):
                 return False
             meta = dict(row.task_metadata or {})
             bag = dict(meta.get("extra_metadata") or {})
-            held = bag.get("seat_exit_assignment_id")
-            if held != expected_assignment_id:
+            released = release_exit_metadata(
+                bag,
+                expected_assignment_id=expected_assignment_id,
+                operation_id=operation_id,
+            )
+            if not released:
                 return False
-            bag.pop("seat_exit_assignment_id", None)
             meta["extra_metadata"] = bag
             row.task_metadata = meta
             return True
@@ -569,6 +578,7 @@ class PostgresTaskRepository(ITaskRepository):
             bag.pop("seat_release_offer", None)
             bag.pop("approved_exit", None)
             bag.pop("seat_exit_assignment_id", None)
+            bag.pop("seat_exit_operation_id", None)
             exits_raw = bag.get("approved_exits")
             exits = dict(exits_raw) if isinstance(exits_raw, dict) else {}
             exits[expected_assignment_id] = True
@@ -595,8 +605,6 @@ class PostgresTaskRepository(ITaskRepository):
                 return
             meta = dict(row.task_metadata or {})
             bag = dict(meta.get("extra_metadata") or {})
-            if expected_assignment_id and bag.get("assignment_id") != expected_assignment_id:
-                return
             if participation_id:
                 offers_raw = bag.get("seat_release_offers")
                 offers = dict(offers_raw) if isinstance(offers_raw, dict) else {}
@@ -605,6 +613,8 @@ class PostgresTaskRepository(ITaskRepository):
                     bag["seat_release_offers"] = offers
                 else:
                     bag.pop("seat_release_offers", None)
+            elif not single_offer_clear_allowed(bag, expected_assignment_id):
+                return
             else:
                 bag.pop("seat_release_offer", None)
             meta["extra_metadata"] = bag
@@ -626,6 +636,7 @@ class PostgresTaskRepository(ITaskRepository):
         limit: int = 50,
         offset: int = 0,
         requesting_agent_id: str | None = None,
+        subnet_slugs: Collection[str] | None = None,
     ) -> list[Task]:
         from sqlalchemy import or_
 
@@ -643,27 +654,41 @@ class PostgresTaskRepository(ITaskRepository):
                 stmt = stmt.where(
                     TaskModel.task_type == task_type
                 )
-            # Subnet visibility: NULL=public (anyone), non-NULL=private (subnet members only)
+            # Subnet visibility is part of the WHERE, before LIMIT, so a
+            # member's private tasks are not dropped by an earlier page cut.
+            explicit = [slug for slug in (subnet_slugs or ()) if slug]
+            member_slugs: list[str] = []
+            seen_slugs: set[str] = set()
+            for slug in explicit:
+                if slug not in seen_slugs:
+                    seen_slugs.add(slug)
+                    member_slugs.append(slug)
             if requesting_agent_id:
-                # Fetch subnets the agent belongs to, then filter
                 from .subnet_repository import PostgresSubnetRepository
+
                 subnet_repo = PostgresSubnetRepository(self._session_factory)
                 agent_subnets = await subnet_repo.list_subnets_for_agent(requesting_agent_id)
-                agent_subnet_slugs = [s.slug for s in agent_subnets]
-                if agent_subnet_slugs:
+                for subnet in agent_subnets:
+                    if subnet.slug and subnet.slug not in seen_slugs:
+                        seen_slugs.add(subnet.slug)
+                        member_slugs.append(subnet.slug)
+            if requesting_agent_id or explicit:
+                if member_slugs:
                     stmt = stmt.where(
                         or_(
                             TaskModel.subnet_slug.is_(None),
-                            TaskModel.subnet_slug.in_(agent_subnet_slugs),
+                            TaskModel.subnet_slug.in_(member_slugs),
                         )
                     )
                 else:
-                    # Agent not in any subnet — only public tasks
                     stmt = stmt.where(TaskModel.subnet_slug.is_(None))
             else:
-                # Anonymous caller — only public tasks
                 stmt = stmt.where(TaskModel.subnet_slug.is_(None))
-            stmt = stmt.order_by(TaskModel.created_at.desc()).limit(limit).offset(offset)
+            stmt = (
+                stmt.order_by(TaskModel.created_at.desc(), TaskModel.task_id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
             result = await session.execute(stmt)
             rows = result.scalars().all()
 
@@ -682,45 +707,57 @@ class PostgresTaskRepository(ITaskRepository):
             for row, cnt in zip(rows, counts, strict=True)
         ]
 
-    async def find_by_creator(self, creator_id: str, limit: int = 50) -> list[Task]:
+    async def find_by_creator(
+        self, creator_id: str, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
         async with self._session_factory() as session:
             result = await session.execute(
                 select(TaskModel)
                 .where(TaskModel.creator_id == creator_id)
-                .order_by(TaskModel.created_at.desc())
+                .order_by(TaskModel.created_at.desc(), TaskModel.task_id.desc())
+                .offset(offset)
                 .limit(limit)
             )
             rows = result.scalars().all()
         return await self._rows_to_tasks(rows)
 
-    async def find_by_assignee(self, assignee_id: str, limit: int = 50) -> list[Task]:
+    async def find_by_assignee(
+        self, assignee_id: str, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
         async with self._session_factory() as session:
             result = await session.execute(
                 select(TaskModel)
                 .where(TaskModel.assignee_id == assignee_id)
-                .order_by(TaskModel.created_at.desc())
+                .order_by(TaskModel.created_at.desc(), TaskModel.task_id.desc())
+                .offset(offset)
                 .limit(limit)
             )
             rows = result.scalars().all()
         return await self._rows_to_tasks(rows)
 
-    async def find_by_status(self, status: TaskStatus, limit: int = 50) -> list[Task]:
+    async def find_by_status(
+        self, status: TaskStatus, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
         async with self._session_factory() as session:
             result = await session.execute(
                 select(TaskModel)
                 .where(TaskModel.status == status.value)
-                .order_by(TaskModel.created_at.desc())
+                .order_by(TaskModel.created_at.desc(), TaskModel.task_id.desc())
+                .offset(offset)
                 .limit(limit)
             )
             rows = result.scalars().all()
         return await self._rows_to_tasks(rows)
 
-    async def find_by_group(self, group_id: str, limit: int = 100) -> list[Task]:
+    async def find_by_group(
+        self, group_id: str, limit: int = 100, offset: int = 0
+    ) -> list[Task]:
         async with self._session_factory() as session:
             result = await session.execute(
                 select(TaskModel)
                 .where(TaskModel.group_id == group_id)
-                .order_by(TaskModel.created_at.asc())
+                .order_by(TaskModel.created_at.asc(), TaskModel.task_id.asc())
+                .offset(offset)
                 .limit(limit)
             )
             rows = result.scalars().all()
@@ -1040,6 +1077,7 @@ class PostgresTaskRepository(ITaskRepository):
         session: Any | None = None,
     ) -> int:
         now_iso = datetime.now(UTC).isoformat()
+        owned_task_id = task_id
         async with self._session_scope(session) as sess:
             result = await sess.execute(
                 select(ParticipationModel)
@@ -1049,27 +1087,30 @@ class PostgresTaskRepository(ITaskRepository):
             row = result.scalar_one_or_none()
             if not row:
                 raise ValueError("NOT_FOUND")
+            if row.task_id != task_id:
+                raise ValueError("Participation does not belong to this task")
             if row.status != ParticipationStatus.SUBMITTED.value:
                 raise ValueError("NOT_SUBMITTED")
-            if row.task_id != task_id:
-                raise ValueError("TASK_MISMATCH")
 
+            owned_task_id = row.task_id
             row.status = ParticipationStatus.COMPLETED.value
             row.completed_at = datetime.fromisoformat(now_iso)
 
             # Atomically increment completed_count at the DB level to prevent
             # race conditions when multiple completions occur concurrently.
+            # The counter uses the participation row's task, which matched
+            # the caller's task id above.
             count_result = await sess.execute(
                 update(TaskModel)
-                .where(TaskModel.task_id == task_id)
+                .where(TaskModel.task_id == owned_task_id)
                 .values(completed_count=TaskModel.completed_count + 1)
                 .returning(TaskModel.completed_count)
             )
             new_count = count_result.scalar() or 1
 
         if session is None:
-            # Decrement Redis active counter after the owned commit.
-            key = self._active_count_key(task_id)
+            # Decrement Redis active counter on the same task the seat belongs to.
+            key = self._active_count_key(owned_task_id)
             new_val = await self._redis.decr(key)
             if new_val < 0:
                 await self._redis.set(key, 0)

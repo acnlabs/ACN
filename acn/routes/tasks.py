@@ -681,7 +681,14 @@ async def _assert_task_scope_access(
             if isinstance(exc, TaskTreeError)
             else ErrorCode.TASK_NOT_FOUND,
             422 if isinstance(exc, TaskTreeError) else 404,
-            details={"task_id": getattr(task, "task_id", "") or ""},
+            details=(
+                {
+                    "task_id": getattr(task, "task_id", "") or "",
+                    "reason": "invalid_parent_link",
+                }
+                if isinstance(exc, TaskTreeError)
+                else {"task_id": getattr(task, "task_id", "") or ""}
+            ),
         ) from exc
     task_id = getattr(task, "task_id", None)
     task_id_text = task_id if isinstance(task_id, str) else ""
@@ -1273,7 +1280,10 @@ async def _create_task(
                 details={"task_id": parent_task_id},
             ) from None
         if auth_type not in ("internal", "dev"):
-            await _assert_task_scope_access(task_service, parent, token_owner)
+            try:
+                await _assert_task_scope_access(task_service, parent, token_owner)
+            except (TaskNotFoundException, TaskTreeError) as exc:
+                _raise_task_create_error(exc, parent_task_id=parent_task_id)
 
     try:
         task = await task_service.create_task(

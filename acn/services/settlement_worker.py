@@ -689,10 +689,12 @@ class SettlementWorker:
     ) -> None:
         """Mark the settlement ledger row succeeded after escrow release.
 
-        The idempotency key is the outbox ``event_id``. A retry after a
-        successful release books the same key and does not insert a
-        second row. A missing ledger service leaves the row unchanged
-        so tests that do not wire a ledger keep their previous shape.
+        The idempotency key is the outbox ``event_id``. ``receipt_id``
+        is the channel receipt returned by the release, and is stored
+        on that same row. A retry after a successful release books the
+        same key and does not insert a second row. A missing ledger
+        service leaves the row unchanged so tests that do not wire a
+        ledger keep their previous shape.
         """
         if self._ledger is None:
             return

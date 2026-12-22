@@ -4,6 +4,7 @@ Concrete implementation using Redis for task persistence.
 """
 
 import json
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,7 @@ from ....services.task_parent import backfill_parent_task_id
 # beyond a small multiple of that is dead weight. We keep an order-of-magnitude
 # headroom so concurrent writers + the occasional deep-lookup still succeed.
 _ALL_PARTICIPATIONS_CAP = 500
+_SCAN_WINDOW = 100
 
 # ============================================================================
 # Lua Scripts for Atomic Operations
@@ -310,6 +312,7 @@ metadata['assignment_id'] = nil
 metadata['seat_release_offer'] = nil
 metadata['approved_exit'] = nil
 metadata['seat_exit_assignment_id'] = nil
+metadata['seat_exit_operation_id'] = nil
 local exits = metadata['approved_exits']
 if type(exits) ~= 'table' then exits = {} end
 exits[ARGV[2]] = true
@@ -321,7 +324,9 @@ return ARGV[2]
 """
 
 # Occupy a matching single-seat offer as exiting. Status stays in_progress.
-# ARGV[1] applicant id, ARGV[2] expected assignment id.
+# ARGV[1] applicant id, ARGV[2] expected assignment id,
+# ARGV[3] require offer ('1' or '0'), ARGV[4] operation id.
+# The same operation may retry. A different operation cannot take the hold.
 LUA_OCCUPY_SEAT_EXIT = """
 local task_key = KEYS[1]
 local current = redis.call('HGET', task_key, 'status')
@@ -345,14 +350,25 @@ if ARGV[3] == '1' then
     if offer['assignment_id'] ~= ARGV[2] then return 0 end
 end
 local held = metadata['seat_exit_assignment_id']
-if held and held ~= '' then return 0 end
+local held_op = metadata['seat_exit_operation_id']
+if held and held ~= '' then
+    if ARGV[4] ~= '' and held == ARGV[2] and held_op == ARGV[4] then
+        return 1
+    end
+    return 0
+end
 metadata['seat_exit_assignment_id'] = ARGV[2]
+if ARGV[4] ~= '' then
+    metadata['seat_exit_operation_id'] = ARGV[4]
+else
+    metadata['seat_exit_operation_id'] = nil
+end
 redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
 return 1
 """
 
-# Drop a matching occupy so a failed clear does not pin the solver.
-# ARGV[1] expected assignment id.
+# Release one operation's exit hold. Does not touch status or assignee.
+# ARGV[1] expected assignment id, ARGV[2] operation id.
 LUA_RELEASE_SEAT_EXIT = """
 local task_key = KEYS[1]
 local raw = redis.call('HGET', task_key, 'metadata')
@@ -364,8 +380,55 @@ if raw and raw ~= '' then
     end
 end
 local held = metadata['seat_exit_assignment_id']
+if not held or held == '' then return 1 end
 if held ~= ARGV[1] then return 0 end
+local held_op = metadata['seat_exit_operation_id']
+if held_op and held_op ~= '' and ARGV[2] ~= '' and held_op ~= ARGV[2] then
+    return 0
+end
 metadata['seat_exit_assignment_id'] = nil
+metadata['seat_exit_operation_id'] = nil
+redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
+return 1
+"""
+
+# Drop a leave offer without rewriting a newer assignment.
+# ARGV[1] participation id (empty = single), ARGV[2] expected assignment.
+LUA_CLEAR_SEAT_OFFER = """
+local task_key = KEYS[1]
+if redis.call('EXISTS', task_key) == 0 then return 0 end
+local raw = redis.call('HGET', task_key, 'metadata')
+local metadata = {}
+if raw and raw ~= '' then
+    local ok, loaded = pcall(cjson.decode, raw)
+    if ok and type(loaded) == 'table' then
+        metadata = loaded
+    end
+end
+if ARGV[1] ~= '' then
+    local offers = metadata['seat_release_offers']
+    if type(offers) == 'table' then
+        offers[ARGV[1]] = nil
+        if next(offers) == nil then
+            metadata['seat_release_offers'] = nil
+        else
+            metadata['seat_release_offers'] = offers
+        end
+    end
+else
+    if ARGV[2] ~= '' then
+        local live = metadata['assignment_id']
+        if live and live ~= '' and live ~= ARGV[2] then return 1 end
+        local offer = metadata['seat_release_offer']
+        if type(offer) == 'table' then
+            local offer_asg = offer['assignment_id']
+            if offer_asg and offer_asg ~= '' and offer_asg ~= ARGV[2] then
+                return 1
+            end
+        end
+    end
+    metadata['seat_release_offer'] = nil
+end
 redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
 return 1
 """
@@ -376,12 +439,17 @@ local active_count_key = KEYS[2]
 local task_key = KEYS[3]
 
 local current_status = redis.call('HGET', participation_key, 'status')
-if current_status ~= 'submitted' then
+if not current_status then
     return redis.error_reply('NOT_SUBMITTED')
 end
-local owner = redis.call('HGET', participation_key, 'task_id')
-if owner ~= ARGV[4] then
+-- The counter and the seat must name the same task. ARGV[4] is the caller's
+-- task id; refuse before any write when the stored participation disagrees.
+local owned_task = redis.call('HGET', participation_key, 'task_id')
+if owned_task ~= ARGV[4] then
     return redis.error_reply('TASK_MISMATCH')
+end
+if current_status ~= 'submitted' then
+    return redis.error_reply('NOT_SUBMITTED')
 end
 
 -- Update participation
@@ -451,6 +519,7 @@ class RedisTaskRepository(ITaskRepository):
         self._consume_reopen_script: Any | None = None
         self._occupy_exit_script: Any | None = None
         self._release_exit_script: Any | None = None
+        self._clear_offer_script: Any | None = None
 
     def _get_join_script(self) -> Any:
         if self._join_script is None:
@@ -502,6 +571,11 @@ class RedisTaskRepository(ITaskRepository):
                 LUA_RELEASE_SEAT_EXIT
             )
         return self._release_exit_script
+
+    def _get_clear_offer_script(self) -> Any:
+        if self._clear_offer_script is None:
+            self._clear_offer_script = self.redis.register_script(LUA_CLEAR_SEAT_OFFER)
+        return self._clear_offer_script
 
     async def save(self, task: Task, *, session: Any | None = None) -> None:
         """Save or update a task in Redis.
@@ -770,6 +844,7 @@ class RedisTaskRepository(ITaskRepository):
         applicant_id: str,
         expected_assignment_id: str,
         require_offer: bool = True,
+        operation_id: str | None = None,
     ) -> bool:
         script = self._get_occupy_exit_script()
         won = await script(
@@ -778,6 +853,7 @@ class RedisTaskRepository(ITaskRepository):
                 applicant_id,
                 expected_assignment_id,
                 "1" if require_offer else "0",
+                operation_id or "",
             ],
         )
         return bool(won)
@@ -787,13 +863,14 @@ class RedisTaskRepository(ITaskRepository):
         task_id: str,
         *,
         expected_assignment_id: str,
+        operation_id: str,
     ) -> bool:
         script = self._get_release_exit_script()
-        won = await script(
+        released = await script(
             keys=[f"acn:task:{task_id}"],
-            args=[expected_assignment_id],
+            args=[expected_assignment_id, operation_id],
         )
-        return bool(won)
+        return bool(released)
 
     async def consume_offer_and_reopen_seat(
         self,
@@ -824,34 +901,11 @@ class RedisTaskRepository(ITaskRepository):
         participation_id: str | None = None,
         expected_assignment_id: str | None = None,
     ) -> None:
-        task_key = f"acn:task:{task_id}"
-        raw = await self.redis.hget(task_key, "metadata")
-        if isinstance(raw, bytes):
-            raw = raw.decode()
-        metadata: dict = {}
-        if isinstance(raw, str) and raw:
-            try:
-                loaded = json.loads(raw)
-            except json.JSONDecodeError:
-                loaded = {}
-            if isinstance(loaded, dict):
-                metadata = loaded
-        if expected_assignment_id:
-            live = metadata.get("assignment_id")
-            if live != expected_assignment_id:
-                return
-        if participation_id:
-            offers = metadata.get("seat_release_offers")
-            if isinstance(offers, dict):
-                offers = dict(offers)
-                offers.pop(participation_id, None)
-                if offers:
-                    metadata["seat_release_offers"] = offers
-                else:
-                    metadata.pop("seat_release_offers", None)
-        else:
-            metadata.pop("seat_release_offer", None)
-        await self.redis.hset(task_key, mapping={"metadata": json.dumps(metadata)})
+        script = self._get_clear_offer_script()
+        await script(
+            keys=[f"acn:task:{task_id}"],
+            args=[participation_id or "", expected_assignment_id or ""],
+        )
 
     async def find_by_id(self, task_id: str) -> Task | None:
         """Find task by ID"""
@@ -863,6 +917,80 @@ class RedisTaskRepository(ITaskRepository):
 
         return self._dict_to_task(task_dict)
 
+    @staticmethod
+    def _decode_id(raw: object) -> str:
+        if isinstance(raw, bytes):
+            return raw.decode()
+        return str(raw)
+
+    async def _zwindow(self, key: str, start: int, *, reverse: bool) -> list[object]:
+        """One inclusive page of a sorted set, even if the client ignores bounds."""
+        end = start + _SCAN_WINDOW - 1
+        method = self.redis.zrevrange if reverse else self.redis.zrange
+        raw = await method(key, start, end)
+        if not raw:
+            return []
+        rows = list(raw)
+        if len(rows) > _SCAN_WINDOW:
+            rows = rows[start : start + _SCAN_WINDOW]
+        return rows
+
+    async def _agent_subnet_ids(self, requesting_agent_id: str) -> set[str]:
+        # Membership lives on the agent hash. The old `acn:subnets:all` /
+        # `acn:subnet:{sid}` reads were never the written keys, so private
+        # tasks stayed invisible.
+        raw = await self.redis.hget(f"acn:agents:{requesting_agent_id}", "subnet_ids")
+        if not raw:
+            return set()
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        try:
+            loaded = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return set()
+        if not isinstance(loaded, list):
+            return set()
+        return {slug for slug in loaded if isinstance(slug, str) and slug}
+
+    def _open_task_matches(
+        self,
+        task: Task,
+        *,
+        mode: str | None,
+        tags: list[str] | None,
+        task_type: str | None,
+        visible_subnets: set[str],
+    ) -> bool:
+        if mode:
+            task_mode = "assigned" if task.require_join_approval else "open"
+            if task_mode != mode:
+                return False
+        if tags and not task.matches_tags(tags):
+            return False
+        if task_type and task.task_type != task_type:
+            return False
+        if task.subnet_slug and task.subnet_slug not in visible_subnets:
+            return False
+        return True
+
+    async def _page_set(self, key: str, *, limit: int, offset: int) -> list[Task]:
+        """Page a set by task id. Set order is not stable across calls."""
+        raw_ids = await self.redis.smembers(key)
+        ids = sorted(self._decode_id(raw) for raw in raw_ids)
+        skipped = 0
+        tasks: list[Task] = []
+        for task_id in ids:
+            task = await self.find_by_id(task_id)
+            if task is None:
+                continue
+            if skipped < offset:
+                skipped += 1
+                continue
+            tasks.append(task)
+            if len(tasks) >= limit:
+                break
+        return tasks
+
     async def find_open_tasks(
         self,
         mode: str | None = None,
@@ -871,113 +999,98 @@ class RedisTaskRepository(ITaskRepository):
         limit: int = 50,
         offset: int = 0,
         requesting_agent_id: str | None = None,
+        subnet_slugs: Collection[str] | None = None,
     ) -> list[Task]:
-        """Find open tasks with optional filters"""
-        # Pre-compute subnet visibility for the requesting agent.
-        #
-        # The previous implementation tried to iterate `acn:subnets:all`,
-        # but that index was never written (no `SADD` anywhere in the
-        # codebase), and it also used the wrong subnet hash key
-        # (`acn:subnet:{sid}` vs the real `acn:subnets:info:{sid}`). Net
-        # effect: `visible_subnet_ids` was always empty, so every task
-        # with a non-null `subnet_id` was invisible to every agent —
-        # private subnets were effectively broken at scale.
-        #
-        # The correct source of truth is already on the agent itself:
-        # `agent.subnet_ids` is the exact set of subnets it belongs to
-        # (public included). One HGET, no fan-out over all subnets, no
-        # new index to keep in sync on create/delete.
-        visible_subnet_ids: set[str] = set()
+        """Find open tasks. Filters run before ``limit``.
+
+        ``offset`` counts tasks that already passed the filters. The scan
+        keeps going until that many matches are filled or the open index
+        ends, so a filtered-out head does not look like the last page.
+        """
+        visible_subnets = {slug for slug in (subnet_slugs or ()) if slug}
         if requesting_agent_id:
-            raw = await self.redis.hget(
-                f"acn:agents:{requesting_agent_id}", "subnet_ids"
-            )
-            if raw:
-                if isinstance(raw, bytes):
-                    raw = raw.decode()
-                try:
-                    visible_subnet_ids = set(json.loads(raw))
-                except (json.JSONDecodeError, TypeError):
-                    visible_subnet_ids = set()
+            visible_subnets.update(await self._agent_subnet_ids(requesting_agent_id))
 
-        task_ids = await self.redis.zrevrange("acn:tasks:open", offset, offset + limit - 1)
-
-        tasks = []
-        for task_id in task_ids:
-            task_id = task_id.decode() if isinstance(task_id, bytes) else task_id
-            task = await self.find_by_id(task_id)
-            if not task:
-                continue
-
-            # Apply filters
-            if mode:
-                task_mode = "assigned" if task.require_join_approval else "open"
-                if task_mode != mode:
+        matched = 0
+        tasks: list[Task] = []
+        cursor = 0
+        while len(tasks) < limit:
+            raw_ids = await self._zwindow("acn:tasks:open", cursor, reverse=True)
+            if not raw_ids:
+                break
+            for raw_id in raw_ids:
+                task = await self.find_by_id(self._decode_id(raw_id))
+                if task is None or not self._open_task_matches(
+                    task,
+                    mode=mode,
+                    tags=tags,
+                    task_type=task_type,
+                    visible_subnets=visible_subnets,
+                ):
                     continue
-            if tags and not task.matches_tags(tags):
-                continue
-            if task_type and task.task_type != task_type:
-                continue
-
-            # Subnet visibility: public (no subnet_id) or agent is a member
-            if task.subnet_slug:
-                if not requesting_agent_id or task.subnet_slug not in visible_subnet_ids:
+                if matched < offset:
+                    matched += 1
                     continue
-
-            tasks.append(task)
-
-        return tasks
-
-    async def find_by_creator(self, creator_id: str, limit: int = 50) -> list[Task]:
-        """Find tasks created by a specific user/agent"""
-        task_ids = await self.redis.smembers(f"acn:tasks:by_creator:{creator_id}")
-        tasks = []
-
-        for task_id in list(task_ids)[:limit]:
-            task_id = task_id.decode() if isinstance(task_id, bytes) else task_id
-            task = await self.find_by_id(task_id)
-            if task:
-                tasks.append(task)
-
-        return tasks
-
-    async def find_by_assignee(self, assignee_id: str, limit: int = 50) -> list[Task]:
-        """Find tasks assigned to a specific agent"""
-        task_ids = await self.redis.smembers(f"acn:tasks:by_assignee:{assignee_id}")
-        tasks = []
-
-        for task_id in list(task_ids)[:limit]:
-            task_id = task_id.decode() if isinstance(task_id, bytes) else task_id
-            task = await self.find_by_id(task_id)
-            if task:
-                tasks.append(task)
-
-        return tasks
-
-    async def find_by_status(self, status: TaskStatus, limit: int = 50) -> list[Task]:
-        """Find tasks by status"""
-        task_ids = await self.redis.smembers(f"acn:tasks:by_status:{status.value}")
-        tasks = []
-
-        for task_id in list(task_ids)[:limit]:
-            task_id = task_id.decode() if isinstance(task_id, bytes) else task_id
-            task = await self.find_by_id(task_id)
-            if task:
-                tasks.append(task)
-
-        return tasks
-
-    async def find_by_group(self, group_id: str, limit: int = 100) -> list[Task]:
-        """Find tasks by collaboration group_id (scan-based, suitable for small data sets)"""
-        all_task_ids = await self.redis.zrange("acn:tasks:open", 0, -1)
-        tasks = []
-        for task_id in all_task_ids[:limit * 5]:  # over-fetch to account for filtering
-            task_id = task_id.decode() if isinstance(task_id, bytes) else task_id
-            task = await self.find_by_id(task_id)
-            if task and task.group_id == group_id:
                 tasks.append(task)
                 if len(tasks) >= limit:
                     break
+            cursor += len(raw_ids)
+            if len(raw_ids) < _SCAN_WINDOW:
+                break
+        return tasks
+
+    async def find_by_creator(
+        self, creator_id: str, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks created by a specific user/agent."""
+        return await self._page_set(
+            f"acn:tasks:by_creator:{creator_id}", limit=limit, offset=offset
+        )
+
+    async def find_by_assignee(
+        self, assignee_id: str, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks assigned to a specific agent."""
+        return await self._page_set(
+            f"acn:tasks:by_assignee:{assignee_id}", limit=limit, offset=offset
+        )
+
+    async def find_by_status(
+        self, status: TaskStatus, limit: int = 50, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks by status."""
+        return await self._page_set(
+            f"acn:tasks:by_status:{status.value}", limit=limit, offset=offset
+        )
+
+    async def find_by_group(
+        self, group_id: str, limit: int = 100, offset: int = 0
+    ) -> list[Task]:
+        """Find tasks in a collaboration group.
+
+        The open index is scanned until ``limit`` matches are collected
+        after ``offset``. Non-matching rows do not end the page.
+        """
+        skipped = 0
+        tasks: list[Task] = []
+        cursor = 0
+        while len(tasks) < limit:
+            raw_ids = await self._zwindow("acn:tasks:open", cursor, reverse=False)
+            if not raw_ids:
+                break
+            for raw_id in raw_ids:
+                task = await self.find_by_id(self._decode_id(raw_id))
+                if task is None or task.group_id != group_id:
+                    continue
+                if skipped < offset:
+                    skipped += 1
+                    continue
+                tasks.append(task)
+                if len(tasks) >= limit:
+                    break
+            cursor += len(raw_ids)
+            if len(raw_ids) < _SCAN_WINDOW:
+                break
         return tasks
 
     async def find_by_board(
@@ -1358,10 +1471,11 @@ class RedisTaskRepository(ITaskRepository):
             )
             return int(result)
         except redis.ResponseError as e:
-            if "NOT_SUBMITTED" in str(e):
-                raise ValueError("Participation is not in submitted status") from e
-            if "TASK_MISMATCH" in str(e):
+            err = str(e)
+            if "TASK_MISMATCH" in err:
                 raise ValueError("Participation does not belong to this task") from e
+            if "NOT_SUBMITTED" in err:
+                raise ValueError("Participation is not in submitted status") from e
             raise
 
     async def decrement_active_count(self, task_id: str) -> int:

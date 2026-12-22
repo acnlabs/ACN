@@ -15,6 +15,7 @@ does not choose a duration, and this module does not invent one.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -179,6 +180,25 @@ def entry_for_settlement_event(event: SettlementEvent) -> LedgerEntry | None:
     return entry
 
 
+def _same_order_retry(booked: LedgerEntry, receipt: ChannelReceipt) -> bool:
+    """True when this receipt repeats the order that already owns the event."""
+    booked_task = (booked.payment_task_id or "").strip()
+    receipt_task = (receipt.payment_task_id or "").strip()
+    if not booked_task or booked_task != receipt_task:
+        return False
+    if booked.direction is not LedgerDirection(receipt.direction):
+        return False
+    if booked.channel is not LedgerChannel(receipt.channel):
+        return False
+    if booked.amount != normalize_amount(receipt.amount):
+        return False
+    booked_unit = (booked.amount_unit or "").strip().lower()
+    receipt_unit = (receipt.amount_unit or "").strip().lower()
+    if booked_unit and receipt_unit and booked_unit != receipt_unit:
+        return False
+    return True
+
+
 class LedgerService:
     """Park, backfill, and expire ledger entries.
 
@@ -221,7 +241,14 @@ class LedgerService:
         """
         moment = now or datetime.now(UTC)
         receipt = await self._checked_channel_receipt(receipt, parking=True)
-        await self._reject_consumed_channel_event(receipt, session=session)
+        replay = await self._reject_consumed_channel_event(receipt, session=session)
+        if replay is not None:
+            logger.info(
+                "ledger_channel_event_replay",
+                idempotency_key=receipt.idempotency_key,
+                booked_key=replay.idempotency_key,
+            )
+            return replay
         parked = LedgerEntry(
             account_identifier=receipt.account_identifier,
             channel_event_id=channel_event_id_for(receipt),
@@ -316,7 +343,14 @@ class LedgerService:
         """
         moment = now or datetime.now(UTC)
         receipt = await self._checked_channel_receipt(receipt, parking=False)
-        await self._reject_consumed_channel_event(receipt, session=session)
+        replay = await self._reject_consumed_channel_event(receipt, session=session)
+        if replay is not None:
+            if replay.status in (
+                LedgerEntryStatus.SUCCEEDED,
+                LedgerEntryStatus.FAILED,
+            ):
+                return replay
+            receipt = replace(receipt, idempotency_key=replay.idempotency_key)
         stored = await self._repository.get_by_idempotency_key(
             receipt.idempotency_key,
             session=session,
@@ -338,6 +372,59 @@ class LedgerService:
             channel=stored.channel.value,
         )
         return stored
+
+    async def book_within_order_cap(
+        self,
+        receipt: ChannelReceipt,
+        *,
+        order_amount: str,
+        now: datetime | None = None,
+        session: Any | None = None,
+    ) -> LedgerEntry:
+        """Park and backfill one receipt without exceeding the order.
+
+        The repository holds the order lock across the read and the
+        write. A channel success that does not fit is suspended with
+        the receipt kept for manual review.
+        """
+        moment = now or datetime.now(UTC)
+        receipt = await self._checked_channel_receipt(receipt, parking=False)
+        await self._reject_consumed_channel_event(receipt, session=session)
+        proposal = LedgerEntry(
+            account_identifier=receipt.account_identifier,
+            channel_event_id=channel_event_id_for(receipt),
+            idempotency_key=receipt.idempotency_key,
+            channel=receipt.channel,
+            direction=receipt.direction,
+            amount=receipt.amount,
+            amount_unit=receipt.amount_unit,
+            status=LedgerEntryStatus.RECEIPT_UNFILLED,
+            custody_account_id=receipt.custody_account_id,
+            payment_task_id=receipt.payment_task_id,
+            billing_transaction_id=receipt.billing_transaction_id,
+            task_id=receipt.task_id,
+            channel_target_ref=receipt.channel_target_ref,
+            receipt_payload=receipt.to_payload(),
+            created_at=moment,
+            updated_at=moment,
+        )
+        if proposal.status is not LedgerEntryStatus.RECEIPT_UNFILLED:
+            raise LedgerInvariantError("order cap booking must start unfilled")
+        booked = await self._repository.book_capped_receipt(
+            proposal,
+            order_amount=order_amount,
+            channel_succeeded=receipt.channel_succeeded,
+            now=moment,
+            session=session,
+        )
+        logger.info(
+            "ledger_order_cap_booked",
+            idempotency_key=booked.idempotency_key,
+            status=booked.status.value,
+            direction=booked.direction.value,
+            payment_task_id=booked.payment_task_id,
+        )
+        return booked
 
     async def expire_pending(
         self,
@@ -463,11 +550,15 @@ class LedgerService:
         """Mark the settlement row succeeded after the channel reported success.
 
         Uses the settlement outbox event id as the idempotency key.
-        A missing row is left missing: a path with no money movement
-        must not create an awaiting-receipt row here. Retry of an
-        already succeeded key returns the stored success.
+        ``receipt_id`` is the channel receipt from the release. It is
+        stored as the billing transaction and the channel target so a
+        later reconciliation can match that receipt. A missing row is
+        left missing: a path with no money movement must not create an
+        awaiting-receipt row here. Retry of an already succeeded key
+        returns the stored success.
         """
         moment = now or datetime.now(UTC)
+        identity = (receipt_id or "").strip() or None
         stored = await self._repository.get_by_idempotency_key(
             idempotency_key,
             session=session,
@@ -488,9 +579,9 @@ class LedgerService:
             channel_succeeded=True,
             custody_account_id=stored.custody_account_id,
             payment_task_id=stored.payment_task_id,
-            billing_transaction_id=receipt_id or stored.billing_transaction_id,
+            billing_transaction_id=identity or stored.billing_transaction_id,
             task_id=stored.task_id,
-            channel_target_ref=receipt_id or stored.channel_target_ref,
+            channel_target_ref=identity or stored.channel_target_ref,
             amount_unit=stored.amount_unit,
             account_identifier=stored.account_identifier,
             channel_event_id=stored.channel_event_id,
@@ -519,17 +610,22 @@ class LedgerService:
         receipt: ChannelReceipt,
         *,
         session: Any | None = None,
-    ) -> None:
+    ) -> LedgerEntry | None:
+        """Reject a channel event that already belongs to another order.
+
+        The same idempotency key stays on that key's own path. A repeat
+        of the order that already owns the event returns that row.
+        """
         event_id = channel_event_id_for(receipt)
         if event_id is None:
-            return
+            return None
         booked = await self._repository.get_by_channel_event_id(
             event_id, session=session
         )
-        if booked is None:
-            return
-        if booked.idempotency_key == receipt.idempotency_key:
-            return
+        if booked is None or booked.idempotency_key == receipt.idempotency_key:
+            return None
+        if _same_order_retry(booked, receipt):
+            return booked
         raise LedgerChannelEventConflict(
             "channel event already booked to another order"
         )
