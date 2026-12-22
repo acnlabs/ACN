@@ -56,7 +56,7 @@ Kernel（薄）+ 任意外部 Pattern
 需要「看板 + 叫醒」→ **自由组合** `corp-board` + `dispatch`（见 §2.2），不要把两者写进同一预设主轴。
 
 **不是清单：** 流水线 DAG、开源维护者+贡献者、课题组、临时联盟、市场招人、一体记忆 Hub……都可自组或社区提供。  
-**Market（对外 Task / 钱包）** 见 [task-bridge](./org-task-bridge-v0.md) · [wallet](./org-wallet-v0.md)——旁路能力，需要时挂，不必塞进「对内预设」互斥表。
+**Market（对外 Task / 钱包）** 见 [task-bridge](./org-task-bridge-v0.md) · `GET /api/v1/orgs/{org_id}/wallet`——旁路能力，需要时挂，不必塞进「对内预设」互斥表。
 ### 2.2 自由组合
 
 - 同一 Org **可叠加**多个 Pattern（例如看板 + 编排器 wake）。  

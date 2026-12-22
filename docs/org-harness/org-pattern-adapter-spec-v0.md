@@ -274,6 +274,4 @@ An adapter claiming **Org Pattern Adapter Spec v0** MUST:
 - [README.md](./README.md)
 - [phase2-work-port-v0.md](./phase2-work-port-v0.md)
 - [`../../AGENTS.md`](../../AGENTS.md) — project overview (Org Harness webhook note)
-- [../adr/0009-agentplanet-commerce-layered-architecture.md](../adr/0009-agentplanet-commerce-layered-architecture.md)
-- [../adr/0012-agent-addressing-and-webhook-delivery.md](../adr/0012-agent-addressing-and-webhook-delivery.md)
 - [../adr/0014-org-harness-module.md](../adr/0014-org-harness-module.md)

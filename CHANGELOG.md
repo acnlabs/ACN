@@ -507,7 +507,7 @@ Server patch: invite A2A is **agent-only** (#204). SDK / CLI versions unchanged.
   spoof. Non-agent inviters still get the whitelist write, but A2A push
   is skipped (`task_invite_a2a_skipped_non_agent_inviter`). Upper
   platforms must use their own registered service agent as creator.
-  See `docs/features/task-invite-sender.md`. Skill **0.17.11**.
+  Skill **0.17.11**.
 
 ## [0.15.6] - 2026-07-24
 
@@ -529,8 +529,8 @@ artifacts).
 
 ### Docs
 
-- **Task invite sender roles** — `docs/features/task-invite-sender.md`
-  (upper platforms use their own service agents; ACN is agent-only).
+- **Task invite sender roles** — upper platforms use their own service
+  agents; ACN invite push is agent-only.
 - **Org ↔ Task Pool bridge v0** —
   `docs/org-harness/org-task-bridge-v0.md` (publish + import; link on
   `task.metadata`; ≠ P2b). Skill **0.17.9**. Smoke:

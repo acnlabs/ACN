@@ -212,14 +212,7 @@ curl -fsS -X POST -H "Authorization: Bearer $HUMAN_JWT" \
   "$BACKEND_URL/api/org-wallets/$ORG_ID/topup"
 ```
 
-**Agent treasury（internal；smoke / 运维）：** 先给 agent 钱包打款，再：
-
-```bash
-curl -fsS -X POST -H "X-Internal-Token: $INTERNAL_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"amount\":100,\"from_subject_id\":\"$AGENT_ID\",\"description\":\"org topup\"}" \
-  "$BACKEND_URL/api/org-wallets/$ORG_ID/topup-internal"
-```
+Agent-treasury funding is an operator path and is not documented here.
 
 ### 2–5. 在 Paperclip 发布并核对
 
@@ -229,8 +222,7 @@ curl -fsS -X POST -H "X-Internal-Token: $INTERNAL_API_TOKEN" \
    `metadata.org_id` / `org_publish` 存在。
 5. （可选）取消该 Task → escrow 退回 Org 钱包。
 
-CLI / API：[org-task-bridge-v0.md](./org-task-bridge-v0.md) ·
-[org-wallet-v0.md](./org-wallet-v0.md)。  
+CLI / API：[org-task-bridge-v0.md](./org-task-bridge-v0.md)。
 无 UI：`scripts/smoke_org_wallet.sh`（publish/refund）·
 `scripts/smoke_org_wallet_s5.sh`（ownership/freeze）。
 

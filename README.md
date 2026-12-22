@@ -507,16 +507,11 @@ uv run basedpyright
 uv run ruff format .
 ```
 
-### Production Smoke Test (ACN -> Backend)
+### Integration Smoke Test
 
 ```bash
-# From ACN repository root
+# From ACN repository root, against local or operator-provided URLs
 python3 scripts/smoke_backend_integration.py
-
-# Optional: override target URLs
-python3 scripts/smoke_backend_integration.py \
-  --acn-base-url "https://api.acnlabs.dev" \
-  --backend-base-url "https://agentplanet-backend-production.up.railway.app"
 ```
 
 ---
@@ -527,7 +522,6 @@ python3 scripts/smoke_backend_integration.py \
 - **[skills/acn/SKILL.md](skills/acn/SKILL.md)** - Agent-facing skill documentation (agentskills.io format)
 - **[API Reference](docs/api.md)** - Complete REST API documentation
 - **[Architecture](docs/architecture.md)** - System design and data models
-- **[ACN-Backend Operations](docs/operations-acn-backend.md)** - Railway variables, smoke checks, and alerting runbook
 - **[Network layers (ADR-0016)](docs/adr/0016-network-registry-layers.md)** - Registry, independent networks, and subnets. [Federation notes](docs/federation.md) follow this decision.
 
 ---

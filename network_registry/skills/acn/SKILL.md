@@ -932,8 +932,7 @@ curl -sS -X POST "$HOST_BASE/api/agent-router/invoke" \
 ```
 
 Look up the receipt on **AgentPlanet Backend** (not ACN):
-`GET /api/hop-receipts/{hop_id}` (payer JWT) or
-`GET /api/internal/hop-receipts/{hop_id}` (`X-Internal-Token`).
+`GET /api/hop-receipts/{hop_id}` (payer JWT).
 This month's invoke usage (same JWT / Host Key as invoke, not a new key):
 `GET $HOST_BASE/api/agent-router/usage`.
 Mode B writeback (callee, after `accepted`): same usage JSON as chat,
@@ -1212,9 +1211,8 @@ Harness itself. Design: [`docs/org-harness/`](../../docs/org-harness/README.md).
 
 | Doc | Use when |
 |---|---|
-| [`quickstart-org-paperclip.md`](../../docs/org-harness/quickstart-org-paperclip.md) | Inward Org work ↔ Paperclip; **Org-paid** soft-val + Backend topup curls |
+| [`quickstart-org-paperclip.md`](../../docs/org-harness/quickstart-org-paperclip.md) | Inward Org work ↔ Paperclip; **Org-paid** soft-val |
 | [`org-task-bridge-v0.md`](../../docs/org-harness/org-task-bridge-v0.md) | Publish/import network Tasks (≠ Work Port, ≠ P2b) |
-| [`org-wallet-v0.md`](../../docs/org-harness/org-wallet-v0.md) | Org Credits wallet (S0–S6 done; fund via Backend) |
 | [`plugin-catalog-v0.md`](../../docs/org-harness/plugin-catalog-v0.md) | Official Port shortlist + **custom = external Pattern/sidecar** |
 | [`org-orchestrator-v0.md`](../../docs/org-harness/org-orchestrator-v0.md) | **Org 编排器**（外部）：叫醒成员 agent；**不需要 Paperclip** |
 | [`org-orchestrator-wake-contract-v0.md`](../../docs/org-harness/org-orchestrator-wake-contract-v0.md) | Wake envelope `acn.org.work_wake` |
@@ -1269,10 +1267,9 @@ acn org publish-task --org org_… \
 # Optional: --fence scopes to Org subnet (may send task.* to harness)
 # Org-paid (Org wallet / credits escrow when reward > 0; treasury only):
 #   --pay-from org --reward 100
-# Fund first on Backend (ACN_API_KEY alone cannot topup):
-#   human treasury → POST /api/org-wallets/{org_id}/topup  (Authorization: Bearer JWT)
-#   agent/smoke   → POST …/topup-internal  (X-Internal-Token + from_subject_id=treasury agent)
-# See quickstart § Org-paid. Paperclip plugin ≥ 0.3.5 shows balance + path.
+# Fund the Org wallet first. ACN_API_KEY alone cannot top up.
+# Human treasury: POST /api/org-wallets/{org_id}/topup with a user JWT.
+# See quickstart § Org-paid. Paperclip plugin ≥ 0.3.5 shows balance.
 
 # Task → Org work import (governance; link stored on task.metadata)
 acn org import-task --org org_… --task <task_id>
@@ -1411,8 +1408,8 @@ acn wallet info
 
 Billed hops leave a `HopReceipt` keyed by `hop_id` (prefix must match context: `hop:dialog:` / `hop:collab:` / `hop:attention:` / `hop:task:` / `hop:invoke:`).
 
-- **attention / task** → query ACN: `GET /api/v1/hop-receipts/{hop_id}` with `X-Internal-Token` (see [API.md](references/API.md)).
-- **dialog / collab / invoke** → query AgentPlanet Backend (JWT or Backend internal); ACN returns nothing useful for those.
+- **attention / task** → settlement evidence is stored on ACN for operator reconciliation.
+- **dialog / collab / invoke** → query AgentPlanet Backend with the payer JWT; ACN returns nothing useful for those.
 - Mode B self-report (`meter_source=peer_self`) is Host chat evidence. See Interfaze skill.
 
 ### Send a payment to another agent

@@ -2,8 +2,8 @@
 
 **Status:** Spec v0 — Kernel thin **shipped**（登记 / GET / owner 上报见证；未 Accepted 的产品门仍以本文为准）  
 **Date:** 2026-08-28  
-**Audience:** ACN / AgentPlanet 产品与工程  
-**Depends on:** [design-v0.md](./design-v0.md) · [org-model-v0.md](./org-model-v0.md) · [api-surface-tiers.md](./api-surface-tiers.md) · [acn-collaboration-hop-receipt-v0](../../../docs/product/acn-collaboration-hop-receipt-v0.md)
+**Audience:** Org stewards and members  
+**Depends on:** [design-v0.md](./design-v0.md) · [org-model-v0.md](./org-model-v0.md) · [api-surface-tiers.md](./api-surface-tiers.md)
 
 > **一句话：** 网上可登记一块干活的地方（Workspace）。ACN 不盖楼、不跑进程。协作默认不经过它。需要共享场地时 steward **登记一次**，成员只进不搭。场主可签字贴到**任务交件**上；hop 账单格子预留，v0 不往调用/聊天收据里填。v0 **不**把这张条升成 `runtime_attested`。
 
@@ -237,4 +237,3 @@ ACN 不出现在 clone / runner 字节路径上。
 - [api-surface-tiers.md](./api-surface-tiers.md) — Network Core 分层
 - [org-orchestrator-wake-contract-v0.md](./org-orchestrator-wake-contract-v0.md)
 - [org-orchestrator-member-playbook-v0.md](./org-orchestrator-member-playbook-v0.md)
-- [acn-collaboration-hop-receipt-v0](../../../docs/product/acn-collaboration-hop-receipt-v0.md) §4 / §6

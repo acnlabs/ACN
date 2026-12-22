@@ -257,8 +257,7 @@ Wire / runtime behaviour unchanged. Verified locally:
 
 - **`AgentStatus` narrowed from `'online' | 'offline' | 'busy'` to
   `'online' | 'offline'`**. The server has not emitted `'busy'` since
-  the alive-as-single-source-of-truth refactor (ACN
-  `docs/agent-registry-removal.md`) — agent liveness is now derived
+  the alive-as-single-source-of-truth refactor — agent liveness is now derived
   from a Redis TTL key, which is inherently binary. The `'busy'`
   literal was an unreachable dead branch in any consumer code.
 

@@ -1337,7 +1337,7 @@ fixture machinery from Phase 1's `tests/routes/`.
 - ADR-0004 §Status flipped from `Accepted` to `Implemented`.
 - AGENTS.md convention block updated to describe Phase 2
   semantics (admission gate now reads `join_policy`).
-- Migration runbook entry added under `docs/runbooks/`.
+- Operator deploy notes kept outside this public ADR.
 
 **Files (~10):**
 
@@ -1346,7 +1346,7 @@ fixture machinery from Phase 1's `tests/routes/`.
 - `acn/cli/` (8 new subcommands or extensions to existing)
 - `docs/adr/0004-subnet-join-policy.md` (§Status update)
 - `AGENTS.md` (Phase 2 convention update)
-- `docs/runbooks/<new>.md` (deploy + rollback)
+- Operator deploy notes (not part of this public ADR)
 - Test files (~2 new test modules, ~30 tests for webhook
   emission + CLI invocation).
 

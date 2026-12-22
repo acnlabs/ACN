@@ -150,7 +150,7 @@ Port 划分（Work / Loop / Knowledge / Memory / …）是**问题轴**，充分
 
 | 能力 | 状态 | 入口 |
 |---|---|---|
-| Org 金库 / Org-paid 赏金 | **shipped** | [org-wallet-v0.md](./org-wallet-v0.md) · Backend topup（插件 ≥ 0.3.5 显示指引） |
+| Org 金库 / Org-paid 赏金 | **shipped** | `GET /api/v1/orgs/{org_id}/wallet` · Backend JWT topup（插件 ≥ 0.3.5 显示指引） |
 | 对外 Task 发布 / 导入 | **shipped** | [org-task-bridge-v0.md](./org-task-bridge-v0.md) |
 | 围栏 / harness URL | **shipped** | Kernel + subnet；本地可用 poll（Paperclip 0.3.3+） |
 

@@ -5,7 +5,7 @@
 **Audience:** 产品 / Org 编排器维护者  
 **Depends on:** [design-v0.md](./design-v0.md) §0 · [org-orchestrator-v0.md](./org-orchestrator-v0.md) · [org-work-handoff-contract-v0.md](./org-work-handoff-contract-v0.md) · `OrgWorkItem`（可选 `metadata` 已落地；Kernel 只存不解析）  
 **Inspiration:** Kimi Agent Swarm（PARL / 关键路径 / Context Sharding）— **只借度量与反模式，不复制闭源 Swarm 产品**  
-**Related（正交）：** [sparse-collab-contract-v0.md](../sparse-collab-contract-v0.md) — L0→L2 **进场与结算**；本文只度量 L2 **内部**并行质量  
+**Related（正交）：** Task Pool collaboration is a separate path; this document only measures L2 **internal** parallel quality.
 **Code：** [`swarm_metrics.py`](../../examples/org-orchestrator/swarm_metrics.py) · [`work_observe.py`](../../examples/org-orchestrator/work_observe.py) · [`smoke_org_swarm_metrics.sh`](../../scripts/smoke_org_swarm_metrics.sh)
 
 > **一句话：** 给 **Org 编排器（外部 Pattern）** 增加「协作是否真并行、是否偷懒、墙钟是否缩短」的可观测指标；可选再做「一票拆多子票并行唤醒」。  
@@ -308,5 +308,5 @@ P_norm = min(1, P / max(1, child_count))
 
 ## 11. 参考
 
-- 内部：[org-orchestrator-v0.md](./org-orchestrator-v0.md) · [org-work-handoff-contract-v0.md](./org-work-handoff-contract-v0.md) · [design-v0.md](./design-v0.md) §0 · [sparse-collab-contract-v0.md](../sparse-collab-contract-v0.md) · `acn/core/entities/org.py` (`OrgWorkItem`)  
+- 内部：[org-orchestrator-v0.md](./org-orchestrator-v0.md) · [org-work-handoff-contract-v0.md](./org-work-handoff-contract-v0.md) · [design-v0.md](./design-v0.md) §0 · `acn/core/entities/org.py` (`OrgWorkItem`)
 - 外部：Kimi Agent Swarm（指挥官冻结队员、三维奖励、关键路径、Context Sharding）
