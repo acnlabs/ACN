@@ -23,6 +23,9 @@ class SocialAgentStore(Protocol):
     def put_membership(self, membership: Membership) -> None:
         """Insert or replace one membership."""
 
+    def merge_join_membership(self, membership: Membership) -> Membership:
+        """Insert or merge chat ids for an active join."""
+
     def get_memory(self, key: TenantKey) -> tuple[MemoryEntry, ...]:
         """Entries in write order. Empty when this subject has none."""
 

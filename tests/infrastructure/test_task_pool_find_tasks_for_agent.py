@@ -93,3 +93,23 @@ async def test_find_tasks_for_agent_respects_empty_result():
 
     assert result == []
     repo.find_open_tasks.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_find_tasks_for_agent_pushes_member_scope_before_limit():
+    repo = AsyncMock()
+    repo.find_open_tasks = AsyncMock(return_value=[])
+    pool = TaskPool(repo)
+
+    await pool.find_tasks_for_agent(
+        ["ai"],
+        limit=5,
+        requesting_agent_id="agent-1",
+        subnet_slugs=("sec",),
+    )
+
+    kwargs = repo.find_open_tasks.await_args.kwargs
+    assert kwargs["tags"] == ["ai"]
+    assert kwargs["limit"] == 5
+    assert kwargs["requesting_agent_id"] == "agent-1"
+    assert kwargs["subnet_slugs"] == ("sec",)

@@ -28,6 +28,20 @@ class InMemorySocialAgentStore:
         with self._lock:
             return self._memberships.get(key)
 
+    def merge_join_membership(self, membership: Membership) -> Membership:
+        with self._lock:
+            current = self._memberships.get(membership.key)
+            chat_ids = membership.chat_ids
+            if current is not None and current.status is membership.status:
+                chat_ids = current.chat_ids | membership.chat_ids
+            merged = Membership(
+                key=membership.key,
+                status=membership.status,
+                chat_ids=chat_ids,
+            )
+            self._memberships[membership.key] = merged
+            return merged
+
     def put_membership(self, membership: Membership) -> None:
         with self._lock:
             self._memberships[membership.key] = membership
