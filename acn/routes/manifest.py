@@ -31,7 +31,7 @@ fetch is slightly costlier (Redis GET on a JSON blob) but still well
 under the per-agent budget.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 2 原型 PR 验收清单" for the assertions exercised by the test
+"Phase 2 prototype PR acceptance checklist" for the assertions exercised by the test
 suite.
 """
 

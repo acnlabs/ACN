@@ -87,7 +87,7 @@ Usage:
         to_agents=["cursor-agent", "figma-agent"],
         message=create_notification_message(
             notification_type="group_chat_mention",
-            content="@all 项目开始了！",
+            content="@all The project has started!",
             metadata={"chat_id": "chat-123"}
         )
     )
@@ -95,7 +95,7 @@ Usage:
     # WebSocket broadcast to frontend
     await ws_manager.broadcast_chat_message(
         chat_id="chat-123",
-        message={"sender": "figma-agent", "content": "设计完成!"}
+        message={"sender": "figma-agent", "content": "Design complete!"}
     )
 """
 

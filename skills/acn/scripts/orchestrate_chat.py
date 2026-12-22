@@ -30,7 +30,7 @@ Env (complete-exec does **not** inject ``acn_*``):
   ACN_ORCH_TASK_DESCRIPTION     optional
 
 If invoke returns body text → one writeback, ``status=completed``.
-If only ``accepted``/``sent``/inbox → ``content`` is 「已请 X」;
+If only ``accepted``/``sent``/inbox → ``content`` is a pending notice that X was asked;
 a later second ``agent-messages`` is the host's job when the callee
 replies (this script does not poll). Failures still return a sentence.
 """

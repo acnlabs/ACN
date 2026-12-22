@@ -15,7 +15,7 @@ the FastAPI app / Redis lifespan. These tests pin two contracts:
    ``policy_unknown_mode`` so an unexpected target response cannot
    inflate metric cardinality.
 
-See "Phase 1 metrics + audit 落点 (Step 2.5)" in
+See "Phase 1 metrics + audit placement (Step 2.5)" in
 docs/features/acn-communication-economic-model.md.
 """
 

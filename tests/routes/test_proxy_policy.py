@@ -22,7 +22,7 @@ contract without standing up the FastAPI app / Redis lifespan:
   break callers that haven't been wired yet,
 * the ``system:*`` namespace bypasses policy on this path too,
   matching the global exemption rule documented in
-  ``Phase 1 网关执行点决策``.
+  ``Phase 1 gateway enforcement-point decision``.
 
 Why we don't go through the full FastAPI route layer here:
     The routes layer test (``test_proxy_policy_routes.py``) covers the

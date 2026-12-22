@@ -12,7 +12,7 @@ Storage interactions are exercised directly in
 service to keep these tests focused on the route → service seam.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 2 原型 PR 验收清单 — 原型 PR #1" for the assertion list.
+"Phase 2 prototype PR acceptance checklist — prototype PR #1" for the assertion list.
 """
 
 from __future__ import annotations

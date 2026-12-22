@@ -16,7 +16,7 @@ Phase 2 PR #2 made ``check_inbound`` / ``check_inbound_or_raise``
 covered by the project-wide ``asyncio_mode = auto`` pytest setting.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 1 网关执行点决策" for the design rationale these tests guard.
+"Phase 1 gateway enforcement-point decision" for the design rationale these tests guard.
 """
 
 import pytest

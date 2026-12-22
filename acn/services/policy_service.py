@@ -25,7 +25,7 @@ Why a fully type-decoupled API:
   Redis / Postgres / Pydantic fixture.
 
 See docs/features/acn-communication-economic-model.md
-"Phase 1 网关执行点决策" for the full design rationale.
+"Phase 1 gateway enforcement-point decision" for the full design rationale.
 """
 
 from __future__ import annotations
