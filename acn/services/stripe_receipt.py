@@ -331,6 +331,8 @@ def channel_receipt_from_stripe(
         channel_succeeded=stripe_receipt.status.strip().lower() == STATUS_SUCCEEDED,
         payment_task_id=payment_task_id,
         task_id=task_id,
+        billing_transaction_id=ref,
         channel_target_ref=ref,
         amount_unit=stripe_receipt.currency,
+        channel_event_id=f"stripe:{ref}" if ref else None,
     )

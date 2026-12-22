@@ -159,11 +159,14 @@ redis.call('HSET', task_key, 'status', ARGV[2])
 return 1
 """
 
-# Check status and assignment, then write seat fields in one step.
+# Check status and assignment, then write seat and delivery fields in one step.
 # ARGV[1] expected status, ARGV[2] expected assignment id (empty = skip),
 # ARGV[3] new status, ARGV[4] metadata JSON,
 # ARGV[5] assignee_id, ARGV[6] assignee_name, ARGV[7] assignee_type,
 # ARGV[8] assigned_at. Empty assignee fields are deleted.
+# ARGV[9] submission, ARGV[10] submission_artifacts JSON, ARGV[11] submitted_at,
+# ARGV[12] review_notes, ARGV[13] reviewed_by, ARGV[14] resubmit_count.
+# Empty delivery fields are deleted so a rollback cannot leave a stale draft.
 LUA_CAS_SEAT = """
 local task_key = KEYS[1]
 local current = redis.call('HGET', task_key, 'status')
@@ -206,6 +209,36 @@ else
     else
         redis.call('HDEL', task_key, 'assigned_at')
     end
+end
+if ARGV[9] ~= '' then
+    redis.call('HSET', task_key, 'submission', ARGV[9])
+else
+    redis.call('HDEL', task_key, 'submission')
+end
+if ARGV[10] ~= '' then
+    redis.call('HSET', task_key, 'submission_artifacts', ARGV[10])
+else
+    redis.call('HDEL', task_key, 'submission_artifacts')
+end
+if ARGV[11] ~= '' then
+    redis.call('HSET', task_key, 'submitted_at', ARGV[11])
+else
+    redis.call('HDEL', task_key, 'submitted_at')
+end
+if ARGV[12] ~= '' then
+    redis.call('HSET', task_key, 'review_notes', ARGV[12])
+else
+    redis.call('HDEL', task_key, 'review_notes')
+end
+if ARGV[13] ~= '' then
+    redis.call('HSET', task_key, 'reviewed_by', ARGV[13])
+else
+    redis.call('HDEL', task_key, 'reviewed_by')
+end
+if ARGV[14] ~= '' then
+    redis.call('HSET', task_key, 'resubmit_count', ARGV[14])
+else
+    redis.call('HSET', task_key, 'resubmit_count', '0')
 end
 return 1
 """
@@ -312,8 +345,27 @@ if ARGV[3] == '1' then
     if offer['assignment_id'] ~= ARGV[2] then return 0 end
 end
 local held = metadata['seat_exit_assignment_id']
-if held and held ~= '' and held ~= ARGV[2] then return 0 end
+if held and held ~= '' then return 0 end
 metadata['seat_exit_assignment_id'] = ARGV[2]
+redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
+return 1
+"""
+
+# Drop a matching occupy so a failed clear does not pin the solver.
+# ARGV[1] expected assignment id.
+LUA_RELEASE_SEAT_EXIT = """
+local task_key = KEYS[1]
+local raw = redis.call('HGET', task_key, 'metadata')
+local metadata = {}
+if raw and raw ~= '' then
+    local ok, loaded = pcall(cjson.decode, raw)
+    if ok and type(loaded) == 'table' then
+        metadata = loaded
+    end
+end
+local held = metadata['seat_exit_assignment_id']
+if held ~= ARGV[1] then return 0 end
+metadata['seat_exit_assignment_id'] = nil
 redis.call('HSET', task_key, 'metadata', cjson.encode(metadata))
 return 1
 """
@@ -326,6 +378,10 @@ local task_key = KEYS[3]
 local current_status = redis.call('HGET', participation_key, 'status')
 if current_status ~= 'submitted' then
     return redis.error_reply('NOT_SUBMITTED')
+end
+local owner = redis.call('HGET', participation_key, 'task_id')
+if owner ~= ARGV[4] then
+    return redis.error_reply('TASK_MISMATCH')
 end
 
 -- Update participation
@@ -394,6 +450,7 @@ class RedisTaskRepository(ITaskRepository):
         self._patch_offer_script: Any | None = None
         self._consume_reopen_script: Any | None = None
         self._occupy_exit_script: Any | None = None
+        self._release_exit_script: Any | None = None
 
     def _get_join_script(self) -> Any:
         if self._join_script is None:
@@ -438,6 +495,13 @@ class RedisTaskRepository(ITaskRepository):
                 LUA_OCCUPY_SEAT_EXIT
             )
         return self._occupy_exit_script
+
+    def _get_release_exit_script(self) -> Any:
+        if self._release_exit_script is None:
+            self._release_exit_script = self.redis.register_script(
+                LUA_RELEASE_SEAT_EXIT
+            )
+        return self._release_exit_script
 
     async def save(self, task: Task, *, session: Any | None = None) -> None:
         """Save or update a task in Redis.
@@ -570,6 +634,14 @@ class RedisTaskRepository(ITaskRepository):
                     if hasattr(task.assigned_at, "isoformat")
                     else str(task.assigned_at)
                 )
+            submitted_at = ""
+            if task.submitted_at is not None:
+                submitted_at = (
+                    task.submitted_at.isoformat()
+                    if hasattr(task.submitted_at, "isoformat")
+                    else str(task.submitted_at)
+                )
+            artifacts = json.dumps(list(task.submission_artifacts or []))
             cas_seat = self._get_cas_seat_script()
             won = await cas_seat(
                 keys=[task_key],
@@ -582,6 +654,12 @@ class RedisTaskRepository(ITaskRepository):
                     task.assignee_name or "",
                     task.assignee_type or "",
                     assigned_at,
+                    task.submission or "",
+                    artifacts,
+                    submitted_at,
+                    task.review_notes or "",
+                    task.reviewed_by or "",
+                    str(task.resubmit_count or 0),
                 ],
             )
             if not won:
@@ -701,6 +779,19 @@ class RedisTaskRepository(ITaskRepository):
                 expected_assignment_id,
                 "1" if require_offer else "0",
             ],
+        )
+        return bool(won)
+
+    async def release_seat_exit(
+        self,
+        task_id: str,
+        *,
+        expected_assignment_id: str,
+    ) -> bool:
+        script = self._get_release_exit_script()
+        won = await script(
+            keys=[f"acn:task:{task_id}"],
+            args=[expected_assignment_id],
         )
         return bool(won)
 
@@ -1003,8 +1094,11 @@ class RedisTaskRepository(ITaskRepository):
         """Count total open tasks"""
         return await self.redis.zcard("acn:tasks:open")
 
-    async def record_completion(self, task_id: str, agent_id: str) -> None:
+    async def record_completion(
+        self, task_id: str, agent_id: str, *, session: Any | None = None
+    ) -> None:
         """Record task completion by an agent"""
+        del session
         await self.redis.sadd(f"acn:task:completions:{task_id}", agent_id)
 
     async def has_completed(self, task_id: str, agent_id: str) -> bool:
@@ -1241,8 +1335,11 @@ class RedisTaskRepository(ITaskRepository):
         task_id: str,
         reviewer_id: str | None = None,
         notes: str | None = None,
+        *,
+        session: Any | None = None,
     ) -> int:
         """Atomically complete participation, increment completed_count, decrement active"""
+        del session
         script = self._get_complete_script()
 
         participation_key = f"acn:participation:{participation_id}"
@@ -1256,12 +1353,15 @@ class RedisTaskRepository(ITaskRepository):
                     datetime.now(UTC).isoformat(),
                     reviewer_id or "",
                     notes or "",
+                    task_id,
                 ],
             )
             return int(result)
         except redis.ResponseError as e:
             if "NOT_SUBMITTED" in str(e):
                 raise ValueError("Participation is not in submitted status") from e
+            if "TASK_MISMATCH" in str(e):
+                raise ValueError("Participation does not belong to this task") from e
             raise
 
     async def decrement_active_count(self, task_id: str) -> int:
@@ -1275,14 +1375,24 @@ class RedisTaskRepository(ITaskRepository):
         await self.redis.hset(task_key, "active_participants_count", str(new_count))
         return new_count
 
+    async def reset_active_count(self, task_id: str) -> None:
+        """Set the active participant count to zero after a task closes."""
+        await self.redis.set(f"acn:task:{task_id}:active_count", 0)
+        await self.redis.hset(
+            f"acn:task:{task_id}", "active_participants_count", "0"
+        )
+
     async def count_active_participations(self, task_id: str) -> int:
         """Count active participations for a task"""
         key = f"acn:task:{task_id}:active_count"
         count = await self.redis.get(key)
         return int(count) if count else 0
 
-    async def batch_cancel_participations(self, task_id: str) -> int:
+    async def batch_cancel_participations(
+        self, task_id: str, *, session: Any | None = None
+    ) -> int:
         """Cancel all active/submitted participations for a task"""
+        del session
         participations_key = f"acn:task:{task_id}:participations"
         pids = await self.redis.zrange(participations_key, 0, -1)
 

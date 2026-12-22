@@ -45,7 +45,11 @@ from acn.services.google_pay_receipt import (
 from acn.services.ledger_service import LedgerService
 from acn.services.payment_charge_guard import (
     PaymentAlreadyCharged,
+    PaymentChargeOccupied,
+    PaymentNotChargeable,
+    occupy_payment_charge,
     refuse_if_already_paid,
+    release_payment_charge,
 )
 from acn.services.payment_order_binding import (
     OrderBindingRejected,
@@ -54,6 +58,11 @@ from acn.services.payment_order_binding import (
     bind_refund_to_original_payment,
     bind_to_payment_task,
     remaining_refundable_amount,
+)
+from acn.services.payment_refund_guard import (
+    RefundCapacityExceeded,
+    release_refund_capacity,
+    reserve_refund_capacity,
 )
 
 from .discovery import (
@@ -215,6 +224,7 @@ class UcpProtocol:
                 checkout=checkout,
                 payment_task_id=payment_task_id,
                 reason=str(exc),
+                persist_checkout=False,
             )
         stored = await self._ledger.get_entry(key)
         if stored is not None and stored.status in (
@@ -225,6 +235,21 @@ class UcpProtocol:
                 raise UcpRejected("idempotency_key_conflict")
             if stored.direction is LedgerDirection.CREDIT:
                 raise UcpRejected("refund_entry_is_not_payment")
+            repaired = task
+            if stored.status is LedgerEntryStatus.SUCCEEDED:
+                repaired = await self._attach_event(
+                    task,
+                    status=self._status_without_downgrade(
+                        task.status, PaymentTaskStatus.PAYMENT_CONFIRMED
+                    ),
+                    discovery=None,
+                    checkout=checkout,
+                    after_sales=None,
+                    verdict="accepted",
+                    payment_ref=(
+                        stored.billing_transaction_id or stored.channel_target_ref
+                    ),
+                )
             return UcpSettlement(
                 verdict=(
                     "accepted"
@@ -234,7 +259,7 @@ class UcpProtocol:
                 discovery=None,
                 checkout=checkout,
                 after_sales=None,
-                payment_task=task,
+                payment_task=repaired,
                 ledger_entry=stored,
                 channel=LedgerChannel.GOOGLE_PAY,
                 settlement_destination=SETTLEMENT_DESTINATION,
@@ -248,7 +273,7 @@ class UcpProtocol:
             await refuse_if_already_paid(
                 self._ledger, task, idempotency_key=key
             )
-        except PaymentAlreadyCharged as exc:
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
             raise UcpRejected(str(exc)) from exc
         await self._attach_event(
             task,
@@ -269,9 +294,18 @@ class UcpProtocol:
 
         if self._google_pay is None:
             raise UcpRejected("google_pay_channel_required")
+        try:
+            await occupy_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+        except PaymentChargeOccupied as exc:
+            raise UcpRejected(str(exc)) from exc
 
         authority = await self._google_pay.retrieve_receipt(pay_id)
         if authority is None:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             return await self._fail_without_success(
                 checkout=checkout,
                 payment_task_id=payment_task_id,
@@ -286,6 +320,9 @@ class UcpProtocol:
                 channel="google_pay",
             )
         except OrderBindingRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             return await self._fail_without_success(
                 checkout=checkout,
                 payment_task_id=payment_task_id,
@@ -307,16 +344,23 @@ class UcpProtocol:
             billing_transaction_id=pay_id,
             channel_target_ref=pay_id,
             amount_unit=task.currency.strip().lower(),
+            channel_event_id=f"google_pay:{pay_id}",
         )
-        return await self._park_and_backfill(
-            checkout=checkout,
-            after_sales=None,
-            receipt=receipt,
-            payment_task_id=payment_task_id,
-            payment_ref=pay_id,
-            now=moment,
-            confirm_original=True,
-        )
+        try:
+            return await self._park_and_backfill(
+                checkout=checkout,
+                after_sales=None,
+                receipt=receipt,
+                payment_task_id=payment_task_id,
+                payment_ref=pay_id,
+                now=moment,
+                confirm_original=True,
+            )
+        except Exception:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+            raise
 
     async def settle_after_sales(
         self,
@@ -344,6 +388,7 @@ class UcpProtocol:
 
         after_sales = parse_after_sales(order_payload)
         original = await self._require_task(payment_task_id)
+        self._bind_after_sales_order(original, after_sales)
         original_status = original.status
         original_payment = await self._require_original_payment(original)
         remaining = await self._remaining_refundable(
@@ -394,7 +439,6 @@ class UcpProtocol:
                 ),
             )
 
-        self._bind_after_sales_order(original, after_sales)
         await self._attach_event(
             original,
             status=original_status,
@@ -435,11 +479,35 @@ class UcpProtocol:
 
         if self._google_pay is None:
             raise UcpRejected("google_pay_channel_required")
+        reserve_amount = after_sales.amount or remaining
+        try:
+            bind_refund_to_original_payment(
+                original,
+                refund_amount=reserve_amount,
+                currency=after_sales.currency,
+                remaining_amount=remaining,
+                channel="google_pay",
+            )
+        except OrderBindingRejected as exc:
+            raise UcpRejected(str(exc)) from exc
+        try:
+            await reserve_refund_capacity(
+                self._payment_tasks.redis,
+                payment_task_id,
+                key,
+                amount=reserve_amount,
+                original_amount=original_payment.amount,
+            )
+        except RefundCapacityExceeded as exc:
+            raise UcpRejected(str(exc)) from exc
         authority = await self._google_pay.retrieve_refund(rid)
         if authority is None or authority.status.strip().lower() in {
             STATUS_REFUND_PENDING,
             "pending",
         }:
+            await release_refund_capacity(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             return await self._after_sales_pending(
                 after_sales=after_sales,
                 payment_task_id=payment_task_id,
@@ -450,8 +518,14 @@ class UcpProtocol:
 
         amount = after_sales.amount or authority.amount
         if after_sales.amount and not amounts_match(after_sales.amount, authority.amount):
+            await release_refund_capacity(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             raise UcpRejected("amount_mismatch")
         if authority.currency.strip().lower() != after_sales.currency:
+            await release_refund_capacity(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             raise UcpRejected("currency_mismatch")
         try:
             bind_refund_to_original_payment(
@@ -462,6 +536,9 @@ class UcpProtocol:
                 channel="google_pay",
             )
         except OrderBindingRejected as exc:
+            await release_refund_capacity(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             raise UcpRejected(str(exc)) from exc
         receipt = channel_receipt_from_google_pay(
             idempotency_key=key,
@@ -479,6 +556,7 @@ class UcpProtocol:
             billing_transaction_id=rid,
             channel_target_ref=rid,
             amount_unit=after_sales.currency,
+            channel_event_id=f"google_pay:{rid}",
         )
         result = await self._park_and_backfill(
             checkout=None,
@@ -558,13 +636,14 @@ class UcpProtocol:
         checkout: UcpCheckout,
         payment_task_id: str,
         reason: str,
+        persist_checkout: bool = True,
     ) -> UcpSettlement:
         current = await self._require_task(payment_task_id)
         task = await self._attach_event(
             current,
             status=self._status_without_downgrade(current.status, PaymentTaskStatus.PAYMENT_FAILED),
             discovery=None,
-            checkout=checkout,
+            checkout=checkout if persist_checkout else None,
             after_sales=None,
             verdict="failed",
         )
@@ -802,7 +881,11 @@ class UcpProtocol:
                 continue
             if row.direction is not LedgerDirection.CREDIT:
                 continue
-            if row.status is not LedgerEntryStatus.SUCCEEDED:
+            if row.status not in {
+                LedgerEntryStatus.SUCCEEDED,
+                LedgerEntryStatus.AWAITING_RECEIPT,
+                LedgerEntryStatus.RECEIPT_UNFILLED,
+            }:
                 continue
             try:
                 refunded += Decimal(normalize_amount(row.amount))

@@ -29,8 +29,20 @@ class PaymentChargeOccupied(ValueError):
     """Another charge attempt already holds this payment task."""
 
 
+class PaymentNotChargeable(ValueError):
+    """This payment task cannot start or resume a charge."""
+
+
+class PaymentIdentityConflict(ValueError):
+    """The same attempt key was reused with a different checkout identity."""
+
+
 def _occupy_key(payment_task_id: str) -> str:
     return f"acn:payment:charge:{payment_task_id}"
+
+
+def _identity_key(payment_task_id: str, attempt_key: str) -> str:
+    return f"acn:payment:charge-id:{payment_task_id}:{attempt_key}"
 
 
 async def succeeded_debit_for_task(
@@ -54,6 +66,10 @@ async def refuse_if_already_paid(
     idempotency_key: str,
 ) -> None:
     """Refuse a new charge when this task already succeeded."""
+    if task.status is PaymentTaskStatus.CANCELLED:
+        raise PaymentNotChargeable("payment_cancelled")
+    if task.status is PaymentTaskStatus.REFUNDED:
+        raise PaymentNotChargeable("payment_refunded")
     paid = await succeeded_debit_for_task(ledger, task.task_id)
     if paid is not None and paid.idempotency_key != idempotency_key:
         raise PaymentAlreadyCharged("payment_already_succeeded")
@@ -84,6 +100,33 @@ async def occupy_payment_charge(
     if current == attempt_key:
         return
     raise PaymentChargeOccupied("payment_charge_in_progress")
+
+
+async def bind_charge_identity(
+    redis: object,
+    payment_task_id: str,
+    attempt_key: str,
+    identity: str,
+) -> None:
+    """Bind the first checkout or challenge identity to this attempt key."""
+    token = identity.strip()
+    if not token:
+        raise PaymentIdentityConflict("payment_identity_conflict")
+    key = _identity_key(payment_task_id, attempt_key)
+    created = await redis.set(  # type: ignore[attr-defined]
+        key,
+        token,
+        nx=True,
+        ex=_OCCUPY_TTL_SECONDS,
+    )
+    if created:
+        return
+    current = await redis.get(key)  # type: ignore[attr-defined]
+    if isinstance(current, bytes):
+        current = current.decode()
+    if current == token:
+        return
+    raise PaymentIdentityConflict("payment_identity_conflict")
 
 
 async def release_payment_charge(

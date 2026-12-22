@@ -43,6 +43,7 @@ from acn.services.on_chain_receipt import (
 from acn.services.payment_charge_guard import (
     PaymentAlreadyCharged,
     PaymentChargeOccupied,
+    PaymentNotChargeable,
     occupy_payment_charge,
     refuse_if_already_paid,
     release_payment_charge,
@@ -181,6 +182,10 @@ class MachinePaymentsProtocol:
         ):
             if stored.payment_task_id and stored.payment_task_id != payment_task_id:
                 raise MachinePaymentRejected("idempotency_key_conflict")
+            if stored.direction is LedgerDirection.CREDIT:
+                raise MachinePaymentRejected("refund_entry_is_not_payment")
+            if stored.channel not in {LedgerChannel.STRIPE, LedgerChannel.ON_CHAIN}:
+                raise MachinePaymentRejected("refund_entry_is_not_payment")
             return MachinePaymentSettlement(
                 verdict=(
                     "accepted"
@@ -205,11 +210,30 @@ class MachinePaymentsProtocol:
             )
         try:
             await refuse_if_already_paid(self._ledger, task, idempotency_key=key)
-        except PaymentAlreadyCharged as exc:
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
             raise MachinePaymentRejected(str(exc)) from exc
+        stored_challenge = str(
+            (task.task_metadata or {}).get("challenge_id") or ""
+        ).strip()
+        if stored_challenge and stored_challenge != challenge.challenge_id:
+            raise MachinePaymentRejected("challenge_mismatch")
+        try:
+            await occupy_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+        except PaymentChargeOccupied as exc:
+            raise MachinePaymentRejected(str(exc)) from exc
+        pending_status = task.status
+        if pending_status not in {
+            PaymentTaskStatus.PAYMENT_CONFIRMED,
+            PaymentTaskStatus.PAYMENT_RELEASED,
+            PaymentTaskStatus.TASK_COMPLETED,
+            PaymentTaskStatus.CANCELLED,
+        }:
+            pending_status = PaymentTaskStatus.PAYMENT_PENDING
         await self._attach_event(
             task,
-            status=PaymentTaskStatus.PAYMENT_PENDING,
+            status=pending_status,
             challenge=challenge,
             credential=credential,
             verdict="parsed",
@@ -261,10 +285,6 @@ class MachinePaymentsProtocol:
             raise MachinePaymentRejected(str(exc)) from exc
         amount, currency = task.amount, task.currency
         try:
-            await occupy_payment_charge(self._payment_tasks.redis, payment_task_id, idempotency_key)
-        except PaymentChargeOccupied as exc:
-            raise MachinePaymentRejected(str(exc)) from exc
-        try:
             charged = await self._stripe_authority.charge_off_session(
                 amount=amount,
                 currency=currency,
@@ -304,6 +324,7 @@ class MachinePaymentsProtocol:
             billing_transaction_id=receipt.billing_transaction_id,
             channel_target_ref=receipt.channel_target_ref,
             amount_unit=task.currency.strip().lower(),
+            channel_event_id=receipt.channel_event_id,
         )
         # Payload success bits are discarded by LedgerService.
         receipt = _force_payload_claim(receipt, claimed=True)

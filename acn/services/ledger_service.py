@@ -458,6 +458,7 @@ class LedgerService:
         idempotency_key: str,
         now: datetime | None = None,
         session: Any | None = None,
+        receipt_id: str | None = None,
     ) -> LedgerEntry | None:
         """Mark the settlement row succeeded after the channel reported success.
 
@@ -487,9 +488,9 @@ class LedgerService:
             channel_succeeded=True,
             custody_account_id=stored.custody_account_id,
             payment_task_id=stored.payment_task_id,
-            billing_transaction_id=stored.billing_transaction_id,
+            billing_transaction_id=receipt_id or stored.billing_transaction_id,
             task_id=stored.task_id,
-            channel_target_ref=stored.channel_target_ref,
+            channel_target_ref=receipt_id or stored.channel_target_ref,
             amount_unit=stored.amount_unit,
             account_identifier=stored.account_identifier,
             channel_event_id=stored.channel_event_id,

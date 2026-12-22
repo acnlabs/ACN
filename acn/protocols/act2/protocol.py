@@ -44,6 +44,7 @@ from acn.services.ledger_service import LedgerService
 from acn.services.payment_charge_guard import (
     PaymentAlreadyCharged,
     PaymentChargeOccupied,
+    PaymentNotChargeable,
     occupy_payment_charge,
     refuse_if_already_paid,
     release_payment_charge,
@@ -170,6 +171,10 @@ class Act2Protocol:
         ):
             if stored.payment_task_id and stored.payment_task_id != payment_task_id:
                 raise Act2Rejected("idempotency_key_conflict")
+            if stored.direction is LedgerDirection.CREDIT:
+                raise Act2Rejected("refund_entry_is_not_payment")
+            if stored.channel is not LedgerChannel.ALIPAY:
+                raise Act2Rejected("refund_entry_is_not_payment")
             task = await self._finalize_terminal_retry(
                 grant=grant,
                 stored=stored,
@@ -196,7 +201,7 @@ class Act2Protocol:
             await refuse_if_already_paid(
                 self._ledger, task, idempotency_key=key
             )
-        except PaymentAlreadyCharged as exc:
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
             raise Act2Rejected(str(exc)) from exc
         try:
             bind_to_payment_task(
@@ -535,23 +540,37 @@ class Act2Protocol:
         payment_task_id: str,
     ) -> PaymentTask:
         """Re-enter usage and task status after a terminal ledger row."""
+        current = await self._require_task(payment_task_id)
+        stored_delegation = str(
+            (current.task_metadata or {}).get("delegation_id") or ""
+        ).strip()
+        if stored_delegation and grant.delegation_id != stored_delegation:
+            raise Act2Rejected("delegation_mismatch")
         if stored.status is LedgerEntryStatus.SUCCEEDED:
-            if self._grants is not None and grant.delegation_id:
+            usage_id = stored_delegation or grant.delegation_id
+            if self._grants is not None and usage_id:
                 await self._grants.record_delegation_usage(
-                    grant.delegation_id,
+                    usage_id,
                     stored.amount,
                     transaction_id=(
                         stored.billing_transaction_id or stored.idempotency_key
                     ),
                 )
+            keep_status = current.status
+            if keep_status not in {
+                PaymentTaskStatus.PAYMENT_RELEASED,
+                PaymentTaskStatus.TASK_COMPLETED,
+                PaymentTaskStatus.REFUNDED,
+            }:
+                keep_status = PaymentTaskStatus.PAYMENT_CONFIRMED
             return await self._attach_event(
-                await self._require_task(payment_task_id),
-                status=PaymentTaskStatus.PAYMENT_CONFIRMED,
+                current,
+                status=keep_status,
                 grant=grant,
                 verdict="accepted",
                 payment_ref=stored.billing_transaction_id,
             )
-        return await self._require_task(payment_task_id)
+        return current
 
     async def _require_task(self, payment_task_id: str) -> PaymentTask:
         task = await self._payment_tasks.get_task(payment_task_id)

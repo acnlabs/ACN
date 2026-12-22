@@ -119,8 +119,24 @@ class ITaskRepository(ABC):
         Conditions: in-progress, not submitted, matching assignment, and
         when ``require_offer`` is true a current offer bound to this
         applicant and assignment. Writes ``seat_exit_assignment_id`` and
-        leaves status unchanged. A retry that already occupies the same
-        assignment succeeds. Returns False when a condition failed.
+        leaves status unchanged. A second occupy of the same assignment
+        fails so only the winner may clear escrow. Returns False when a
+        condition failed.
+        """
+        pass
+
+    @abstractmethod
+    async def release_seat_exit(
+        self,
+        task_id: str,
+        *,
+        expected_assignment_id: str,
+    ) -> bool:
+        """Drop ``seat_exit_assignment_id`` when it still matches this assignment.
+
+        Used after an explicit escrow-clear failure so the solver can submit
+        again. Returns False when the occupy mark is already gone or belongs
+        to another assignment.
         """
         pass
 
@@ -234,7 +250,9 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
-    async def record_completion(self, task_id: str, agent_id: str) -> None:
+    async def record_completion(
+        self, task_id: str, agent_id: str, *, session: Any | None = None
+    ) -> None:
         """Record task completion by an agent"""
         pass
 
@@ -355,6 +373,8 @@ class ITaskRepository(ABC):
         task_id: str,
         reviewer_id: str | None = None,
         notes: str | None = None,
+        *,
+        session: Any | None = None,
     ) -> int:
         """
         Atomically mark participation as completed, increment completed_count,
@@ -374,7 +394,9 @@ class ITaskRepository(ABC):
         pass
 
     @abstractmethod
-    async def batch_cancel_participations(self, task_id: str) -> int:
+    async def batch_cancel_participations(
+        self, task_id: str, *, session: Any | None = None
+    ) -> int:
         """
         Cancel all active/submitted participations for a task (used when task is cancelled).
 
@@ -394,4 +416,9 @@ class ITaskRepository(ABC):
         Returns:
             New active count (>= 0)
         """
+        pass
+
+    @abstractmethod
+    async def reset_active_count(self, task_id: str) -> None:
+        """Set the active participant count to zero after a task closes."""
         pass

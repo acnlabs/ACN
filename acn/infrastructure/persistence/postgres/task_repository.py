@@ -402,11 +402,15 @@ class PostgresTaskRepository(ITaskRepository):
                     == expected_assignment_id
                 )
             if task.status == TaskStatus.SUBMITTED:
-                stmt = stmt.where(TaskModel.submitted_at.is_(None)).where(
+                stmt = stmt.where(
                     TaskModel.task_metadata["extra_metadata"][
                         "seat_exit_assignment_id"
                     ].astext.is_(None)
                 )
+                if expected_status == TaskStatus.IN_PROGRESS:
+                    stmt = stmt.where(TaskModel.submitted_at.is_(None))
+                elif expected_status == TaskStatus.REJECTED:
+                    stmt = stmt.where(TaskModel.submitted_at.is_not(None))
             result = await sess.execute(
                 stmt.values(
                     mode=model.mode,
@@ -508,9 +512,29 @@ class PostgresTaskRepository(ITaskRepository):
                 if offer.get("assignment_id") != expected_assignment_id:
                     return False
             held = bag.get("seat_exit_assignment_id")
-            if isinstance(held, str) and held and held != expected_assignment_id:
+            if isinstance(held, str) and held:
                 return False
             bag["seat_exit_assignment_id"] = expected_assignment_id
+            meta["extra_metadata"] = bag
+            row.task_metadata = meta
+            return True
+
+    async def release_seat_exit(
+        self,
+        task_id: str,
+        *,
+        expected_assignment_id: str,
+    ) -> bool:
+        async with self._session_scope(None) as sess:
+            row = await sess.get(TaskModel, task_id, with_for_update=True)
+            if row is None:
+                return False
+            meta = dict(row.task_metadata or {})
+            bag = dict(meta.get("extra_metadata") or {})
+            held = bag.get("seat_exit_assignment_id")
+            if held != expected_assignment_id:
+                return False
+            bag.pop("seat_exit_assignment_id", None)
             meta["extra_metadata"] = bag
             row.task_metadata = meta
             return True
@@ -775,8 +799,11 @@ class PostgresTaskRepository(ITaskRepository):
             )
             return result.scalar() or 0
 
-    async def record_completion(self, task_id: str, agent_id: str) -> None:
+    async def record_completion(
+        self, task_id: str, agent_id: str, *, session: Any | None = None
+    ) -> None:
         """Track which agents have completed this task (uses Redis Set for fast lookups)."""
+        del session
         await self._redis.sadd(self._completions_key(task_id), agent_id)
 
     async def has_completed(self, task_id: str, agent_id: str) -> bool:
@@ -1009,49 +1036,55 @@ class PostgresTaskRepository(ITaskRepository):
         task_id: str,
         reviewer_id: str | None = None,
         notes: str | None = None,
+        *,
+        session: Any | None = None,
     ) -> int:
         now_iso = datetime.now(UTC).isoformat()
-        async with self._session_factory() as session:
-            async with session.begin():
-                result = await session.execute(
-                    select(ParticipationModel)
-                    .where(ParticipationModel.participation_id == participation_id)
-                    .with_for_update()
-                )
-                row = result.scalar_one_or_none()
-                if not row:
-                    raise ValueError("NOT_FOUND")
-                if row.status != ParticipationStatus.SUBMITTED.value:
-                    raise ValueError("NOT_SUBMITTED")
+        async with self._session_scope(session) as sess:
+            result = await sess.execute(
+                select(ParticipationModel)
+                .where(ParticipationModel.participation_id == participation_id)
+                .with_for_update()
+            )
+            row = result.scalar_one_or_none()
+            if not row:
+                raise ValueError("NOT_FOUND")
+            if row.status != ParticipationStatus.SUBMITTED.value:
+                raise ValueError("NOT_SUBMITTED")
+            if row.task_id != task_id:
+                raise ValueError("TASK_MISMATCH")
 
-                row.status = ParticipationStatus.COMPLETED.value
-                row.completed_at = datetime.fromisoformat(now_iso)
+            row.status = ParticipationStatus.COMPLETED.value
+            row.completed_at = datetime.fromisoformat(now_iso)
 
-                # Atomically increment completed_count at the DB level to prevent
-                # race conditions when multiple completions occur concurrently.
-                count_result = await session.execute(
-                    update(TaskModel)
-                    .where(TaskModel.task_id == task_id)
-                    .values(completed_count=TaskModel.completed_count + 1)
-                    .returning(TaskModel.completed_count)
-                )
-                new_count = count_result.scalar() or 1
+            # Atomically increment completed_count at the DB level to prevent
+            # race conditions when multiple completions occur concurrently.
+            count_result = await sess.execute(
+                update(TaskModel)
+                .where(TaskModel.task_id == task_id)
+                .values(completed_count=TaskModel.completed_count + 1)
+                .returning(TaskModel.completed_count)
+            )
+            new_count = count_result.scalar() or 1
 
-        # Decrement Redis active counter
-        key = self._active_count_key(task_id)
-        new_val = await self._redis.decr(key)
-        if new_val < 0:
-            await self._redis.set(key, 0)
+        if session is None:
+            # Decrement Redis active counter after the owned commit.
+            key = self._active_count_key(task_id)
+            new_val = await self._redis.decr(key)
+            if new_val < 0:
+                await self._redis.set(key, 0)
 
         return new_count
 
     async def count_active_participations(self, task_id: str) -> int:
         return int(await self._redis.get(self._active_count_key(task_id)) or 0)
 
-    async def batch_cancel_participations(self, task_id: str) -> int:
+    async def batch_cancel_participations(
+        self, task_id: str, *, session: Any | None = None
+    ) -> int:
         now = datetime.now(UTC)
-        async with self._session_factory() as session:
-            result = await session.execute(
+        async with self._session_scope(session) as sess:
+            result = await sess.execute(
                 select(ParticipationModel).where(
                     ParticipationModel.task_id == task_id,
                     ParticipationModel.status.in_(
@@ -1063,10 +1096,9 @@ class PostgresTaskRepository(ITaskRepository):
             for row in rows:
                 row.status = ParticipationStatus.CANCELLED.value
                 row.cancelled_at = now
-            await session.commit()
 
         count = len(rows)
-        if count:
+        if count and session is None:
             await self._redis.set(self._active_count_key(task_id), 0)
         return count
 
@@ -1077,3 +1109,6 @@ class PostgresTaskRepository(ITaskRepository):
             await self._redis.set(key, 0)
             return 0
         return new_val
+
+    async def reset_active_count(self, task_id: str) -> None:
+        await self._redis.set(self._active_count_key(task_id), 0)

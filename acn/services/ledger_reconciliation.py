@@ -552,7 +552,18 @@ class LedgerReconciliationJob:
             flagged.extend(new_flagged)
             channel_runs.append(_channel_run(listing, period_text, due=True, skip_reason=None))
 
-        # Old rows without a determined account stay unmatched and unsuspended.
+        # Rows with no account cannot join an account listing. Flag them
+        # so they stay visible for backfill instead of disappearing.
+        for entry in seen_unscoped.values():
+            flagged.append(
+                MismatchFlag(
+                    entry_id=entry.entry_id,
+                    channel=entry.channel_type,
+                    reason="missing_account_identifier",
+                    flagged_at=now,
+                    routed="unrouted",
+                )
+            )
         del seen_unscoped
 
         logger.info(

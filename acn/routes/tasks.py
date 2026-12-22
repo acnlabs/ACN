@@ -31,7 +31,10 @@ from ..core.errors import ACN_DEFAULT_RESPONSES, ACNHTTPError, ErrorCode
 from ..core.exceptions import AgentNotFoundException
 from ..core.validators import check_dict_size_64k
 from ..services import TaskNotFoundException, TaskService, TaskStatusConflict
-from ..services.board_access_client import check_private_board_access
+from ..services.board_access_client import (
+    check_private_board_access,
+    check_public_board,
+)
 from ..services.task_parent import ParentTaskConflict, resolve_parent_task_id
 from ..services.task_service import EscrowClearFailed, EscrowSubmitFailed
 from .dependencies import (  # type: ignore[import-untyped]
@@ -618,31 +621,50 @@ class SeatReleaseRequest(BaseModel):
 _TASK_METADATA_REDACT_KEYS = frozenset({"harness_secret"})
 
 
-async def _assert_private_board_access(subnet_slug: str | None, task_id: str, caller_id: str | None) -> None:
+async def _assert_private_board_access(
+    subnet_slug: str | None, task_id: str, caller_id: str | None
+) -> None:
     if not subnet_slug or not subnet_slug.startswith("board:"):
         return
-    if caller_id:
-        async with httpx.AsyncClient() as client:
-            if await check_private_board_access(
-                client,
-                settings.backend_url,
-                settings.backend_internal_api_token or settings.internal_api_token,
-                subnet_slug.removeprefix("board:"),
-                caller_id,
-            ):
-                return
+    board_id = subnet_slug.removeprefix("board:")
+    token = settings.backend_internal_api_token or settings.internal_api_token
+    async with httpx.AsyncClient() as client:
+        if await check_public_board(
+            client, settings.backend_url, token, board_id
+        ):
+            return
+        if caller_id and await check_private_board_access(
+            client,
+            settings.backend_url,
+            token,
+            board_id,
+            caller_id,
+        ):
+            return
     raise ACNHTTPError(ErrorCode.TASK_NOT_FOUND, 404, details={"task_id": task_id})
 
 
-async def _scope_slug_for_access(task_service: TaskService, task) -> str | None:
-    """Return the root board or subnet slug used for access checks."""
+def _slug_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+async def _scope_slugs_for_access(task_service: TaskService, task) -> list[str]:
+    """Return every board or subnet slug the caller must be allowed to see.
+
+    A child keeps its own slug. A public root does not erase a private child.
+    A child with no slug of its own uses the root slug.
+    """
+    slugs: list[str] = []
+    own = _slug_text(getattr(task, "subnet_slug", None))
+    if own:
+        slugs.append(own)
     parent_id = getattr(task, "parent_task_id", None)
     if isinstance(parent_id, str) and parent_id:
         root = await task_service.resolve_root_task(task)
-    else:
-        root = task
-    slug = getattr(root, "subnet_slug", None)
-    return slug if isinstance(slug, str) else None
+        root_slug = _slug_text(getattr(root, "subnet_slug", None))
+        if root_slug and root_slug not in slugs:
+            slugs.append(root_slug)
+    return slugs
 
 
 async def _assert_task_scope_access(
@@ -650,12 +672,23 @@ async def _assert_task_scope_access(
     task,
     caller_id: str | None,
 ) -> None:
-    """Authorize against the root task's board or subnet, not the child's own slug."""
-    slug = await _scope_slug_for_access(task_service, task)
+    """Require access to the task's own scope and, when present, the root scope."""
+    try:
+        slugs = await _scope_slugs_for_access(task_service, task)
+    except (TaskNotFoundException, TaskTreeError) as exc:
+        raise ACNHTTPError(
+            ErrorCode.VALIDATION_FAILED
+            if isinstance(exc, TaskTreeError)
+            else ErrorCode.TASK_NOT_FOUND,
+            422 if isinstance(exc, TaskTreeError) else 404,
+            details={"task_id": getattr(task, "task_id", "") or ""},
+        ) from exc
     task_id = getattr(task, "task_id", None)
     task_id_text = task_id if isinstance(task_id, str) else ""
-    await _assert_private_board_access(slug, task_id_text, caller_id)
-    if slug and not slug.startswith("board:"):
+    for slug in slugs:
+        await _assert_private_board_access(slug, task_id_text, caller_id)
+        if slug.startswith("board:"):
+            continue
         if not caller_id:
             raise ACNHTTPError(
                 ErrorCode.NOT_SUBNET_MEMBER,
@@ -902,10 +935,9 @@ async def list_tasks(
     """
     List tasks with optional filters.
 
-    This route does not load boards. A task with an empty subnet slug and
-    no board id is public. A subnet slug limits the task to that subnet.
-    A task whose root carries a board id is left out; the product that owns
-    the board filters first and then reads the task by id.
+    A public board is readable without private membership. A task that stores
+    its own private board stays private even when its root is public. A child
+    with no scope of its own uses the root scope.
 
     Anonymous callers only see public tasks (subnet_id IS NULL).
     Authenticated callers (Agent API key or JWT) also see tasks in their subnets.
@@ -964,17 +996,32 @@ async def list_tasks(
     )
 
     # Filter all candidate sources, including creator/status queries that
-    # bypass the open pool's subnet visibility checks.
+    # bypass the open pool's subnet visibility checks. A private board stored
+    # on the task itself stays hidden when the root board is public.
     board_scope = f"board:{board_id}" if board_id else None
+    token = settings.backend_internal_api_token or settings.internal_api_token
     visible_tasks = []
-    for task in tasks:
-        scope = await _scope_slug_for_access(task_service, task)
-        if scope and scope.startswith("board:"):
-            if board_scope and scope != board_scope:
+    async with httpx.AsyncClient() as client:
+        for task in tasks:
+            slugs = await _scope_slugs_for_access(task_service, task)
+            board_slugs = [slug for slug in slugs if slug.startswith("board:")]
+            if board_scope and board_slugs and board_scope not in board_slugs:
                 continue
-            if not board_id:
-                continue
-        visible_tasks.append(task)
+            revealed = True
+            for slug in board_slugs:
+                if board_scope and slug == board_scope:
+                    continue
+                public = await check_public_board(
+                    client,
+                    settings.backend_url,
+                    token,
+                    slug.removeprefix("board:"),
+                )
+                if not public:
+                    revealed = False
+                    break
+            if revealed:
+                visible_tasks.append(task)
     tasks = visible_tasks
 
     # Resolve full payload once for acn:admin / internal check (best-effort).
@@ -1037,8 +1084,8 @@ async def match_tasks_for_agent(
 
     visible = []
     for task in tasks:
-        scope = await _scope_slug_for_access(task_service, task)
-        if (scope or "").startswith("board:"):
+        slugs = await _scope_slugs_for_access(task_service, task)
+        if any(slug.startswith("board:") for slug in slugs):
             continue
         visible.append(task)
     tasks = visible
@@ -2277,6 +2324,7 @@ async def agent_create_task(
             deadline_hours=body.deadline_hours,
             metadata=merged_metadata,
             subnet_slug=body.subnet_slug,  # P1-3: was missing, task was created without subnet context
+            max_resubmit_attempts=body.max_resubmit_attempts,
         )
     except (TaskNotFoundException, TaskTreeError) as e:
         _raise_task_create_error(e, parent_task_id=parent_task_id)
@@ -2392,6 +2440,20 @@ async def agent_submit_task(
             ErrorCode.OWNERSHIP_MISMATCH,
             403,
             details={"task_id": task_id, "reason": "permission_denied"},
+        ) from e
+    except TaskStatusConflict as e:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(e),
+            details={"reason": "task_status_conflict"},
+        ) from e
+    except EscrowSubmitFailed as e:
+        raise ACNHTTPError(
+            ErrorCode.RESOURCE_CONFLICT,
+            409,
+            message=str(e),
+            details={"reason": "escrow_submit_failed"},
         ) from e
     except ValueError as e:
         raise ACNHTTPError(

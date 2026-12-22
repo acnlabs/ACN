@@ -56,6 +56,7 @@ def _build_event(
     assignee_id: str | None = "agent-worker",
     reward: str = "100",
     is_multi: bool = False,
+    participation_id: str | None = None,
     metadata: dict[str, Any] | None = None,
     step_status: dict[str, str] | None = None,
 ) -> SettlementEvent:
@@ -77,6 +78,10 @@ def _build_event(
         "is_multi": is_multi,
         "metadata": metadata if metadata is not None else {},
     }
+    if participation_id:
+        payload["participation_id"] = participation_id
+    elif is_multi:
+        payload["participation_id"] = "part-1"
     return SettlementEvent(
         event_id=f"evt-{task_id}",
         task_id=task_id,
@@ -191,7 +196,9 @@ async def test_escrow_release_multi_locked_drives_accept_then_release_partial() 
     escrow.accept_v2.return_value = EscrowDetailResult(
         success=True, escrow_id="esc-1", status="in_progress"
     )
-    escrow.release_partial.return_value = ReleaseResult(success=True, agent_amount=85.0)
+    escrow.release_partial.return_value = ReleaseResult(
+        success=True, agent_amount=85.0, proof="rcpt-1"
+    )
 
     worker = _build_worker(escrow=escrow)
     await worker._step_escrow_release(_build_event(is_multi=True))
@@ -217,7 +224,9 @@ async def test_escrow_release_multi_in_progress_skips_accept() -> None:
     escrow.get_by_task.return_value = EscrowDetailResult(
         success=True, escrow_id="esc-1", status="in_progress"
     )
-    escrow.release_partial.return_value = ReleaseResult(success=True)
+    escrow.release_partial.return_value = ReleaseResult(
+        success=True, proof="rcpt-1"
+    )
 
     worker = _build_worker(escrow=escrow)
     await worker._step_escrow_release(_build_event(is_multi=True))

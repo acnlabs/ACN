@@ -783,6 +783,28 @@ class PaymentTaskManager:
             raise ValueError(f"Task not found: {task_id}")
 
         old_status = task.status
+        if old_status is PaymentTaskStatus.CANCELLED and status is not old_status:
+            return task
+        if (
+            old_status is PaymentTaskStatus.PAYMENT_RELEASED
+            and status
+            in {
+                PaymentTaskStatus.PAYMENT_CONFIRMED,
+                PaymentTaskStatus.PAYMENT_PENDING,
+                PaymentTaskStatus.PAYMENT_FAILED,
+            }
+        ):
+            return task
+        if (
+            old_status is PaymentTaskStatus.PAYMENT_CONFIRMED
+            and status
+            in {
+                PaymentTaskStatus.PAYMENT_PENDING,
+                PaymentTaskStatus.PAYMENT_FAILED,
+                PaymentTaskStatus.CREATED,
+            }
+        ):
+            status = old_status
         task.status = status
 
         # Update timestamps. Confirmation time is written once.

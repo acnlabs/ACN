@@ -31,6 +31,9 @@ from acn.services.ledger_service import LedgerService
 from acn.services.payment_charge_guard import (
     PaymentAlreadyCharged,
     PaymentChargeOccupied,
+    PaymentIdentityConflict,
+    PaymentNotChargeable,
+    bind_charge_identity,
     occupy_payment_charge,
     refuse_if_already_paid,
     release_payment_charge,
@@ -140,8 +143,13 @@ class AcpProtocol:
             await refuse_if_already_paid(
                 self._ledger, task, idempotency_key=key
             )
-        except PaymentAlreadyCharged as exc:
+        except (PaymentAlreadyCharged, PaymentNotChargeable) as exc:
             raise AcpRejected(str(exc)) from exc
+        stored_session = str(
+            (task.task_metadata or {}).get("checkout_session_id") or ""
+        ).strip()
+        if stored_session and stored_session != checkout.checkout_session_id:
+            raise AcpRejected("payment_identity_conflict")
         try:
             bind_to_payment_task(
                 task,
@@ -220,10 +228,16 @@ class AcpProtocol:
             await occupy_payment_charge(
                 self._payment_tasks.redis, payment_task_id, key
             )
-        except PaymentChargeOccupied as exc:
+            await bind_charge_identity(
+                self._payment_tasks.redis,
+                payment_task_id,
+                key,
+                checkout.checkout_session_id,
+            )
+        except (PaymentChargeOccupied, PaymentIdentityConflict) as exc:
             raise AcpRejected(str(exc)) from exc
 
-        charge_key = checkout.checkout_session_id
+        charge_key = key
         try:
             charged = await self._stripe_credential(
                 checkout=checkout,
@@ -245,6 +259,11 @@ class AcpProtocol:
                 self._payment_tasks.redis, payment_task_id, key
             )
             raise AcpRejected(str(exc) or "stripe_charge_rejected") from exc
+        except AcpRejected:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+            raise
 
         try:
             bind_authority_receipt(
@@ -255,6 +274,9 @@ class AcpProtocol:
                 order_id=checkout.order_id or checkout.checkout_session_id,
             )
         except OrderBindingRejected as exc:
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
             failed = await self._attach_event(
                 task,
                 status=PaymentTaskStatus.PAYMENT_FAILED,
@@ -288,15 +310,21 @@ class AcpProtocol:
             channel_target_ref=receipt.channel_target_ref,
             amount_unit=task.currency.strip().lower(),
             task_id=receipt.task_id,
+            channel_event_id=receipt.channel_event_id,
         )
         receipt = _force_payload_claim(receipt, claimed=True)
-        return await self._park_and_backfill(
+        settled = await self._park_and_backfill(
             checkout=checkout,
             receipt=receipt,
             payment_task_id=payment_task_id,
             payment_ref=charged.payment_intent_id or charged.charge_id,
             now=moment,
         )
+        if settled.verdict == "failed":
+            await release_payment_charge(
+                self._payment_tasks.redis, payment_task_id, key
+            )
+        return settled
 
     async def _stripe_credential(
         self,
@@ -483,7 +511,14 @@ class AcpProtocol:
         if stored.status is LedgerEntryStatus.SUCCEEDED:
             if stored.payment_task_id and stored.payment_task_id != payment_task_id:
                 raise AcpRejected("idempotency_key_conflict")
+            if stored.direction is LedgerDirection.CREDIT:
+                raise AcpRejected("refund_entry_is_not_payment")
             task = await self._require_task(payment_task_id)
+            stored_session = str(
+                (task.task_metadata or {}).get("checkout_session_id") or ""
+            ).strip()
+            if stored_session and stored_session != checkout.checkout_session_id:
+                raise AcpRejected("payment_identity_conflict")
             return AcpSettlement(
                 verdict="accepted",
                 checkout=checkout,

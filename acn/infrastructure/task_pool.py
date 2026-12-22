@@ -4,6 +4,8 @@ High-level abstraction for the ACN Task Pool.
 Provides simplified interface for agents to discover and work on tasks.
 """
 
+from typing import Any
+
 import structlog
 
 from ..core.entities import Participation, Task
@@ -173,7 +175,9 @@ class TaskPool:
         """
         return await self.repository.has_completed(task_id, agent_id)
 
-    async def record_completion(self, task_id: str, agent_id: str) -> None:
+    async def record_completion(
+        self, task_id: str, agent_id: str, *, session: Any | None = None
+    ) -> None:
         """
         Record that an agent completed a task
 
@@ -181,7 +185,7 @@ class TaskPool:
             task_id: Task identifier
             agent_id: Agent identifier
         """
-        await self.repository.record_completion(task_id, agent_id)
+        await self.repository.record_completion(task_id, agent_id, session=session)
         logger.info(
             "task_completion_recorded",
             task_id=task_id,
@@ -240,6 +244,8 @@ class TaskPool:
         task_id: str,
         reviewer_id: str | None = None,
         notes: str | None = None,
+        *,
+        session: Any | None = None,
     ) -> int:
         """Complete a participation and return new completed_count"""
         new_count = await self.repository.atomic_complete_participation(
@@ -247,6 +253,7 @@ class TaskPool:
             task_id=task_id,
             reviewer_id=reviewer_id,
             notes=notes,
+            session=session,
         )
         logger.info(
             "participation_completed",
@@ -288,9 +295,13 @@ class TaskPool:
             offset=offset,
         )
 
-    async def batch_cancel_participations(self, task_id: str) -> int:
+    async def batch_cancel_participations(
+        self, task_id: str, *, session: Any | None = None
+    ) -> int:
         """Cancel all active participations for a task"""
-        count = await self.repository.batch_cancel_participations(task_id)
+        count = await self.repository.batch_cancel_participations(
+            task_id, session=session
+        )
         logger.info(
             "participations_batch_cancelled",
             task_id=task_id,
