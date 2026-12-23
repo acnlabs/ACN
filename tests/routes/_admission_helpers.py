@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 
@@ -33,6 +33,8 @@ from acn.routes.dependencies import (
     get_subnet_service,
     get_webhook_service,
 )
+from acn.services.agent_service import AgentService
+from acn.services.subnet_service import SubnetService
 
 # Canonical actors used across admission tests. The owner key
 # authenticates as the owner of ``subnet-1``; the invitee key
@@ -123,7 +125,7 @@ def make_allowlist_entry(
 @pytest.fixture
 def stub_agent_service():
     """Three known agents + three known API keys."""
-    svc = AsyncMock()
+    svc = create_autospec(AgentService, instance=True)
     agents = {
         OWNER_AGENT_ID: _make_agent(OWNER_AGENT_ID),
         INVITEE_AGENT_ID: _make_agent(INVITEE_AGENT_ID),
@@ -160,7 +162,7 @@ def stub_subnet_service():
     tests configure per-method ``return_value`` / ``side_effect``
     as needed.
     """
-    svc = AsyncMock()
+    svc = create_autospec(SubnetService, instance=True)
     subnet = _make_subnet()
 
     async def _get_subnet(slug: str):
@@ -170,24 +172,13 @@ def stub_subnet_service():
 
     svc.get_subnet = AsyncMock(side_effect=_get_subnet)
     svc._subnet = subnet
-    # Admission methods — default to AsyncMock so individual tests
-    # can override via ``.return_value`` / ``.side_effect``.
-    svc.add_allowlist = AsyncMock()
-    svc.remove_allowlist = AsyncMock(return_value=True)
-    svc.list_allowlist = AsyncMock(return_value=[])
-    svc.approve_join_request = AsyncMock()
-    svc.reject_join_request = AsyncMock()
-    svc.withdraw_join_request = AsyncMock()
-    svc.list_join_requests = AsyncMock(return_value=[])
-    svc.invite_agent = AsyncMock()
-    svc.accept_invitation = AsyncMock()
-    svc.reject_invitation = AsyncMock()
-    svc.cancel_invitation = AsyncMock()
-    svc.list_invitations = AsyncMock(return_value=[])
-    svc.list_pending_invitations_for_agent = AsyncMock(return_value=[])
-    svc.load_join_request_or_404 = AsyncMock()
-    svc.add_member = AsyncMock()
-    svc.remove_member = AsyncMock()
+    # Keep autospec'd admission methods so unexpected kwargs fail
+    # against the real SubnetService signatures.
+    svc.remove_allowlist.return_value = True
+    svc.list_allowlist.return_value = []
+    svc.list_join_requests.return_value = []
+    svc.list_invitations.return_value = []
+    svc.list_pending_invitations_for_agent.return_value = []
     return svc
 
 

@@ -121,6 +121,9 @@ class TestMethodNamesStillExist:
     def test_agent_service_unregister_agent(self):
         assert callable(getattr(AgentService, "unregister_agent", None))
 
+    def test_agent_service_find_by_owner(self):
+        assert callable(getattr(AgentService, "find_by_owner", None))
+
     # --- SubnetService ---
     def test_subnet_service_create_subnet(self):
         assert callable(getattr(SubnetService, "create_subnet", None))

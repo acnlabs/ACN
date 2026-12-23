@@ -1265,9 +1265,14 @@ class SubnetService:
         request_id: str,
         *,
         owner_id: str,
+        note: str | None = None,
         trigger: Literal["explicit", "auto_on_invite"] = "explicit",
     ) -> SubnetJoinRequest:
         """CAS pending ``join_request`` → ``approved``; ``add_member`` the agent.
+
+        ``note`` is optional per ADR §"Application-side endpoints"
+        (≤500 chars, enforced by :class:`SubnetJoinRequest.__post_init__`).
+        When omitted, the applicant's original note is kept.
 
         ``trigger`` defaults to ``"explicit"`` (direct owner approve).
         :class:`JoinFlowService` and :meth:`invite_agent`'s merge path
@@ -1296,7 +1301,7 @@ class SubnetService:
             row,
             new_status="approved",
             decided_by=owner_id,
-            note=row.note,
+            note=note if note is not None else row.note,
         )
         # ``add_member`` returns the post-mutation Subnet entity so
         # the webhook ``parent_slug`` / ``harness_url`` snapshot

@@ -475,6 +475,10 @@ class SettlementOutboxModel(Base):
     # ``SETTLEMENT_MAX_ATTEMPTS`` (default 12) — at the cap, state→dead.
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
+    # Lease generation. ``claim_batch`` increments this; janitor sweep
+    # also increments it so a timed-out handler cannot write back.
+    claim_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
     # Last failure detail (str(exception) or HTTP status + body snippet),
     # cleared on successful completion. NULL while pending. Indexed via
     # ix_settlement_outbox_state_next on (state, next_attempt_at), so
