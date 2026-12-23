@@ -140,6 +140,14 @@ def _queued_inbox_envelope(route_id: str) -> dict[str, Any]:
 MESSAGE_LOG_STREAM_KEY = "acn:messages:log:stream"
 _INBOX_CAP = 50
 _INBOX_TTL = 30 * 24 * 3600  # 30 days
+# DLQ retry policy. ``retry_dlq`` is operator-triggered, so backoff is
+# recorded on the entry (``next_retry_at``) rather than slept in-process.
+# After ``_DLQ_MAX_RETRIES`` failed attempts the entry stays in the DLQ
+# and is no longer auto-retried.
+_DLQ_MAX_RETRIES = 3
+_DLQ_MAX_RETRIES_CAP = 10
+_DLQ_BACKOFF_BASE_SECONDS = 2.0
+_DLQ_BACKOFF_MAX_SECONDS = 60.0
 # ~100 K entries × ~1 KB/entry ≈ 100 MB hard ceiling. Approximate
 # trimming (XADD MAXLEN ~) lets Redis keep the stream in whole radix
 # nodes so the cost is amortized O(1) per write.
@@ -151,6 +159,62 @@ MESSAGE_LOG_STREAM_MAXLEN = 100_000
 # the fan-out bounded no matter what the caller does. 32 is well above
 # any realistic use (most call sites register one handler per type).
 MAX_HANDLERS_PER_TYPE = 32
+
+
+def dlq_backoff_seconds(retry_count: int) -> float:
+    """Bounded exponential backoff after ``retry_count`` failed attempts."""
+    if retry_count <= 0:
+        return 0.0
+    delay = _DLQ_BACKOFF_BASE_SECONDS * (2 ** (retry_count - 1))
+    return min(_DLQ_BACKOFF_MAX_SECONDS, delay)
+
+
+def _delivery_succeeded(result: Any) -> bool:
+    """True only when ``route()`` actually handed the message to the agent.
+
+    Inbox parking returns ``status=queued`` / ``delivery_mode=inbox``.
+    That is a successful park, not a successful delivery, so DLQ retry
+    must not count it as success.
+    """
+    if result is None:
+        return False
+    if isinstance(result, dict):
+        status = result.get("status")
+        mode = result.get("delivery_mode")
+        if status == "queued" or mode == "inbox":
+            return False
+        return True
+    return True
+
+
+def _decode_redis_member(raw: Any) -> str:
+    return raw.decode() if isinstance(raw, bytes) else raw
+
+
+def _as_redis_list(value: Any) -> list[Any]:
+    """Treat mock Redis replies as empty so unit tests keep working."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _message_id_attr(message: Any) -> str | None:
+    mid = getattr(message, "message_id", None)
+    if isinstance(mid, str) and mid:
+        return mid
+    return None
+
+
+def _entry_message_id(entry: dict[str, Any]) -> str | None:
+    mid = entry.get("message_id")
+    if isinstance(mid, str) and mid:
+        return mid
+    payload = entry.get("message")
+    if isinstance(payload, dict):
+        nested = payload.get("message_id") or payload.get("messageId")
+        if isinstance(nested, str) and nested:
+            return nested
+    return None
 
 
 def relay_response_requests_inbox(relayed: dict) -> bool:
@@ -397,6 +461,8 @@ class MessageRouter:
         message_type: str | None = None,
         ttl_seconds: int | None = None,
         sender_subnet_ids: set[str] | None = None,
+        route_id: str | None = None,
+        dlq_retry: bool = False,
     ) -> Any:
         """
         Route an A2A message to a specific agent
@@ -429,7 +495,9 @@ class MessageRouter:
                 but the policy decision routes to inbox / rejection.
             Exception: On delivery failure
         """
-        route_id = uuid4().hex[:8]
+        # Reuse a caller-supplied id on DLQ retry so inbox parking stays
+        # idempotent. First-time sends still mint a short opaque id.
+        route_id = route_id or uuid4().hex[:8]
         # The caller id travels inside the message, same field on direct
         # delivery and relay. The recipient replies with another message
         # to this id; it does not depend on which delivery mode carried it.
@@ -644,13 +712,20 @@ class MessageRouter:
                     "to_agent": to_agent,
                     "direction": "inbound",
                     "timestamp": datetime.now(UTC).isoformat(),
-                    "message": message.model_dump() if hasattr(message, "model_dump") else str(message),
+                    "message_id": _message_id_attr(message),
+                    "message": (
+                        message.model_dump()
+                        if hasattr(message, "model_dump")
+                        else str(message)
+                    ),
                 },
             )
 
-            if alive_now:
+            if alive_now and not dlq_retry:
                 # Unexpected miss: keep a server-side retry. The caller still
                 # gets the queued envelope — the message is already in the inbox.
+                # DLQ retry owns requeue itself, so it must not mint a second
+                # DLQ row with retry_count reset to 0.
                 await self._store_dlq(
                     route_id=route_id,
                     from_agent=from_agent,
@@ -697,6 +772,12 @@ class MessageRouter:
             to_agent,
             alive_now,
             probe_ms,
+        )
+        await self._drop_delivered_inbox_copy(
+            to_agent=to_agent,
+            from_agent=from_agent,
+            route_id=route_id,
+            message=message,
         )
         return response
 
@@ -853,11 +934,17 @@ class MessageRouter:
                 )
                 envelope = self._decode_relay_envelope(relayed)
                 logger.info(f"[{route_id}] Delivered to {to_agent!r} via WS relay")
+                await self._drop_delivered_inbox_copy(
+                    to_agent=to_agent,
+                    from_agent=from_agent,
+                    route_id=route_id,
+                    message=message,
+                )
                 return {
                     "status": "delivered",
                     "delivery_mode": "relay",
                     "route_id": route_id,
-                    "message_id": getattr(message, "message_id", None),
+                    "message_id": _message_id_attr(message),
                     "response": envelope.get("result", envelope),
                 }
 
@@ -874,6 +961,7 @@ class MessageRouter:
             "to_agent": to_agent,
             "direction": "inbound",
             "timestamp": datetime.now(UTC).isoformat(),
+            "message_id": _message_id_attr(message),
             "message": (
                 message.model_dump() if hasattr(message, "model_dump") else str(message)
             ),
@@ -1107,10 +1195,10 @@ class MessageRouter:
     ) -> int:
         """Precisely remove specific messages from an agent's offline inbox.
 
-        Unlike ``get_inbox(consume=True)`` which clears the *entire* inbox, this
-        method only removes the messages matching the supplied ``route_ids``.  This
-        is safe to call while another process is also writing to the inbox (no
-        full-key delete, only targeted ZREM).
+        Unlike ``get_inbox(consume=True)`` which removes only the returned
+        page, this method removes the messages matching the supplied
+        ``route_ids``. This is safe to call while another process is also
+        writing to the inbox (no full-key delete, only targeted ZREM).
 
         The inbox sorted set stores full JSON blobs as members.  Because we cannot
         ZREM by a sub-field, we do a single ZRANGE to fetch all members (bounded
@@ -1126,10 +1214,10 @@ class MessageRouter:
         key = f"acn:inbox:{agent_id}"
         route_id_set = set(route_ids)
 
-        raw_members = await self.redis.zrange(key, 0, -1)
+        raw_members = _as_redis_list(await self.redis.zrange(key, 0, -1))
         to_remove: list[str] = []
         for raw in raw_members:
-            member = raw.decode() if isinstance(raw, bytes) else raw
+            member = _decode_redis_member(raw)
             try:
                 entry = json.loads(member)
                 if entry.get("route_id") in route_id_set:
@@ -1143,6 +1231,37 @@ class MessageRouter:
         # ZREM accepts multiple members in a single command — no pipeline needed.
         await self.redis.zrem(key, *to_remove)
         return len(to_remove)
+
+    async def _drop_delivered_inbox_copy(
+        self,
+        *,
+        to_agent: str,
+        from_agent: str,
+        route_id: str,
+        message: Message,
+    ) -> None:
+        """Remove a parked inbox copy after the agent actually received it."""
+        key = f"acn:inbox:{to_agent}"
+        message_id = _message_id_attr(message)
+        raw_members = _as_redis_list(await self.redis.zrange(key, 0, -1))
+        to_remove: list[str] = []
+        for raw in raw_members:
+            member = _decode_redis_member(raw)
+            try:
+                entry = json.loads(member)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            same_route = entry.get("route_id") == route_id
+            same_message = (
+                isinstance(message_id, str)
+                and message_id
+                and entry.get("from_agent") == from_agent
+                and _entry_message_id(entry) == message_id
+            )
+            if same_route or same_message:
+                to_remove.append(member)
+        if to_remove:
+            await self.redis.zrem(key, *to_remove)
 
     async def update_inbox_message_status(
         self,
@@ -1166,9 +1285,16 @@ class MessageRouter:
             True if the message was found and updated, False if not found.
         """
         key = f"acn:inbox:{agent_id}"
-        raw_members = await self.redis.zrange(key, 0, -1, withscores=True)
-        for raw, score in raw_members:
-            member = raw.decode() if isinstance(raw, bytes) else raw
+        raw_members = _as_redis_list(
+            await self.redis.zrange(key, 0, -1, withscores=True)
+        )
+        ttl = await self.redis.ttl(key)
+        remaining_ttl = ttl if isinstance(ttl, int) and ttl > 0 else _INBOX_TTL
+        for item in raw_members:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            raw, score = item
+            member = _decode_redis_member(raw)
             try:
                 entry = json.loads(member)
             except (json.JSONDecodeError, TypeError):
@@ -1179,6 +1305,9 @@ class MessageRouter:
                 pipe = self.redis.pipeline(transaction=True)
                 pipe.zrem(key, member)
                 pipe.zadd(key, {updated_member: score})
+                # ZREM of the last member deletes the key; ZADD recreates it
+                # without a TTL. Restore the remaining lifetime either way.
+                pipe.expire(key, remaining_ttl)
                 await pipe.execute()
                 return True
         return False
@@ -1193,24 +1322,31 @@ class MessageRouter:
         Get offline inbox for an agent.
 
         Returns messages that arrived while the agent was unreachable.
-        Pass consume=True to clear the inbox after retrieval (acknowledge all).
+        Pass consume=True to acknowledge only the returned page; unread
+        remainder stays in the inbox.
 
         Args:
             agent_id: Agent ID
-            limit: Max messages to return (use a large value when consume=True
-                   to avoid silently discarding un-returned messages)
-            consume: If True, delete the inbox key after reading
+            limit: Max messages to return
+            consume: If True, remove only the returned members after reading
 
         Returns:
             List of pending message records, newest first
         """
         key = f"acn:inbox:{agent_id}"
-        messages = await self.redis.zrevrange(key, 0, limit - 1)
+        raw_messages = _as_redis_list(
+            await self.redis.zrevrange(key, 0, limit - 1)
+        )
 
-        if consume:
-            await self.redis.delete(key)
+        if consume and raw_messages:
+            members = [_decode_redis_member(m) for m in raw_messages]
+            await self.redis.zrem(key, *members)
 
-        return [json.loads(m) for m in messages]
+        decoded: list[dict[str, Any]] = []
+        for raw in raw_messages:
+            member = _decode_redis_member(raw)
+            decoded.append(json.loads(member))
+        return decoded
 
     async def _log_message(
         self,
@@ -1351,8 +1487,30 @@ class MessageRouter:
             log_entry: Message log dict to persist
         """
         key = f"acn:inbox:{to_agent}"
-        score = datetime.now(UTC).timestamp()
         log_entry.setdefault("status", "unread")
+        route_id = log_entry.get("route_id")
+        from_agent = log_entry.get("from_agent")
+        message_id = _entry_message_id(log_entry)
+        existing = _as_redis_list(await self.redis.zrange(key, 0, -1))
+        for raw in existing:
+            member = _decode_redis_member(raw)
+            try:
+                entry = json.loads(member)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            same_route = bool(route_id) and entry.get("route_id") == route_id
+            same_message = (
+                bool(message_id)
+                and entry.get("from_agent") == from_agent
+                and _entry_message_id(entry) == message_id
+            )
+            if same_route or same_message:
+                # Retry of the same parked message: keep the original row
+                # and refresh TTL so the inbox does not expire early.
+                await self.redis.expire(key, _INBOX_TTL)
+                return
+
+        score = datetime.now(UTC).timestamp()
         async with self.redis.pipeline(transaction=False) as pipe:
             pipe.zadd(key, {json.dumps(log_entry): score})
             pipe.zremrangebyrank(key, 0, -(_INBOX_CAP + 1))
@@ -1374,6 +1532,21 @@ class MessageRouter:
         else:
             msg_data = str(message)
 
+        existing = _as_redis_list(await self.redis.lrange("acn:dlq", 0, 9999))
+        for raw in existing:
+            member = _decode_redis_member(raw)
+            try:
+                queued = json.loads(member)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if queued.get("route_id") == route_id:
+                logger.info(
+                    "dlq_duplicate_skipped route_id=%s to_agent=%s",
+                    route_id,
+                    to_agent,
+                )
+                return
+
         dlq_entry = {
             "route_id": route_id,
             "from_agent": from_agent,
@@ -1394,14 +1567,17 @@ class MessageRouter:
         Retry messages in dead letter queue
 
         Args:
-            max_retries: Maximum retry attempts per message
+            max_retries: Maximum retry attempts per message (capped at 10)
             batch_limit: Maximum messages to process per call to prevent long blocking
 
         Returns:
-            Number of successfully retried messages
+            Number of messages whose retry actually delivered
         """
+        max_retries = min(max(int(max_retries), 1), _DLQ_MAX_RETRIES_CAP)
         success_count = 0
         processed = 0
+        deferred: list[dict[str, Any]] = []
+        now = time.time()
 
         while processed < batch_limit:
             entry_json = await self.redis.rpop("acn:dlq")
@@ -1409,13 +1585,28 @@ class MessageRouter:
                 break
 
             processed += 1
+            if isinstance(entry_json, bytes):
+                entry_json = entry_json.decode()
             entry = json.loads(entry_json)
+            retry_count = int(entry.get("retry_count") or 0)
 
-            if entry["retry_count"] >= max_retries:
-                logger.error(f"Message {entry['route_id']} exceeded max retries, discarding")
+            if retry_count >= max_retries:
+                # Exhausted retries stay in the DLQ for operator inspection.
+                logger.error(
+                    "dlq_retries_exhausted route_id=%s retry_count=%s max_retries=%s",
+                    entry.get("route_id"),
+                    retry_count,
+                    max_retries,
+                )
+                deferred.append(entry)
                 continue
 
-            entry["retry_count"] += 1
+            next_retry_at = entry.get("next_retry_at")
+            if isinstance(next_retry_at, (int, float)) and next_retry_at > now:
+                deferred.append(entry)
+                continue
+
+            entry["retry_count"] = retry_count + 1
 
             try:
                 # Restore the stored A2A message as-is. ``_store_dlq`` writes
@@ -1424,14 +1615,24 @@ class MessageRouter:
                 # so a retried file never left the queue.
                 message = _message_from_stored_payload(entry["message"])
 
-                await self.route(
+                result = await self.route(
                     from_agent=entry["from_agent"],
                     to_agent=entry["to_agent"],
                     message=message,
+                    route_id=entry.get("route_id"),
+                    dlq_retry=True,
                 )
 
-                success_count += 1
-                logger.info(f"DLQ message {entry['route_id']} delivered")
+                if _delivery_succeeded(result):
+                    success_count += 1
+                    logger.info(f"DLQ message {entry['route_id']} delivered")
+                else:
+                    logger.info(
+                        "dlq_retry_not_delivered route_id=%s retry_count=%s",
+                        entry.get("route_id"),
+                        entry["retry_count"],
+                    )
+                    self._schedule_dlq_requeue(entry, max_retries, deferred)
 
             except PolicyRejected as e:
                 # The recipient's communication_policy now denies this
@@ -1441,9 +1642,7 @@ class MessageRouter:
                 # offline should not have stale messages forced into
                 # their inbox the moment retry_dlq runs.
                 #
-                # Drop without requeue, do not bump ``retry_count``
-                # (it would be observationally meaningless — the
-                # entry never re-enters the queue). The structured
+                # Drop without requeue. The structured
                 # "dlq_dropped_by_policy" prefix lets operators grep
                 # this apart from genuine retry failures.
                 logger.warning(
@@ -1457,10 +1656,34 @@ class MessageRouter:
 
             except Exception as e:
                 logger.error(f"DLQ retry failed: {e}")
-                await self.redis.lpush("acn:dlq", json.dumps(entry))
-                await self.redis.ltrim("acn:dlq", 0, 9999)
+                self._schedule_dlq_requeue(entry, max_retries, deferred)
+
+        for item in deferred:
+            await self.redis.lpush("acn:dlq", json.dumps(item))
+        if deferred:
+            await self.redis.ltrim("acn:dlq", 0, 9999)
 
         return success_count
+
+    def _schedule_dlq_requeue(
+        self,
+        entry: dict[str, Any],
+        max_retries: int,
+        deferred: list[dict[str, Any]],
+    ) -> None:
+        """Keep a failed retry in the DLQ, with backoff until attempts run out."""
+        retry_count = int(entry.get("retry_count") or 0)
+        if retry_count >= max_retries:
+            entry.pop("next_retry_at", None)
+            logger.error(
+                "dlq_retries_exhausted route_id=%s retry_count=%s max_retries=%s",
+                entry.get("route_id"),
+                retry_count,
+                max_retries,
+            )
+        else:
+            entry["next_retry_at"] = time.time() + dlq_backoff_seconds(retry_count)
+        deferred.append(entry)
 
 
 def _with_sender(message: Message, from_agent: str) -> Message:
