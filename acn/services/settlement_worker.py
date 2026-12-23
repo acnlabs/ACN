@@ -379,6 +379,16 @@ class SettlementWorker:
           ``max_attempts`` end in ``mark_dead`` plus optional
           webhook alert.
         """
+        if not await self._outbox.renew_claim(
+            event.event_id, claim_version=event.claim_version
+        ):
+            logger.warning(
+                "settlement_claim_lost",
+                event_id=event.event_id,
+                claim_version=event.claim_version,
+                phase="start",
+            )
+            return
         try:
             for step in _SAGA_STEPS:
                 current = event.step_status.get(step, "pending")
@@ -403,8 +413,30 @@ class SettlementWorker:
                 finally:
                     latency = (self._clock() - step_started_at).total_seconds()
                     await self._metric_observe_step_latency(step=step, latency_seconds=latency)
-                await self._outbox.update_step_status(event.event_id, step=step, status="done")
-            await self._outbox.mark_done(event.event_id)
+                owned = await self._outbox.update_step_status(
+                    event.event_id,
+                    claim_version=event.claim_version,
+                    step=step,
+                    status="done",
+                )
+                if not owned:
+                    logger.warning(
+                        "settlement_claim_lost",
+                        event_id=event.event_id,
+                        claim_version=event.claim_version,
+                        phase="step",
+                        step=step,
+                    )
+                    return
+            owned = await self._outbox.mark_done(event.event_id, claim_version=event.claim_version)
+            if not owned:
+                logger.warning(
+                    "settlement_claim_lost",
+                    event_id=event.event_id,
+                    claim_version=event.claim_version,
+                    phase="done",
+                )
+                return
             await self._metric_inc_attempts(result="success")
             logger.info(
                 "settlement_outbox_event_done",
@@ -909,12 +941,24 @@ class SettlementWorker:
         last_error = f"{type(exc).__name__}: {exc}"[:2000]
         if next_attempt_count >= self._max_attempts:
             try:
-                await self._outbox.mark_dead(event.event_id, error=last_error)
+                owned = await self._outbox.mark_dead(
+                    event.event_id,
+                    claim_version=event.claim_version,
+                    error=last_error,
+                )
             except Exception as repo_exc:  # noqa: BLE001
                 logger.error(
                     "settlement_worker_mark_dead_failed",
                     event_id=event.event_id,
                     error=str(repo_exc),
+                )
+                return
+            if not owned:
+                logger.warning(
+                    "settlement_claim_lost",
+                    event_id=event.event_id,
+                    claim_version=event.claim_version,
+                    phase="dead",
                 )
                 return
             await self._metric_inc_attempts(result="dead")
@@ -940,8 +984,9 @@ class SettlementWorker:
         )
         next_at = self._clock() + timedelta(seconds=backoff_sec)
         try:
-            await self._outbox.mark_retry(
+            owned = await self._outbox.mark_retry(
                 event.event_id,
+                claim_version=event.claim_version,
                 error=last_error,
                 next_attempt_at=next_at,
             )
@@ -950,6 +995,14 @@ class SettlementWorker:
                 "settlement_worker_mark_retry_failed",
                 event_id=event.event_id,
                 error=str(repo_exc),
+            )
+            return
+        if not owned:
+            logger.warning(
+                "settlement_claim_lost",
+                event_id=event.event_id,
+                claim_version=event.claim_version,
+                phase="retry",
             )
             return
         await self._metric_inc_attempts(result="retry")

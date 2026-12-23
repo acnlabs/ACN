@@ -60,6 +60,7 @@ def _model_to_event(row: SettlementOutboxModel) -> SettlementEvent:
         next_attempt_at=row.next_attempt_at,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        claim_version=row.claim_version,
     )
 
 
@@ -127,6 +128,7 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                     # producer constructed.
                     step_status=event.step_status,
                     attempts=0,
+                    claim_version=0,
                     # Default next_attempt_at = now() so the worker
                     # picks the row up on its next poll without delay.
                 )
@@ -159,9 +161,10 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
         worker's network calls (escrow release, reward distribute,
         reputation write) — which can each take seconds — we briefly
         lock, **flip ``state`` to a non-claimable value**, then commit
-        and let the worker do its IO unlocked. The worker re-claims
-        the row by ``event_id`` when calling ``mark_done`` etc., and
-        a parallel worker would see ``state='paying'`` and skip.
+        and let the worker do its IO unlocked.         The worker re-claims
+        the row by ``event_id`` plus the returned ``claim_version``
+        when calling ``mark_done`` etc., and a parallel worker would
+        see ``state='paying'`` and skip.
 
         This is safer in practice than long-held row locks for two
         reasons:
@@ -202,17 +205,46 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
             await sess.execute(
                 update(SettlementOutboxModel)
                 .where(SettlementOutboxModel.event_id.in_(event_ids))
-                .values(state="paying", updated_at=datetime.now(UTC))
+                .values(
+                    state="paying",
+                    claim_version=SettlementOutboxModel.claim_version + 1,
+                    updated_at=datetime.now(UTC),
+                )
             )
             await sess.commit()
 
-            return [_model_to_event(r) for r in rows]
+            claimed: list[SettlementEvent] = []
+            for row in rows:
+                event = _model_to_event(row)
+                claimed.append(
+                    event.model_copy(update={"claim_version": row.claim_version + 1})
+                )
+            return claimed
 
-    async def mark_done(self, event_id: str) -> None:
+    def _lease_filter(
+        self, event_id: str, claim_version: int
+    ) -> tuple[object, object, object]:
+        return (
+            SettlementOutboxModel.event_id == event_id,
+            SettlementOutboxModel.state == "paying",
+            SettlementOutboxModel.claim_version == claim_version,
+        )
+
+    async def renew_claim(self, event_id: str, *, claim_version: int) -> bool:
         async with self._session_factory() as sess:
-            await sess.execute(
+            result = await sess.execute(
                 update(SettlementOutboxModel)
-                .where(SettlementOutboxModel.event_id == event_id)
+                .where(*self._lease_filter(event_id, claim_version))
+                .values(updated_at=datetime.now(UTC))
+            )
+            await sess.commit()
+            return (result.rowcount or 0) > 0
+
+    async def mark_done(self, event_id: str, *, claim_version: int) -> bool:
+        async with self._session_factory() as sess:
+            result = await sess.execute(
+                update(SettlementOutboxModel)
+                .where(*self._lease_filter(event_id, claim_version))
                 .values(
                     state="done",
                     last_error=None,
@@ -220,21 +252,23 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                 )
             )
             await sess.commit()
+            return (result.rowcount or 0) > 0
 
     async def mark_retry(
         self,
         event_id: str,
         *,
+        claim_version: int,
         error: str,
         next_attempt_at: datetime,
-    ) -> None:
+    ) -> bool:
         async with self._session_factory() as sess:
             # attempts++ happens atomically here, not in Python — keeps
             # the counter correct under parallel worker / re-entrant
             # claim scenarios.
-            await sess.execute(
+            result = await sess.execute(
                 update(SettlementOutboxModel)
-                .where(SettlementOutboxModel.event_id == event_id)
+                .where(*self._lease_filter(event_id, claim_version))
                 .values(
                     state="retrying",
                     attempts=SettlementOutboxModel.attempts + 1,
@@ -244,12 +278,13 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                 )
             )
             await sess.commit()
+            return (result.rowcount or 0) > 0
 
-    async def mark_dead(self, event_id: str, *, error: str) -> None:
+    async def mark_dead(self, event_id: str, *, claim_version: int, error: str) -> bool:
         async with self._session_factory() as sess:
-            await sess.execute(
+            result = await sess.execute(
                 update(SettlementOutboxModel)
-                .where(SettlementOutboxModel.event_id == event_id)
+                .where(*self._lease_filter(event_id, claim_version))
                 .values(
                     state="dead",
                     attempts=SettlementOutboxModel.attempts + 1,
@@ -258,19 +293,23 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                 )
             )
             await sess.commit()
-            logger.warning(
-                "settlement_outbox_event_dead",
-                event_id=event_id,
-                last_error=error[:500],  # cap for log line size
-            )
+            updated = (result.rowcount or 0) > 0
+            if updated:
+                logger.warning(
+                    "settlement_outbox_event_dead",
+                    event_id=event_id,
+                    last_error=error[:500],  # cap for log line size
+                )
+            return updated
 
     async def update_step_status(
         self,
         event_id: str,
         *,
+        claim_version: int,
         step: str,
         status: str,
-    ) -> None:
+    ) -> bool:
         """JSONB patch — use ``jsonb_set`` so we don't have to read,
         mutate in Python, write back (and risk a lost-update race).
 
@@ -311,7 +350,7 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
             the column type and producing a valid equality.
         """
         async with self._session_factory() as sess:
-            await sess.execute(
+            result = await sess.execute(
                 text(
                     """
                     UPDATE settlement_outbox
@@ -323,6 +362,8 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                         ),
                         updated_at = :updated_at
                     WHERE event_id = :event_id
+                      AND state = 'paying'
+                      AND claim_version = :claim_version
                     """
                 ).bindparams(
                     bindparam("path", value=[step]),
@@ -332,10 +373,12 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                         value=event_id,
                         type_=PGUUID(as_uuid=False),
                     ),
+                    bindparam("claim_version", value=claim_version),
                     bindparam("updated_at", value=datetime.now(UTC)),
                 )
             )
             await sess.commit()
+            return (result.rowcount or 0) > 0
 
     # ------------------------------------------------------------------
     # Janitor
@@ -354,6 +397,7 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                 )
                 .values(
                     state="retrying",
+                    claim_version=SettlementOutboxModel.claim_version + 1,
                     last_error=text("COALESCE(last_error, '') || ' [swept after paying timeout]'"),
                     updated_at=datetime.now(UTC),
                 )

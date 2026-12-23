@@ -280,7 +280,7 @@ async def test_enqueue_claim_done_round_trip(
     assert len(batch) == 1
     assert batch[0].event_id == rt_id
 
-    await repo.mark_done(rt_id)
+    assert await repo.mark_done(rt_id, claim_version=batch[0].claim_version) is True
     counts = await repo.count_by_state()
     assert counts["done"] == 1
     assert counts["pending"] == 0
@@ -325,18 +325,30 @@ async def test_update_step_status_persists_step_value(
     event_id = event.event_id
     await repo.enqueue(event)
 
+    batch = await repo.claim_batch(limit=10, now=datetime.now(UTC))
+    assert len(batch) == 1
+    claim_version = batch[0].claim_version
+
     # Patch one step — this is the path that was broken in prod.
-    await repo.update_step_status(
-        event_id=event_id,
-        step="reputation_write",
-        status="ok",
+    assert (
+        await repo.update_step_status(
+            event_id=event_id,
+            claim_version=claim_version,
+            step="reputation_write",
+            status="ok",
+        )
+        is True
     )
 
     # Patch a second step to verify multi-key JSONB merge survives.
-    await repo.update_step_status(
-        event_id=event_id,
-        step="escrow_release",
-        status="skipped",
+    assert (
+        await repo.update_step_status(
+            event_id=event_id,
+            claim_version=claim_version,
+            step="escrow_release",
+            status="skipped",
+        )
+        is True
     )
 
     # Read back via raw SQL to bypass any ORM-side caching.

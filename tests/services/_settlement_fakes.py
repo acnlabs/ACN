@@ -99,6 +99,7 @@ class FakeSettlementOutboxRepository(ISettlementOutboxRepository):
             "next_attempt_at": None,
             "created_at": now,
             "updated_at": now,
+            "claim_version": 0,
             # Internal field, not part of the interface — lets the
             # fake remember when ``state='paying'`` started so
             # ``sweep_stuck_paying`` can be deterministic.
@@ -133,34 +134,57 @@ class FakeSettlementOutboxRepository(ISettlementOutboxRepository):
             # contract is exercised in the real PG integration
             # test suite.
             row["state"] = "paying"
+            row["claim_version"] = int(row.get("claim_version") or 0) + 1
             row["_paying_since"] = now
             row["updated_at"] = now
             claimed.append(self._row_to_event(row))
         return claimed
 
-    async def mark_done(self, event_id: str) -> None:
+    def _owns_lease(self, event_id: str, claim_version: int) -> dict[str, Any] | None:
         row = self._require(event_id)
+        if row["state"] != "paying" or row["claim_version"] != claim_version:
+            return None
+        return row
+
+    async def renew_claim(self, event_id: str, *, claim_version: int) -> bool:
+        row = self._owns_lease(event_id, claim_version)
+        if row is None:
+            return False
+        row["updated_at"] = datetime.now(UTC)
+        return True
+
+    async def mark_done(self, event_id: str, *, claim_version: int) -> bool:
+        row = self._owns_lease(event_id, claim_version)
+        if row is None:
+            return False
         row["state"] = "done"
         row["updated_at"] = datetime.now(UTC)
         row["_paying_since"] = None
+        return True
 
     async def mark_retry(
         self,
         event_id: str,
         *,
+        claim_version: int,
         error: str,
         next_attempt_at: datetime,
-    ) -> None:
-        row = self._require(event_id)
+    ) -> bool:
+        row = self._owns_lease(event_id, claim_version)
+        if row is None:
+            return False
         row["state"] = "retrying"
         row["attempts"] = row["attempts"] + 1
         row["last_error"] = error
         row["next_attempt_at"] = next_attempt_at
         row["updated_at"] = datetime.now(UTC)
         row["_paying_since"] = None
+        return True
 
-    async def mark_dead(self, event_id: str, *, error: str) -> None:
-        row = self._require(event_id)
+    async def mark_dead(self, event_id: str, *, claim_version: int, error: str) -> bool:
+        row = self._owns_lease(event_id, claim_version)
+        if row is None:
+            return False
         row["state"] = "dead"
         # PG repo increments attempts here too (mark_dead happens after
         # the worker decided this attempt was the last) — match it.
@@ -168,18 +192,23 @@ class FakeSettlementOutboxRepository(ISettlementOutboxRepository):
         row["last_error"] = error
         row["updated_at"] = datetime.now(UTC)
         row["_paying_since"] = None
+        return True
 
     async def update_step_status(
         self,
         event_id: str,
         *,
+        claim_version: int,
         step: str,
         status: str,
-    ) -> None:
-        row = self._require(event_id)
+    ) -> bool:
+        row = self._owns_lease(event_id, claim_version)
+        if row is None:
+            return False
         # JSONB patch semantic — overwrite one key in the dict.
         row["step_status"][step] = status
         row["updated_at"] = datetime.now(UTC)
+        return True
 
     # ---------------------------------------------------------------------
     # Janitor / DLQ tools
@@ -197,6 +226,7 @@ class FakeSettlementOutboxRepository(ISettlementOutboxRepository):
             # attempts, mirroring PG sweep semantics. The next
             # claim_batch will pick this up.
             row["state"] = "retrying"
+            row["claim_version"] = int(row.get("claim_version") or 0) + 1
             row["next_attempt_at"] = None
             row["updated_at"] = datetime.now(UTC)
             row["_paying_since"] = None
@@ -268,6 +298,7 @@ class FakeSettlementOutboxRepository(ISettlementOutboxRepository):
             next_attempt_at=row["next_attempt_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            claim_version=row["claim_version"],
         )
 
 
