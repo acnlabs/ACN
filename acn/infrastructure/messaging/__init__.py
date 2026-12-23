@@ -54,7 +54,7 @@ Architecture:
 
 Usage:
     from a2a.compat.v0_3.types import Message, TextPart, DataPart
-    from acn.communication import (
+    from acn.infrastructure.messaging import (
         MessageRouter,
         BroadcastService,
         WebSocketManager,

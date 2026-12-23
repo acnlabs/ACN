@@ -49,7 +49,7 @@ REQUEST_ID = "req-abc"
 
 class TestApproveJoinRequest:
     def test_owner_can_approve(self, wire):
-        _, subnet_svc, _, _ = wire
+        agent_svc, subnet_svc, _, _ = wire
         approved = make_join_request(
             request_id=REQUEST_ID,
             status="approved",
@@ -72,6 +72,7 @@ class TestApproveJoinRequest:
         subnet_svc.approve_join_request.assert_awaited_once_with(
             SUBNET_ID, REQUEST_ID, owner_id=OWNER_AGENT_ID, note="welcome aboard"
         )
+        agent_svc.join_subnet.assert_awaited_once_with(INVITEE_AGENT_ID, SUBNET_ID)
 
     def test_approve_without_body_works(self, wire):
         _, subnet_svc, _, _ = wire

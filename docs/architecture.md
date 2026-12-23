@@ -84,7 +84,7 @@ Core module for agent registration and discovery.
 - Skill indexing and search
 - Multi-subnet membership management
 
-### 2. Communication Module (`acn/communication/`)
+### 2. Communication Module (`acn/infrastructure/messaging/`)
 
 A2A protocol communication layer.
 

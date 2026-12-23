@@ -1125,6 +1125,35 @@ class SubnetManager:
         await self.redis.delete(f"acn:subnet:{slug}")
         await self.redis.delete(f"acn:subnet:{slug}:token")
 
+    def upsert_business_subnet(self, info: SubnetInfo) -> None:
+        """Insert or refresh a business subnet in the gateway directory.
+
+        Existing connections and generated tokens are preserved so a
+        metadata refresh cannot drop live WebSocket sessions.
+        """
+        existing = self._subnets.get(info.slug)
+        if existing is None:
+            self._subnets[info.slug] = Subnet(info=info)
+            logger.info("subnet_manager_upserted", slug=info.slug, created=True)
+            return
+        existing.info = info
+        logger.info("subnet_manager_upserted", slug=info.slug, created=False)
+
+    async def drop_business_subnet(self, slug: str) -> None:
+        """Remove a business subnet from the gateway directory.
+
+        The default ``public`` subnet stays in place. Connected agents
+        are disconnected first so the in-memory map cannot retain a
+        deleted slug.
+        """
+        if slug == self.DEFAULT_SUBNET or slug not in self._subnets:
+            return
+        subnet = self._subnets[slug]
+        for agent_id in list(subnet.connections.keys()):
+            await self._disconnect(slug, agent_id, "Subnet deleted")
+        del self._subnets[slug]
+        logger.info("subnet_manager_dropped", slug=slug)
+
     def hydrate_from_subnet_infos(self, subnet_infos: list["SubnetInfo"]) -> int:
         """Populate the in-memory subnet registry from a list of SubnetInfo objects.
 
