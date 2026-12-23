@@ -1208,6 +1208,10 @@ class AgentService:
         Returns:
             Updated agent entity
         """
+        updated = await self.repository.add_subnet_id(agent_id, slug)
+        if isinstance(updated, Agent):
+            logger.info("agent_joined_subnet", agent_id=agent_id, slug=slug)
+            return updated
         agent = await self.get_agent(agent_id)
         agent.add_to_subnet(slug)
         await self.repository.save(agent)
@@ -1225,6 +1229,10 @@ class AgentService:
         Returns:
             Updated agent entity
         """
+        updated = await self.repository.remove_subnet_id(agent_id, slug)
+        if isinstance(updated, Agent):
+            logger.info("agent_left_subnet", agent_id=agent_id, slug=slug)
+            return updated
         agent = await self.get_agent(agent_id)
         agent.remove_from_subnet(slug)
         await self.repository.save(agent)

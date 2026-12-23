@@ -12,6 +12,55 @@ import redis.asyncio as redis  # type: ignore[import-untyped]
 from ....core.entities import Agent, ClaimStatus
 from ....core.interfaces import IAgentRepository
 
+# Atomically add or remove one slug in the JSON ``subnet_ids`` field
+# and keep the reverse ``acn:subnets:{slug}:agents`` index in sync.
+LUA_MUTATE_AGENT_SUBNETS = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return false
+end
+local raw = redis.call('HGET', KEYS[1], 'subnet_ids')
+local ids = {}
+if raw and raw ~= '' then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and type(decoded) == 'table' then
+        ids = decoded
+    end
+end
+local seen = {}
+local out = {}
+for i = 1, #ids do
+    local id = ids[i]
+    if type(id) == 'string' and not seen[id] then
+        seen[id] = true
+        out[#out + 1] = id
+    end
+end
+if ARGV[2] == 'add' then
+    if not seen[ARGV[1]] then
+        out[#out + 1] = ARGV[1]
+    end
+    redis.call('SADD', KEYS[2], ARGV[3])
+else
+    local filtered = {}
+    for i = 1, #out do
+        if out[i] ~= ARGV[1] then
+            filtered[#filtered + 1] = out[i]
+        end
+    end
+    out = filtered
+    if #out == 0 then
+        out[1] = 'public'
+    end
+    redis.call('SREM', KEYS[2], ARGV[3])
+end
+local parts = {}
+for i = 1, #out do
+    parts[i] = cjson.encode(out[i])
+end
+redis.call('HSET', KEYS[1], 'subnet_ids', '[' .. table.concat(parts, ',') .. ']')
+return 1
+"""
+
 
 def _optional_int(raw: object) -> int | None:
     if raw in (None, "") or isinstance(raw, bool):
@@ -52,6 +101,7 @@ class RedisAgentRepository(IAgentRepository):
             redis_client: Redis async client instance
         """
         self.redis = redis_client
+        self._mutate_subnets_script = None
 
     async def save(self, agent: Agent) -> None:
         """Save or update an agent in Redis"""
@@ -174,6 +224,30 @@ class RedisAgentRepository(IAgentRepository):
             for old_subnet in existing.subnet_ids:
                 if old_subnet not in agent.subnet_ids:
                     await self.redis.srem(f"acn:subnets:{old_subnet}:agents", agent.agent_id)
+
+    async def add_subnet_id(self, agent_id: str, slug: str) -> Agent | None:
+        return await self._mutate_subnet_id(agent_id, slug, "add")
+
+    async def remove_subnet_id(self, agent_id: str, slug: str) -> Agent | None:
+        return await self._mutate_subnet_id(agent_id, slug, "remove")
+
+    async def _mutate_subnet_id(
+        self, agent_id: str, slug: str, op: str
+    ) -> Agent | None:
+        if self._mutate_subnets_script is None:
+            self._mutate_subnets_script = self.redis.register_script(
+                LUA_MUTATE_AGENT_SUBNETS
+            )
+        result = await self._mutate_subnets_script(
+            keys=[
+                f"acn:agents:{agent_id}",
+                f"acn:subnets:{slug}:agents",
+            ],
+            args=[slug, op, agent_id],
+        )
+        if not result:
+            return None
+        return await self.find_by_id(agent_id)
 
     async def find_by_id(self, agent_id: str) -> Agent | None:
         """Find agent by ID"""

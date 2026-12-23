@@ -21,8 +21,30 @@ class ISubnetRepository(ABC):
         """
         Save or update a subnet
 
+        Updates persist metadata fields only. Membership changes go
+        through :meth:`add_member` / :meth:`remove_member` so a stale
+        full-document write cannot clobber a concurrent join or leave.
+
         Args:
             subnet: Subnet entity to save
+        """
+        pass
+
+    @abstractmethod
+    async def add_member(self, slug: str, agent_id: str) -> Subnet | None:
+        """Atomically add ``agent_id`` to ``member_agent_ids``.
+
+        Returns the subnet after the mutation, or ``None`` when the
+        subnet does not exist. Adding an existing member is a no-op.
+        """
+        pass
+
+    @abstractmethod
+    async def remove_member(self, slug: str, agent_id: str) -> Subnet | None:
+        """Atomically remove ``agent_id`` from ``member_agent_ids``.
+
+        Returns the subnet after the mutation, or ``None`` when the
+        subnet does not exist. Removing a non-member is a no-op.
         """
         pass
 

@@ -27,6 +27,25 @@ class IAgentRepository(ABC):
         pass
 
     @abstractmethod
+    async def add_subnet_id(self, agent_id: str, slug: str) -> Agent | None:
+        """Atomically add ``slug`` to ``agent.subnet_ids``.
+
+        Returns the agent after the mutation, or ``None`` when the
+        agent does not exist. Adding an existing slug is a no-op.
+        """
+        pass
+
+    @abstractmethod
+    async def remove_subnet_id(self, agent_id: str, slug: str) -> Agent | None:
+        """Atomically remove ``slug`` from ``agent.subnet_ids``.
+
+        Returns the agent after the mutation, or ``None`` when the
+        agent does not exist. Removing a missing slug is a no-op.
+        An empty reverse list is restored to ``["public"]``.
+        """
+        pass
+
+    @abstractmethod
     async def find_by_id(self, agent_id: str) -> Agent | None:
         """
         Find agent by ID
