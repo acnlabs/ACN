@@ -208,7 +208,7 @@ class MessageService:
         Args:
             agent_id: Agent ID
             limit: Maximum number of messages to return
-            consume: If True, clear the inbox after retrieval
+            consume: If True, remove only the returned messages after retrieval
 
         Returns:
             List of pending message records, newest first

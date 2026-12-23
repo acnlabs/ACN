@@ -756,17 +756,17 @@ class SubnetManager:
             if not future.done():
                 future.set_exception(ConnectionError(f"Agent disconnected: {reason}"))
 
-        # On disconnect, mark the agent as offline (clear alive key + inbox)
-        # but keep the agent record so the agent can reconnect later without
-        # re-choosing an agent_id. Full deletion happens only via the REST
-        # DELETE /agents/{id} endpoint, which runs the full
-        # unregister_agent() service path (subnet cleanup, payment index,
-        # follow-graph). Calling repository.delete() here would:
+        # On disconnect, mark the agent as offline (clear the alive key)
+        # but keep the agent record and any undelivered inbox messages so
+        # the agent can reconnect and pull them. Full deletion, including
+        # inbox purge, happens only via the REST DELETE /agents/{id}
+        # endpoint, which runs the full unregister_agent() service path
+        # (subnet cleanup, payment index, follow-graph). Calling
+        # repository.delete() here would:
         #   (a) bypass the service-layer cleanup gates, and
         #   (b) in PG mode, leave Redis alive/inbox/payment indexes stale.
         try:
             await self.redis.delete(f"acn:agents:{agent_id}:alive")
-            await self.redis.delete(f"acn:inbox:{agent_id}")
         except Exception as e:
             logger.warning(f"Failed to clear agent offline state {agent_id}: {e}")
 

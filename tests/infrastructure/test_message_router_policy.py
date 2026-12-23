@@ -543,6 +543,8 @@ class TestDlqRetryHonorsCurrentPolicy:
         retried = await router.retry_dlq()
 
         assert retried == 1
+        assert router.route.await_args.kwargs["route_id"] == "f11e"
+        assert router.route.await_args.kwargs["dlq_retry"] is True
         message = router.route.await_args.kwargs["message"]
         parts = [p.root if hasattr(p, "root") else p for p in message.parts]
         assert parts[0].text == "diagram"

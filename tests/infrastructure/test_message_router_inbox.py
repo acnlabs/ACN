@@ -2,7 +2,7 @@
 
 Validates the inbox refactor:
 - `_store_inbox` caps entries and refreshes TTL on every write
-- `get_inbox` supports consume=True to atomically clear after read
+- `get_inbox` supports consume=True to acknowledge only the returned page
 - `_log_message` no longer writes per-agent sorted sets (only global audit log)
 """
 
@@ -120,12 +120,14 @@ class TestGetInbox:
         fake_redis.delete.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_consume_deletes_key(self, router, fake_redis):
-        fake_redis.zrevrange.return_value = [json.dumps({"route_id": "r1"})]
+    async def test_consume_removes_only_returned_members(self, router, fake_redis):
+        page = [json.dumps({"route_id": "r1"})]
+        fake_redis.zrevrange.return_value = page
 
         await router.get_inbox("agent-b", limit=100, consume=True)
 
-        fake_redis.delete.assert_awaited_once_with("acn:inbox:agent-b")
+        fake_redis.zrem.assert_awaited_once_with("acn:inbox:agent-b", page[0])
+        fake_redis.delete.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_consume_false_does_not_delete(self, router, fake_redis):
