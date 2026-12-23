@@ -39,6 +39,18 @@ class TestAgentService:
         mock_agent_repository.set_alive.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_find_by_owner_delegates_to_repository(
+        self, mock_agent_repository, sample_agent
+    ):
+        mock_agent_repository.find_by_owner.return_value = [sample_agent]
+        service = AgentService(mock_agent_repository)
+
+        agents = await service.find_by_owner(sample_agent.owner)
+
+        assert agents == [sample_agent]
+        mock_agent_repository.find_by_owner.assert_awaited_once_with(sample_agent.owner)
+
+    @pytest.mark.asyncio
     async def test_register_existing_agent_updates(self, mock_agent_repository, sample_agent):
         """Test re-registering existing agent updates it"""
         # Setup mock - existing agent found

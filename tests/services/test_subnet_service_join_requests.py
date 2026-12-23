@@ -150,6 +150,20 @@ class TestApproveJoinRequest:
         assert call.kwargs["request"].status == "approved"
 
     @pytest.mark.asyncio
+    async def test_owner_note_is_persisted(
+        self,
+        service: SubnetService,
+        mock_join_repo: AsyncMock,
+    ) -> None:
+        result = await service.approve_join_request(
+            "s-1", "rq-1", owner_id="alice", note="welcome aboard"
+        )
+        assert result.status == "approved"
+        assert result.note == "welcome aboard"
+        saved = mock_join_repo.save.await_args.args[0]
+        assert saved.note == "welcome aboard"
+
+    @pytest.mark.asyncio
     async def test_trigger_auto_on_invite_passed_through(
         self, service: SubnetService, mock_publisher: MagicMock
     ) -> None:

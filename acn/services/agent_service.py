@@ -1187,6 +1187,16 @@ class AgentService:
         """
         return await self.repository.find_by_owner(owner)
 
+    async def find_by_owner(self, owner: str) -> list[Agent]:
+        """Return agents owned by ``owner``.
+
+        Subnet ACL and ``owned_by_user`` listing call this name
+        (ADR-0006 ownership-chain bridge). Keep it as the public
+        alias of :meth:`get_agents_by_owner` so those routes cannot
+        silently fail closed on a missing method.
+        """
+        return await self.get_agents_by_owner(owner)
+
     async def join_subnet(self, agent_id: str, slug: str) -> Agent:
         """
         Add agent to a subnet
