@@ -280,6 +280,20 @@ async def test_enqueue_claim_done_round_trip(
     assert len(batch) == 1
     assert batch[0].event_id == rt_id
 
+    # The lease token returned to the worker must be the version the
+    # UPDATE actually stored. A second in-memory increment would make
+    # mark_done / update_step_status match 0 rows.
+    async with factory() as session:
+        stored = (
+            await session.execute(
+                SettlementOutboxModel.__table__.select().where(
+                    SettlementOutboxModel.event_id == rt_id
+                )
+            )
+        ).first()
+        assert stored is not None
+        assert stored.claim_version == batch[0].claim_version
+
     assert await repo.mark_done(rt_id, claim_version=batch[0].claim_version) is True
     counts = await repo.count_by_state()
     assert counts["done"] == 1

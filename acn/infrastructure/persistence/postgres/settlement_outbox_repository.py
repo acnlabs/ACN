@@ -202,7 +202,13 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                 return []
 
             event_ids = [str(r.event_id) for r in rows]
-            await sess.execute(
+            # RETURNING is the source of truth for the lease version.
+            # SQLAlchemy's default ``synchronize_session='evaluate'``
+            # writes ``claim_version + 1`` back onto the in-memory ORM
+            # rows loaded by the SELECT above; adding another ``+ 1``
+            # in Python would hand the worker a version the DB does
+            # not have, so every later lease write would match 0 rows.
+            update_result = await sess.execute(
                 update(SettlementOutboxModel)
                 .where(SettlementOutboxModel.event_id.in_(event_ids))
                 .values(
@@ -210,14 +216,26 @@ class PostgresSettlementOutboxRepository(ISettlementOutboxRepository):
                     claim_version=SettlementOutboxModel.claim_version + 1,
                     updated_at=datetime.now(UTC),
                 )
+                .returning(
+                    SettlementOutboxModel.event_id,
+                    SettlementOutboxModel.claim_version,
+                )
             )
+            versions_by_event_id = {
+                str(event_id): claim_version
+                for event_id, claim_version in update_result.all()
+            }
             await sess.commit()
 
             claimed: list[SettlementEvent] = []
             for row in rows:
                 event = _model_to_event(row)
                 claimed.append(
-                    event.model_copy(update={"claim_version": row.claim_version + 1})
+                    event.model_copy(
+                        update={
+                            "claim_version": versions_by_event_id[str(row.event_id)]
+                        }
+                    )
                 )
             return claimed
 
