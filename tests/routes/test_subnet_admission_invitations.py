@@ -87,7 +87,7 @@ class TestSendInvitation:
 
     def test_merge_path_returns_200_resolved_kind_join_request(self, wire):
         """Target had pending join_request → invite collapses to auto-approval."""
-        _, subnet_svc, _, _ = wire
+        agent_svc, subnet_svc, _, _ = wire
         approved = make_join_request(
             request_id="merged-req",
             status="approved",
@@ -113,6 +113,7 @@ class TestSendInvitation:
         assert body["auto_resolved"] is True
         assert body["resolved_kind"] == "join_request"
         assert body["request_id"] == "merged-req"
+        agent_svc.join_subnet.assert_awaited_once_with(INVITEE_AGENT_ID, SUBNET_ID)
 
     def test_non_owner_gets_403(self, wire):
         with TestClient(app) as client:

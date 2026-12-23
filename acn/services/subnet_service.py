@@ -6,7 +6,7 @@ Business logic for subnet management.
 import dataclasses
 import uuid
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 import structlog  # type: ignore[import-untyped]
 
@@ -224,6 +224,13 @@ class SubnetService:
         self.event_publisher: IJoinFlowEventPublisher = (
             join_flow_event_publisher or NoOpJoinFlowEventPublisher()
         )
+        # Gateway in-memory directory. Lifespan attaches this after
+        # SubnetManager is constructed (SubnetService is built first).
+        self._gateway_directory: Any = None
+
+    def attach_gateway_directory(self, directory: Any) -> None:
+        """Bind the gateway directory so create/delete stay in sync."""
+        self._gateway_directory = directory
 
     async def create_subnet(
         self,
@@ -455,6 +462,9 @@ class SubnetService:
             join_policy=effective_join_policy,
         )
         await self.repository.save(subnet)
+        if join_owner and owner:
+            await self._mirror_agent_membership(owner, slug, join=True)
+        await self._sync_gateway_upsert(subnet)
         return subnet
 
     async def get_subnet(self, slug: str) -> Subnet:
@@ -650,14 +660,24 @@ class SubnetService:
                     child_subnet_ids=child_ids,
                     child_count=len(child_ids),
                 )
-                return await self._run_cascade_delete(slug, subnet_to_delete_with=children)
+                deleted = await self._run_cascade_delete(
+                    slug, subnet_to_delete_with=children
+                )
+                if deleted:
+                    for child_id in child_ids:
+                        await self._sync_gateway_drop(child_id)
+                    await self._sync_gateway_drop(slug)
+                return deleted
 
         # No-cascade path: child subnet direct-delete OR top-level
         # subnet with zero children. Either way, clean up this one
         # subnet's back-references then drop the record.
         await self._clear_agent_back_references(slug, subnet.member_agent_ids)
         logger.info("delete_subnet", slug=slug)
-        return await self._run_cascade_delete(slug, subnet_to_delete_with=None)
+        deleted = await self._run_cascade_delete(slug, subnet_to_delete_with=None)
+        if deleted:
+            await self._sync_gateway_drop(slug)
+        return deleted
 
     async def _run_cascade_delete(
         self,
@@ -848,6 +868,73 @@ class SubnetService:
             failed=failed,
         )
 
+    async def _mirror_agent_membership(
+        self, agent_id: str, slug: str, *, join: bool
+    ) -> None:
+        """Keep ``agent.subnet_ids`` aligned with subnet membership.
+
+        ``GET /agents/{id}/subnets`` reads the agent reverse list.
+        Approval, invite-merge, and admin add_member used to write
+        only ``subnet.member_agent_ids``. Mirror here so every
+        membership mutation updates both stores. Best-effort when
+        the agent row is missing — same posture as delete cleanup.
+        """
+        if self.agent_repository is None:
+            return
+        try:
+            agent = await self.agent_repository.find_by_id(agent_id)
+            if agent is None:
+                logger.warning(
+                    "subnet_membership_agent_missing",
+                    agent_id=agent_id,
+                    slug=slug,
+                    join=join,
+                )
+                return
+            if join:
+                agent.add_to_subnet(slug)
+            else:
+                agent.remove_from_subnet(slug)
+            await self.agent_repository.save(agent)
+        except Exception as exc:  # noqa: BLE001 — best-effort reverse list
+            logger.warning(
+                "subnet_membership_back_ref_failed",
+                agent_id=agent_id,
+                slug=slug,
+                join=join,
+                error=str(exc),
+            )
+
+    async def _sync_gateway_upsert(self, subnet: Subnet) -> None:
+        """Project a saved business subnet into the gateway directory."""
+        directory = self._gateway_directory
+        if directory is None:
+            return
+        try:
+            from .subnet_directory import subnet_entity_to_gateway_info
+
+            directory.upsert_business_subnet(subnet_entity_to_gateway_info(subnet))
+        except Exception as exc:  # noqa: BLE001 — gateway sync must not roll back create
+            logger.warning(
+                "subnet_gateway_upsert_failed",
+                slug=subnet.slug,
+                error=str(exc),
+            )
+
+    async def _sync_gateway_drop(self, slug: str) -> None:
+        """Drop a deleted business subnet from the gateway directory."""
+        directory = self._gateway_directory
+        if directory is None:
+            return
+        try:
+            await directory.drop_business_subnet(slug)
+        except Exception as exc:  # noqa: BLE001 — gateway sync must not undo delete
+            logger.warning(
+                "subnet_gateway_drop_failed",
+                slug=slug,
+                error=str(exc),
+            )
+
     async def add_member(self, slug: str, agent_id: str) -> Subnet:
         """
         Add an agent to a subnet.
@@ -885,6 +972,7 @@ class SubnetService:
 
         subnet.add_member(agent_id)
         await self.repository.save(subnet)
+        await self._mirror_agent_membership(agent_id, slug, join=True)
         logger.info("subnet_member_added", slug=slug, agent_id=agent_id)
         return subnet
 
@@ -902,6 +990,7 @@ class SubnetService:
         subnet = await self.get_subnet(slug)
         subnet.remove_member(agent_id)
         await self.repository.save(subnet)
+        await self._mirror_agent_membership(agent_id, slug, join=False)
         logger.info("subnet_member_removed", slug=slug, agent_id=agent_id)
         return subnet
 
@@ -966,6 +1055,7 @@ class SubnetService:
         subnet.harness_url = harness_url
         subnet.harness_secret = harness_secret
         await self.repository.save(subnet)
+        await self._sync_gateway_upsert(subnet)
         logger.info(
             "subnet_harness_updated",
             slug=slug,
@@ -1736,6 +1826,9 @@ class SubnetService:
         if include_as_member and owner_kind == "agent" and owner:
             subnet.add_member(owner)
         await self.repository.save(subnet)
+        if include_as_member and owner_kind == "agent" and owner:
+            await self._mirror_agent_membership(owner, slug, join=True)
+        await self._sync_gateway_upsert(subnet)
         logger.info(
             "subnet_governance_owner_assigned",
             slug=slug,
@@ -1850,6 +1943,8 @@ class SubnetService:
             member_agent_ids=new_members,
         )
         await self.repository.save(transferred)
+        await self._mirror_agent_membership(new_owner, slug, join=True)
+        await self._sync_gateway_upsert(transferred)
 
         logger.info(
             "subnet_owner_transferred",

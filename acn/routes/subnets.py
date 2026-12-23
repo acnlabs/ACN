@@ -19,6 +19,8 @@ from ..core.exceptions import SubnetNotFoundException
 from ..models import SubnetCreateRequest, SubnetCreateResponse, SubnetInfo, SubnetStub
 from ..monitoring import AuditEventType, fire_and_forget_event, get_audit_singleton
 from ..security import SSRFViolation, validate_endpoint_url
+from ..services.subnet_directory import gateway_a2a_url as build_gateway_a2a_url
+from ..services.subnet_directory import gateway_ws_url as build_gateway_ws_url
 from ..services.subnet_service import SubnetInvariantError
 from ._subnet_membership import (
     do_get_agent_subnets,
@@ -365,10 +367,12 @@ async def create_subnet(
                 detail="Failed to create subnet",
             ) from join_error
 
-        # Generate gateway URLs
+        # Advertise the registered gateway ingress paths. Agents fill in
+        # ``{agent_id}`` at connect time; the previous ``/gateway/ws/{slug}``
+        # and ``/gateway/a2a/{slug}`` URLs were never mounted.
         base_url = settings.gateway_base_url or f"http://localhost:{settings.port}"
-        gateway_a2a_url = f"{base_url}/gateway/a2a/{subnet.slug}"
-        gateway_ws_url = f"{base_url}/gateway/ws/{subnet.slug}"
+        gateway_a2a = build_gateway_a2a_url(base_url, subnet.slug)
+        gateway_ws = build_gateway_ws_url(base_url, subnet.slug)
 
         logger.info("subnet_created", slug=subnet.slug, owner=owner)
         fire_and_forget_event(
@@ -389,8 +393,8 @@ async def create_subnet(
             status="created",
             slug=subnet.slug,
             is_public=not subnet.is_private,
-            gateway_ws_url=gateway_ws_url,
-            gateway_a2a_url=gateway_a2a_url,
+            gateway_ws_url=gateway_ws,
+            gateway_a2a_url=gateway_a2a,
             # Echo back the effective policy so callers that omitted
             # ``join_policy`` in the request can see what the service
             # inferred (ADR-0004).

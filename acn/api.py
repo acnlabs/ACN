@@ -602,6 +602,16 @@ async def lifespan(app: FastAPI):
         manifest_dispatcher=manifest_dispatcher_instance,
         allowlist_service=allowlist_service_instance,
     )
+    attach_gateway = getattr(
+        subnet_service_instance, "attach_gateway_directory", None
+    )
+    if callable(attach_gateway):
+        attached = attach_gateway(subnet_manager_instance)
+        # Lifespan wiring tests stub SubnetService with AsyncMock, whose
+        # attribute access returns a coroutine. Close it so the mock
+        # path does not leak "never awaited" warnings.
+        if asyncio.iscoroutine(attached):
+            attached.close()
 
     # Initialize payment services
     webhook_config = create_webhook_config_from_settings(settings)
@@ -1090,17 +1100,24 @@ async def lifespan(app: FastAPI):
     # event so we can see the boundary in the audit stream.
     await audit_instance.start()
 
-    # Hydrate SubnetManager from the authoritative PostgreSQL SubnetRepository.
-    # Without this, only the hardcoded "public" subnet is visible to the WebSocket
-    # gateway at startup, so WS connections to any subnet created via REST API
-    # would be rejected with "Subnet not found" after a restart.
+    # Hydrate SubnetManager from the authoritative business subnet store.
+    # Without this, only the hardcoded "public" subnet is visible to the
+    # WebSocket gateway at startup, so WS connections to any subnet created
+    # via REST API would be rejected with "Subnet not found" after a restart.
+    # Conversion lives in ``services.subnet_directory`` so lifespan does not
+    # import a private routes helper, and ``security_config`` is mapped onto
+    # gateway ``security_schemes``.
     try:
-        from .routes.subnets import _subnet_entity_to_info as _entity_to_info
+        from .services.subnet_directory import subnet_entity_to_gateway_info
 
         _all_subnets = await subnet_service_instance.list_subnets()
-        _subnet_infos = [_entity_to_info(s) for s in _all_subnets]
+        _subnet_infos = [subnet_entity_to_gateway_info(s) for s in _all_subnets]
         _added = subnet_manager_instance.hydrate_from_subnet_infos(_subnet_infos)
-        logger.info("subnet_manager_startup_hydration_done", total=len(_subnet_infos), added=_added)
+        logger.info(
+            "subnet_manager_startup_hydration_done",
+            total=len(_subnet_infos),
+            added=_added,
+        )
     except Exception as _hydration_exc:
         logger.warning(
             "subnet_manager_startup_hydration_failed",

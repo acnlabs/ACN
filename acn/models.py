@@ -802,8 +802,19 @@ class SubnetCreateResponse(BaseModel):
     slug: str = Field(..., description="URL-safe subnet identifier")
     is_public: bool = Field(..., description="Whether subnet is public (no auth required)")
     security_schemes: dict | None = Field(None, description="Configured security schemes")
-    gateway_ws_url: str = Field(..., description="WebSocket URL for agents to connect")
-    gateway_a2a_url: str = Field(..., description="A2A endpoint URL pattern")
+    gateway_ws_url: str = Field(
+        ...,
+        description=(
+            "WebSocket URL pattern for agents to connect: "
+            "/gateway/connect/{slug}/{agent_id}"
+        ),
+    )
+    gateway_a2a_url: str = Field(
+        ...,
+        description=(
+            "A2A endpoint URL pattern: /gateway/a2a/{slug}/{agent_id}"
+        ),
+    )
     # ADR-0004 effective admission policy. Always populated (server
     # echoes back what it stored — useful for clients that omitted
     # ``join_policy`` in the request and want to know what the service

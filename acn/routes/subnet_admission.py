@@ -323,16 +323,16 @@ async def approve_join_request(
     agent_info: AgentApiKeyDep,
     body: ApproveBody | None = None,
     subnet_service: SubnetServiceDep = None,
+    agent_service: AgentServiceDep = None,
 ):
     """Owner approves a pending ``join_request`` (CAS pending → approved).
 
     Side effects:
     - Row CAS'd to ``approved``, ``decided_by=owner_agent_id``,
       ``decided_at=now()``.
-    - Applicant added to ``subnet.member_agent_ids`` (no agent-side
-      back-reference write — the applicant is expected to re-join
-      via ``POST /agents/{a}/subnets/{s}`` to register the
-      back-ref; ADR §"State machine edges" pins this).
+    - Applicant added to ``subnet.member_agent_ids``.
+    - Applicant's ``agent.subnet_ids`` gains the back-reference so
+      ``GET /agents/{id}/subnets`` lists the subnet immediately.
     - ``subnet.join_approved`` webhook fires (logged-only stub
       pending Slice 2.4).
     """
@@ -349,6 +349,45 @@ async def approve_join_request(
         )
     except JoinFlowError as e:
         raise _map_join_flow_error(e) from e
+
+    try:
+        await agent_service.join_subnet(row.agent_id, slug)
+    except AgentNotFoundException as e:
+        try:
+            await subnet_service.remove_member(slug, row.agent_id)
+        except Exception as rollback_err:  # noqa: BLE001
+            logger.error(
+                "approve_join_request_rollback_failed",
+                agent_id=row.agent_id,
+                slug=slug,
+                rollback_error=str(rollback_err),
+            )
+        raise ACNHTTPError(
+            ErrorCode.AGENT_NOT_FOUND,
+            404,
+            details={"agent_id": row.agent_id},
+        ) from e
+    except Exception as e:  # noqa: BLE001
+        logger.error(
+            "approve_join_request_back_ref_failed",
+            agent_id=row.agent_id,
+            slug=slug,
+            error=str(e),
+            exc_info=True,
+        )
+        try:
+            await subnet_service.remove_member(slug, row.agent_id)
+        except Exception as rollback_err:  # noqa: BLE001
+            logger.error(
+                "approve_join_request_rollback_failed",
+                agent_id=row.agent_id,
+                slug=slug,
+                rollback_error=str(rollback_err),
+            )
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to write agent back-reference",
+        ) from e
 
     return serialize_join_request(row)
 
@@ -565,6 +604,45 @@ async def send_invitation(
         raise _map_join_flow_error(e) from e
 
     status_code, payload = invite_agent_result_to_response(result)
+    if status_code == 200 and payload.get("auto_resolved") is True:
+        try:
+            await agent_service.join_subnet(body.agent_id, slug)
+        except AgentNotFoundException as e:
+            try:
+                await subnet_service.remove_member(slug, body.agent_id)
+            except Exception as rollback_err:  # noqa: BLE001
+                logger.error(
+                    "invite_merge_rollback_failed",
+                    agent_id=body.agent_id,
+                    slug=slug,
+                    rollback_error=str(rollback_err),
+                )
+            raise ACNHTTPError(
+                ErrorCode.AGENT_NOT_FOUND,
+                404,
+                details={"agent_id": body.agent_id},
+            ) from e
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                "invite_merge_back_ref_failed",
+                agent_id=body.agent_id,
+                slug=slug,
+                error=str(e),
+                exc_info=True,
+            )
+            try:
+                await subnet_service.remove_member(slug, body.agent_id)
+            except Exception as rollback_err:  # noqa: BLE001
+                logger.error(
+                    "invite_merge_rollback_failed",
+                    agent_id=body.agent_id,
+                    slug=slug,
+                    rollback_error=str(rollback_err),
+                )
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to write agent back-reference",
+            ) from e
     return JSONResponse(status_code=status_code, content=payload)
 
 
