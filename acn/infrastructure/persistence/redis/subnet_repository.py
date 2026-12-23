@@ -14,6 +14,51 @@ from ....core.interfaces import ISubnetRepository
 
 logger = logging.getLogger(__name__)
 
+# Atomically add or remove one id in the JSON ``member_agent_ids`` field.
+# Redis executes Lua as a single step, so concurrent joins cannot lose
+# members the way a read-modify-HSET of the whole list can.
+LUA_MUTATE_SUBNET_MEMBERS = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return false
+end
+local raw = redis.call('HGET', KEYS[1], 'member_agent_ids')
+local members = {}
+if raw and raw ~= '' then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and type(decoded) == 'table' then
+        members = decoded
+    end
+end
+local seen = {}
+local out = {}
+for i = 1, #members do
+    local id = members[i]
+    if type(id) == 'string' and not seen[id] then
+        seen[id] = true
+        out[#out + 1] = id
+    end
+end
+if ARGV[2] == 'add' then
+    if not seen[ARGV[1]] then
+        out[#out + 1] = ARGV[1]
+    end
+else
+    local filtered = {}
+    for i = 1, #out do
+        if out[i] ~= ARGV[1] then
+            filtered[#filtered + 1] = out[i]
+        end
+    end
+    out = filtered
+end
+local parts = {}
+for i = 1, #out do
+    parts[i] = cjson.encode(out[i])
+end
+redis.call('HSET', KEYS[1], 'member_agent_ids', '[' .. table.concat(parts, ',') .. ']')
+return 1
+"""
+
 
 class RedisSubnetRepository(ISubnetRepository):
     """
@@ -30,6 +75,7 @@ class RedisSubnetRepository(ISubnetRepository):
             redis_client: Redis async client instance
         """
         self.redis = redis_client
+        self._mutate_members_script = None
 
     async def save(self, subnet: Subnet) -> None:
         """Save or update a subnet in Redis.
@@ -61,7 +107,14 @@ class RedisSubnetRepository(ISubnetRepository):
         subnet_dict = subnet.to_dict(include_secret=True)
         subnet_dict["security_config"] = json.dumps(subnet_dict["security_config"])
         subnet_dict["metadata"] = json.dumps(subnet_dict["metadata"])
-        subnet_dict["member_agent_ids"] = json.dumps(subnet_dict["member_agent_ids"])
+        # Membership is written on INSERT only. UPDATE leaves the JSON
+        # field untouched so a stale save cannot drop a concurrent join.
+        if old_subnet is None:
+            subnet_dict["member_agent_ids"] = json.dumps(
+                subnet_dict["member_agent_ids"]
+            )
+        else:
+            subnet_dict.pop("member_agent_ids", None)
         # Redis HSET cannot store None values
         if subnet_dict.get("harness_url") is None:
             subnet_dict["harness_url"] = ""
@@ -115,6 +168,27 @@ class RedisSubnetRepository(ISubnetRepository):
                     f"acn:subnets:by_linked_task:{new_task}", subnet.slug
                 )
             await pipe.execute()
+
+    async def add_member(self, slug: str, agent_id: str) -> Subnet | None:
+        return await self._mutate_member(slug, agent_id, "add")
+
+    async def remove_member(self, slug: str, agent_id: str) -> Subnet | None:
+        return await self._mutate_member(slug, agent_id, "remove")
+
+    async def _mutate_member(
+        self, slug: str, agent_id: str, op: str
+    ) -> Subnet | None:
+        if self._mutate_members_script is None:
+            self._mutate_members_script = self.redis.register_script(
+                LUA_MUTATE_SUBNET_MEMBERS
+            )
+        result = await self._mutate_members_script(
+            keys=[f"acn:subnets:info:{slug}"],
+            args=[agent_id, op],
+        )
+        if not result:
+            return None
+        return await self.find_by_id(slug)
 
     async def find_by_id(self, slug: str) -> Subnet | None:
         """Find subnet by ID"""

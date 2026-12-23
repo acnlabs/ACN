@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 import structlog  # type: ignore[import-untyped]
 
-from ..core.entities import Subnet, SubnetAllowlist, SubnetJoinRequest
+from ..core.entities import Agent, Subnet, SubnetAllowlist, SubnetJoinRequest
 from ..core.entities.subnet_join_request import SYSTEM_ALLOWLIST_ACTOR
 from ..core.exceptions import (
     AllowlistEntryExistsError,
@@ -840,13 +840,11 @@ class SubnetService:
         failed = 0
         for agent_id in member_agent_ids:
             try:
-                agent = await self.agent_repository.find_by_id(agent_id)
-                if agent is None:
+                removed = await self._persist_agent_subnet(
+                    agent_id, slug, join=False
+                )
+                if not removed:
                     continue
-                if slug not in agent.subnet_ids:
-                    continue
-                agent.remove_from_subnet(slug)
-                await self.agent_repository.save(agent)
                 cleaned += 1
             except Exception as exc:  # noqa: BLE001 — best-effort
                 # Per-agent failure must not abort the cascade. Log
@@ -868,6 +866,56 @@ class SubnetService:
             failed=failed,
         )
 
+    async def _persist_add_member(
+        self, slug: str, agent_id: str, subnet: Subnet
+    ) -> Subnet:
+        """Persist one membership add without rewriting the whole set."""
+        updated = await self.repository.add_member(slug, agent_id)
+        if isinstance(updated, Subnet):
+            return updated
+        # Test doubles that only stub ``save`` still exercise the
+        # in-memory mutation path used by existing unit tests.
+        subnet.add_member(agent_id)
+        await self.repository.save(subnet)
+        return subnet
+
+    async def _persist_remove_member(
+        self, slug: str, agent_id: str, subnet: Subnet
+    ) -> Subnet:
+        """Persist one membership remove without rewriting the whole set."""
+        updated = await self.repository.remove_member(slug, agent_id)
+        if isinstance(updated, Subnet):
+            return updated
+        subnet.remove_member(agent_id)
+        await self.repository.save(subnet)
+        return subnet
+
+    async def _persist_agent_subnet(
+        self, agent_id: str, slug: str, *, join: bool
+    ) -> bool:
+        """Persist one reverse-list mutation. False when the agent is missing."""
+        if self.agent_repository is None:
+            return False
+        if join:
+            updated = await self.agent_repository.add_subnet_id(agent_id, slug)
+        else:
+            updated = await self.agent_repository.remove_subnet_id(
+                agent_id, slug
+            )
+        if isinstance(updated, Agent):
+            return True
+        agent = await self.agent_repository.find_by_id(agent_id)
+        if agent is None:
+            return False
+        if join:
+            agent.add_to_subnet(slug)
+        else:
+            if slug not in agent.subnet_ids:
+                return False
+            agent.remove_from_subnet(slug)
+        await self.agent_repository.save(agent)
+        return True
+
     async def _mirror_agent_membership(
         self, agent_id: str, slug: str, *, join: bool
     ) -> None:
@@ -882,8 +930,10 @@ class SubnetService:
         if self.agent_repository is None:
             return
         try:
-            agent = await self.agent_repository.find_by_id(agent_id)
-            if agent is None:
+            updated = await self._persist_agent_subnet(
+                agent_id, slug, join=join
+            )
+            if not updated:
                 logger.warning(
                     "subnet_membership_agent_missing",
                     agent_id=agent_id,
@@ -891,11 +941,6 @@ class SubnetService:
                     join=join,
                 )
                 return
-            if join:
-                agent.add_to_subnet(slug)
-            else:
-                agent.remove_from_subnet(slug)
-            await self.agent_repository.save(agent)
         except Exception as exc:  # noqa: BLE001 — best-effort reverse list
             logger.warning(
                 "subnet_membership_back_ref_failed",
@@ -970,8 +1015,7 @@ class SubnetService:
                     f"'{subnet.parent_slug}'",
                 )
 
-        subnet.add_member(agent_id)
-        await self.repository.save(subnet)
+        subnet = await self._persist_add_member(slug, agent_id, subnet)
         await self._mirror_agent_membership(agent_id, slug, join=True)
         logger.info("subnet_member_added", slug=slug, agent_id=agent_id)
         return subnet
@@ -988,8 +1032,7 @@ class SubnetService:
             Updated subnet entity
         """
         subnet = await self.get_subnet(slug)
-        subnet.remove_member(agent_id)
-        await self.repository.save(subnet)
+        subnet = await self._persist_remove_member(slug, agent_id, subnet)
         await self._mirror_agent_membership(agent_id, slug, join=False)
         logger.info("subnet_member_removed", slug=slug, agent_id=agent_id)
         return subnet
@@ -1827,6 +1870,9 @@ class SubnetService:
             subnet.add_member(owner)
         await self.repository.save(subnet)
         if include_as_member and owner_kind == "agent" and owner:
+            persisted = await self.repository.add_member(slug, owner)
+            if isinstance(persisted, Subnet):
+                subnet = persisted
             await self._mirror_agent_membership(owner, slug, join=True)
         await self._sync_gateway_upsert(subnet)
         logger.info(
@@ -1943,6 +1989,9 @@ class SubnetService:
             member_agent_ids=new_members,
         )
         await self.repository.save(transferred)
+        persisted = await self.repository.add_member(slug, new_owner)
+        if isinstance(persisted, Subnet):
+            transferred = persisted
         await self._mirror_agent_membership(new_owner, slug, join=True)
         await self._sync_gateway_upsert(transferred)
 

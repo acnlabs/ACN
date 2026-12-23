@@ -119,6 +119,11 @@ class PostgresSubnetRepository(ISubnetRepository):
                 # through correctly. ``parent_slug`` is immutable
                 # per ADR-0003 §5 — included here only for defence in
                 # depth (service layer rejects mismatched updates).
+                #
+                # ``member_agent_ids`` is omitted on UPDATE. Join/leave
+                # mutate that column through ``add_member`` /
+                # ``remove_member`` under a row lock; writing the
+                # caller's snapshot here would drop concurrent members.
                 await session.execute(
                     update(SubnetModel)
                     .where(SubnetModel.slug == subnet.slug)
@@ -129,7 +134,6 @@ class PostgresSubnetRepository(ISubnetRepository):
                         description=model.description,
                         is_private=model.is_private,
                         security_config=model.security_config,
-                        member_agent_ids=model.member_agent_ids,
                         subnet_metadata=model.subnet_metadata,
                         harness_url=model.harness_url,
                         harness_secret=model.harness_secret,
@@ -142,6 +146,36 @@ class PostgresSubnetRepository(ISubnetRepository):
             else:
                 session.add(model)
             await session.commit()
+
+    async def add_member(self, slug: str, agent_id: str) -> Subnet | None:
+        return await self._mutate_member(slug, agent_id, add=True)
+
+    async def remove_member(self, slug: str, agent_id: str) -> Subnet | None:
+        return await self._mutate_member(slug, agent_id, add=False)
+
+    async def _mutate_member(
+        self, slug: str, agent_id: str, *, add: bool
+    ) -> Subnet | None:
+        """Lock the subnet row, then add or remove one member id."""
+        async with self._session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    select(SubnetModel)
+                    .where(SubnetModel.slug == slug)
+                    .with_for_update()
+                )
+                row = result.scalar_one_or_none()
+                if row is None:
+                    return None
+                members = list(dict.fromkeys(row.member_agent_ids or []))
+                if add:
+                    if agent_id not in members:
+                        members.append(agent_id)
+                else:
+                    members = [mid for mid in members if mid != agent_id]
+                row.member_agent_ids = members or None
+                await session.flush()
+                return self._model_to_subnet(row)
 
     async def find_by_id(self, slug: str) -> Subnet | None:
         async with self._session_factory() as session:

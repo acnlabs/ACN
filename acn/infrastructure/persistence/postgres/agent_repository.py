@@ -184,6 +184,43 @@ class PostgresAgentRepository(IAgentRepository):
                 session.add(model)
             await session.commit()
 
+    async def add_subnet_id(self, agent_id: str, slug: str) -> Agent | None:
+        return await self._mutate_subnet_id(agent_id, slug, add=True)
+
+    async def remove_subnet_id(self, agent_id: str, slug: str) -> Agent | None:
+        return await self._mutate_subnet_id(agent_id, slug, add=False)
+
+    async def _mutate_subnet_id(
+        self, agent_id: str, slug: str, *, add: bool
+    ) -> Agent | None:
+        """Lock the agent row, then add or remove one reverse subnet id."""
+        async with self._session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    select(AgentModel)
+                    .where(AgentModel.agent_id == agent_id)
+                    .with_for_update()
+                )
+                row = result.scalar_one_or_none()
+                if row is None:
+                    return None
+                subnet_ids = list(dict.fromkeys(row.subnet_ids or ["public"]))
+                if add:
+                    if slug not in subnet_ids:
+                        subnet_ids.append(slug)
+                elif slug in subnet_ids:
+                    subnet_ids.remove(slug)
+                    if not subnet_ids:
+                        subnet_ids = ["public"]
+                row.subnet_ids = subnet_ids
+                await session.flush()
+                agent = self._model_to_agent(row)
+        if add:
+            await self._redis.sadd(f"acn:subnets:{slug}:agents", agent_id)
+        else:
+            await self._redis.srem(f"acn:subnets:{slug}:agents", agent_id)
+        return agent
+
     async def find_by_id(self, agent_id: str) -> Agent | None:
         async with self._session_factory() as session:
             row = await session.get(AgentModel, agent_id)
